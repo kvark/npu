@@ -9,8 +9,9 @@
 //! Memory tile 1 sends what an operation takes up to every core: the
 //! commands, which the transaction writes in memory tile 1, and two
 //! packets of values. It sends down to host memory the values that the
-//! host or states need, after a receipt of the whole output: the operation
-//! is done when that arrives. Values the host writes come on chip through
+//! host or states need once each half of the output is whole, and a word of
+//! any half it sends none of: the operation is done when all of that
+//! arrives. Values the host writes come on chip through
 //! operations that load them.
 //!
 //! [`DEPTH`] operations run at a time: each takes descriptors and commands
@@ -162,11 +163,17 @@ impl Entry {
     }
 }
 
-/// Where values of the pool are in the latest output with any of them, if
-/// they are all in it, in order: its entry and first word. Values of states
-/// stay in host memory.
-fn find(entries: &[Entry], range: Range, states: &[Range]) -> Option<(usize, usize)> {
-    for (index, entry) in entries.iter().enumerate().rev() {
+/// Where values of the pool are in the latest output with any of them, of
+/// the last `window` entries, if they are all in it, in order: its entry and
+/// first word. Values of states stay in host memory.
+fn find(
+    entries: &[Entry],
+    window: usize,
+    range: Range,
+    states: &[Range],
+) -> Option<(usize, usize)> {
+    let start = entries.len().saturating_sub(window);
+    for (index, entry) in entries.iter().enumerate().skip(start).rev() {
         let mut parts: Vec<Part> = (entry.parts.iter())
             .filter(|p| overlap((p.offset, p.words * 4), range))
             .copied()
@@ -191,14 +198,35 @@ fn find(entries: &[Entry], range: Range, states: &[Range]) -> Option<(usize, usi
 
 /// Plans the transport of operations, in the order they run. The host reads
 /// `host` from host memory.
+///
+/// Values stay on chip for as many operations as memory tiles have slots
+/// for, and come back from host memory after that.
 pub(super) fn plan(operations: &[&Operation], host: &[Range], states: &[Range]) -> Vec<Planned> {
+    let mut window = operations.len();
+    loop {
+        if let Some(planned) = plan_within(operations, window, host, states) {
+            return planned;
+        }
+        assert!(window > 0, "Out of memory tiles");
+        window /= 2;
+    }
+}
+
+/// The plan, if values that operations take within `window` of the
+/// operation that outputs them fit on chip.
+fn plan_within(
+    operations: &[&Operation],
+    window: usize,
+    host: &[Range],
+    states: &[Range],
+) -> Option<Vec<Planned>> {
     // What each operation takes, and loads of what is not on chip.
     let (mut entries, mut loaded) = (Vec::<Entry>::new(), Vec::new());
     for operation in operations {
         assert!(operation.broadcasts.len() <= core::memory::IN.len());
         let mut sources = Vec::new();
         for &range in &operation.broadcasts {
-            let (entry, first) = find(&entries, range, states).unwrap_or_else(|| {
+            let (entry, first) = find(&entries, window, range, states).unwrap_or_else(|| {
                 let load = lower::load(range);
                 let entry = Entry::new(&load, Vec::new());
                 entries.push(Entry {
@@ -235,13 +263,11 @@ pub(super) fn plan(operations: &[&Operation], host: &[Range], states: &[Range]) 
             let size = 4 * slot.words[0].max(slot.words[1]) as u32;
             address = address.max(slot.address + size.next_multiple_of(64));
         }
-        assert!(
-            address + bytes <= MEMORY_TILE_BYTES,
-            "Out of memory tile space"
-        );
-        let lock = (0..MEMORY_TILE_LOCKS)
-            .find(|&id| live.iter().all(|(slot, _)| slot.lock != id))
-            .expect("Out of memory tile locks");
+        if address + bytes > MEMORY_TILE_BYTES {
+            return None;
+        }
+        let lock =
+            (0..MEMORY_TILE_LOCKS).find(|&id| live.iter().all(|(slot, _)| slot.lock != id))?;
         let slot = Slot {
             address,
             lock,
@@ -296,7 +322,7 @@ pub(super) fn plan(operations: &[&Operation], host: &[Range], states: &[Range]) 
             }),
         }
     }
-    planned
+    Some(planned)
 }
 
 /// Host memory that operations take and write: the pool, with a word for
@@ -555,18 +581,27 @@ fn encode(
     chain(p, sender, first, packets);
     p.start_dma(sender, Direction::MM2S, 0, first, 1, false);
 
-    // Down: a word of each half once all of it is there, then the runs.
+    // Down, once all of a half is there: its runs, or a word of it as a
+    // receipt if it has none.
     let shim = Tile::new(HALVES[0], 0);
-    let halves: Vec<usize> = (0..2).filter(|&h| slot.writers[h] > 0).collect();
-    let mut reads: Vec<_> = halves.iter().map(|&h| read(slot, h, 0, 1)).collect();
-    let receipt = BufferDescriptor {
-        length: halves.len() as u32,
-        ..Default::default()
-    };
-    let mut writes = vec![(address(ARG_POOL, host.receipt), receipt)];
-    for (half, first, words, offset) in runs {
+    let quiet: Vec<usize> = (0..2)
+        .filter(|&h| slot.writers[h] > 0 && runs.iter().all(|r| r.0 != h))
+        .collect();
+    let mut reads: Vec<_> = quiet.iter().map(|&h| read(slot, h, 0, 1)).collect();
+    let mut writes = Vec::new();
+    if !quiet.is_empty() {
+        let receipt = BufferDescriptor {
+            length: quiet.len() as u32,
+            ..Default::default()
+        };
+        writes.push((address(ARG_POOL, host.receipt), receipt));
+    }
+    for (i, &(half, first, words, offset)) in runs.iter().enumerate() {
         let mut bd = read(slot, half, first, words);
-        (bd.acquire, bd.release) = (None, None);
+        // Runs of a half after its first.
+        if i > 0 && runs[i - 1].0 == half {
+            (bd.acquire, bd.release) = (None, None);
+        }
         reads.push(bd);
         let bd = BufferDescriptor {
             length: words as u32,
