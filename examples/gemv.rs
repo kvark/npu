@@ -47,8 +47,8 @@ fn main() {
     let x = noise(columns, 2);
     let mut npu = Session::new(g.clone());
     let mut cpu = Session::new_cpu(g);
-    if npu.cpu_nodes() != 0 {
-        eprintln!("{} can't multiply {rows}x{columns}", device.name);
+    if let Some((_, why)) = npu.cpu_operations().first() {
+        eprintln!("{} can't multiply {rows}x{columns}: {why}", device.name);
         std::process::exit(1);
     }
     for session in [&mut npu, &mut cpu] {

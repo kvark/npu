@@ -169,7 +169,23 @@ fn main() {
         false => Session::new(graph),
     };
     match session.has_npu() {
-        true => eprintln!("Running on the NPU, {} ops on the CPU", session.cpu_nodes()),
+        true => {
+            // Alike operations on the CPU, counted.
+            let mut alike = Vec::<(String, usize)>::new();
+            for (id, why) in session.cpu_operations() {
+                let node = session.graph().node(id);
+                let line = format!("{:?} {:?}: {why}", node.op, node.ty.shape);
+                match alike.iter_mut().find(|(l, _)| *l == line) {
+                    Some((_, count)) => *count += 1,
+                    None => alike.push((line, 1)),
+                }
+            }
+            let count: usize = alike.iter().map(|&(_, count)| count).sum();
+            eprintln!("Running on the NPU, {count} operations on the CPU");
+            for (line, count) in alike {
+                eprintln!("  {count} x {line}");
+            }
+        }
         false => eprintln!("Running on the CPU"),
     }
     load_weights(&mut session, &dir.join("model.safetensors"));

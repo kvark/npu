@@ -11,7 +11,7 @@ generated in Rust, when the session is made, and so is the DSP's shared
 object on Hexagon; on the Neural Engine, programs are generated in Apple's
 MIL and compiled by the system. There is nothing to
 build ahead for a device, and nothing to install but the kernel driver. The
-CPU runs what the device does not.
+CPU runs what the device does not, and `Session::cpu_operations` says why.
 
 ```rust
 let mut g = Graph::new();
