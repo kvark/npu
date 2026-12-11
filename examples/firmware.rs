@@ -135,10 +135,16 @@ fn main() {
     );
 
     type Case<'a> = (&'a str, &'a dyn Fn(&mut Program));
-    let cases: [Case; 6] = [
+    let cases: [Case; 8] = [
         ("register write", &|p| p.write(CORE, 0x8000, 1)),
         ("block write of 8 words", &|p| {
             p.block_write(CORE, 0x8000, &[1; 8])
+        }),
+        ("block write of 128 words", &|p| {
+            p.block_write(CORE, 0x8000, &[1; 128])
+        }),
+        ("block write of 128 words to a memory tile", &|p| {
+            p.block_write(Tile::new(0, 1), 0x8000, &[1; 128])
         }),
         ("two patched descriptors", &patched),
         ("two descriptors", &direct),

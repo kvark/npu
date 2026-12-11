@@ -6,17 +6,22 @@
 //! a slot: the same addresses of both, a half of it each, and a lock of
 //! each, which counts the cores done with its half.
 //!
-//! Memory tile 1 sends what an operation takes up to every core, in two
-//! packets, and down to host memory the values that the host or states
-//! need, after a receipt of the whole output that the transaction waits
-//! for: the operation is done when it arrives. Values the host writes come
-//! on chip through operations that load them.
+//! Memory tile 1 sends what an operation takes up to every core: the
+//! commands, which the transaction writes in memory tile 1, and two
+//! packets of values. It sends down to host memory the values that the
+//! host or states need, after a receipt of the whole output: the operation
+//! is done when that arrives. Values the host writes come on chip through
+//! operations that load them.
+//!
+//! [`DEPTH`] operations run at a time: each takes descriptors and commands
+//! of its own, which the operation that many later takes again, once the
+//! transaction has waited for its receipt.
 
 use super::{
-    ARG_COMMANDS, ARG_POOL, CORES, Range,
-    core::{self, CHUNK_BYTES},
+    ARG_POOL, CORES, Range,
+    core::{self, CHUNK_BYTES, COMMAND_WORDS},
     core_tile,
-    lower::{self, Input, Operation},
+    lower::{self, Operation},
 };
 use crate::{
     aie2::{
@@ -26,25 +31,29 @@ use crate::{
     amdxdna::Buffer,
 };
 
+/// Operations at a time.
+const DEPTH: usize = 2;
 /// Columns of the memory tiles that hold the halves of outputs.
 const HALVES: [u8; 2] = [1, 2];
-/// Bytes of memory tiles before the slots: the word of empty packets.
-const RESERVED: u32 = 64;
-/// Memory tile descriptors: of gathers by channel, of the packets up and of
-/// the writes down.
+/// Bytes of the commands of an operation, which memory tile 1 holds past
+/// the word of empty packets, for each operation at a time.
+const COMMAND_BYTES: u32 = (CORES * COMMAND_WORDS * 4) as u32;
+const COMMANDS: u32 = 64;
+/// Bytes of memory tiles before the slots.
+const RESERVED: u32 = COMMANDS + DEPTH as u32 * COMMAND_BYTES;
+/// Memory tile descriptors of an operation at a time, by its place: of
+/// gathers by channel, of the packets up and of the writes down.
 const GATHER_BDS: [u8; 2] = [0, 24];
-const BROADCAST_BD: u8 = 1;
-const WRITER_BD: u8 = 25;
-/// Shim descriptors of a channel's input, from `8 * channel`: one of the
-/// empty command, and those of a command with its input.
-pub(super) const NOP_BD: u8 = 0;
-const INPUT_BDS: [u8; 2] = [1, 4];
-/// Shim descriptors of the writes down, all in column 1.
-const WRITER_BDS: [u8; 6] = [5, 6, 7, 13, 14, 15];
-/// Chunks of the commands buffer: the empty command and receipts.
-pub(super) const NOP_COMMAND: usize = 0;
-const RECEIPTS: usize = CHUNK_BYTES;
-const FIRST_COMMAND: usize = 2 * CHUNK_BYTES;
+const BROADCAST_BDS: u8 = 2;
+const WRITER_BDS: u8 = 26;
+/// Packets up and writes down take this many descriptors at most.
+const CHAIN: u8 = 5;
+/// Shim descriptors of a channel's input, from `8 * channel`, by place.
+const INPUT_BDS: [[u8; 2]; DEPTH] = [[0, 1], [2, 3]];
+/// Core descriptors of the output, by place, past those of the input.
+const OUTPUT_BDS: [u8; DEPTH] = [8, 9];
+/// Shim descriptors of the writes down, in column 1, by place.
+const SHIM_WRITER_BDS: [[u8; 4]; DEPTH] = [[4, 5, 6, 7], [12, 13, 14, 15]];
 
 /// Where an output gathers: halves at `address` of memory tiles 1 and 2,
 /// each counted by lock `lock` of its tile.
@@ -197,11 +206,12 @@ pub(super) fn plan(operations: &[&Operation], host: &[Range], states: &[Range]) 
         }
     }
 
-    // Slots, first fit, freed after the last operation that takes them.
+    // Slots, first fit, freed once the last operation that takes them is
+    // done.
     let mut live: Vec<(Slot, usize)> = Vec::new();
     let mut slots = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
-        live.retain(|&(_, last)| last >= index);
+        live.retain(|&(_, last)| last + DEPTH > index);
         live.sort_by_key(|(slot, _)| slot.address);
         let bytes = (4 * entry.words[0].max(entry.words[1])).next_multiple_of(64) as u32;
         let mut address = RESERVED;
@@ -263,47 +273,18 @@ pub(super) fn plan(operations: &[&Operation], host: &[Range], states: &[Range]) 
     planned
 }
 
-/// Chunks of host memory that hold commands, handed out in turn.
-pub(super) struct Commands {
-    pub buffer: Buffer,
-    pub next: usize,
-}
-
-impl Commands {
-    /// Bytes for the commands of `tasks` tasks.
-    pub fn size(tasks: usize) -> usize {
-        FIRST_COMMAND + tasks * CHUNK_BYTES
-    }
-
-    /// Hands out chunks of `buffer` past the empty command, which it writes.
-    pub fn new(buffer: Buffer) -> Self {
-        unsafe { buffer.data().write_bytes(0, FIRST_COMMAND) };
-        Self {
-            buffer,
-            next: FIRST_COMMAND,
-        }
-    }
-
-    /// Writes a command in the next chunk: the input that goes first.
-    fn put(&mut self, command: &[u32]) -> Input {
-        assert!(command.len() <= core::COMMAND_WORDS);
-        assert!(self.next + CHUNK_BYTES <= self.buffer.size() as usize);
-        let words = unsafe { self.buffer.data().add(self.next) } as *mut u32;
-        unsafe { words.copy_from_nonoverlapping(command.as_ptr(), command.len()) };
-        let offset = self.next;
-        self.next += CHUNK_BYTES;
-        Input {
-            arg: ARG_COMMANDS,
-            offset,
-            bytes: CHUNK_BYTES,
-            rows: None,
-        }
-    }
+/// Host memory that operations take and write: the pool, with a word for
+/// receipts past its values, and the weights.
+#[derive(Clone, Copy)]
+pub(super) struct Host {
+    pub buffers: [Buffer; 2],
+    pub receipt: usize,
 }
 
 /// Descriptors of a memory tile, chained from `first`.
 fn chain(p: &mut Program, tile: Tile, first: u8, bds: Vec<BufferDescriptor>) {
     let count = bds.len();
+    assert!(count <= CHAIN as usize, "Too many parts");
     for (i, mut bd) in bds.into_iter().enumerate() {
         bd.next = (i + 1 < count).then_some(first + i as u8 + 1);
         p.buffer_descriptor(tile, first + i as u8, &bd);
@@ -342,51 +323,77 @@ fn read(slot: Slot, half: usize, first: usize, words: usize) -> BufferDescriptor
     }
 }
 
-/// Writes the DMA tasks of an operation, with its commands, then waits for
-/// its receipt. Transfers must stay inside their `buffers`, by argument.
-pub(super) fn encode(
+/// Waits for operations still running, of the `count` encoded.
+pub(super) fn finish(p: &mut Program, count: usize) {
+    for _ in 0..count.min(DEPTH) {
+        p.wait_dma(HALVES[0], Direction::S2MM, 0);
+    }
+}
+
+/// Encodes operations of a transaction from `sequence` on, each after the
+/// loads it takes, advancing `sequence`.
+pub(super) fn encode_all(
+    p: &mut Program,
+    operations: &[Operation],
+    planned: &[Planned],
+    sequence: &mut usize,
+    host: Host,
+) {
+    assert_eq!(operations.len(), planned.len());
+    for (operation, planned) in operations.iter().zip(planned) {
+        let loads = planned
+            .loads
+            .iter()
+            .map(|(load, transport)| (load, transport));
+        for (operation, transport) in loads.chain([(operation, &planned.transport)]) {
+            encode(p, operation, transport, *sequence, host);
+            *sequence += 1;
+        }
+    }
+}
+
+/// Writes the commands and DMA tasks of an operation, `sequence` of a
+/// transaction, once the one that took its place before is done. Transfers
+/// must stay inside their buffers.
+fn encode(
     p: &mut Program,
     operation: &Operation,
     transport: &Transport,
-    buffers: [Buffer; 3],
-    commands: &mut Commands,
+    sequence: usize,
+    host: Host,
 ) {
-    let sizes = buffers.map(|b| b.size() as usize);
-    let address = |arg: u8, offset: usize| buffers[arg as usize].device_address() + offset as u64;
+    let sizes = host.buffers.map(|b| b.size() as usize);
+    let address =
+        |arg: u8, offset: usize| host.buffers[arg as usize].device_address() + offset as u64;
     let lock = |id, value| Some(Lock { id, value });
     let Transport {
         slot,
         ref sources,
         ref written,
     } = *transport;
+    let place = sequence % DEPTH;
     let sender = Tile::new(HALVES[0], 1);
+    if sequence >= DEPTH {
+        p.wait_dma(HALVES[0], Direction::S2MM, 0);
+    }
     for column in HALVES {
         p.set_lock(Tile::new(column, 1), slot.lock, 0);
     }
 
-    // Commands and the rest of the input, an empty command for idle cores.
-    for core in 0..CORES {
-        let tile = core_tile(core);
-        let (shim, channel) = (Tile::new(tile.column, 0), (core % 2) as u8);
-        let Some(task) = operation.tasks.iter().find(|t| t.core == core) else {
-            p.start_dma(
-                shim,
-                Direction::MM2S,
-                channel,
-                8 * channel + NOP_BD,
-                1,
-                false,
-            );
-            continue;
-        };
+    // Commands, empty for idle cores, and the rest of the input.
+    let mut commands = vec![0; CORES * COMMAND_WORDS];
+    let commands_at = COMMANDS + place as u32 * COMMAND_BYTES;
+    for task in &operation.tasks {
+        assert!(task.command.len() <= COMMAND_WORDS);
+        let command = &mut commands[task.core * COMMAND_WORDS..];
+        command[..task.command.len()].copy_from_slice(&task.command);
         let streamed: usize = task.inputs.iter().map(|i| i.bytes).sum();
         assert_eq!(
             streamed,
             core::input_bytes(&task.command),
             "Input of {task:?}"
         );
-        let command = commands.put(&task.command);
-        let inputs = (std::iter::once(&command).chain(&task.inputs))
+        let inputs = (task.inputs.iter())
             .map(|input| {
                 let end = match input.rows {
                     Some((row, stride)) => input.offset + (input.bytes / row - 1) * stride + row,
@@ -409,12 +416,16 @@ pub(super) fn encode(
                 }
                 (address(input.arg, input.offset), bd)
             })
-            .collect();
-        let [first, count] = INPUT_BDS;
-        let ids: Vec<u8> = (first..first + count).map(|id| 8 * channel + id).collect();
-        shim_chain(p, shim, &ids, inputs);
-        p.start_dma(shim, Direction::MM2S, channel, ids[0], 1, false);
+            .collect::<Vec<_>>();
+        if !inputs.is_empty() {
+            let tile = core_tile(task.core);
+            let (shim, channel) = (Tile::new(tile.column, 0), (task.core % 2) as u8);
+            let ids = INPUT_BDS[place].map(|id| 8 * channel + id);
+            shim_chain(p, shim, &ids, inputs);
+            p.start_dma(shim, Direction::MM2S, channel, ids[0], 1, false);
+        }
     }
+    p.block_write(sender, commands_at, &commands);
 
     // Outputs to the slot, a gather each.
     let mut position = [0; 2];
@@ -423,15 +434,15 @@ pub(super) fn encode(
     for task in &operation.tasks {
         let tile = core_tile(task.core);
         let words: usize = task.outputs.iter().map(|o| o.1).sum();
-        let y_bd = BufferDescriptor {
+        let output = BufferDescriptor {
             address: task.local,
             length: words as u32,
             acquire: lock(core::lock::Y_FULL, -1),
             release: lock(core::lock::Y_FREE, 1),
             ..Default::default()
         };
-        p.buffer_descriptor(tile, 3, &y_bd);
-        p.start_dma(tile, Direction::MM2S, 0, 3, 1, false);
+        p.buffer_descriptor(tile, OUTPUT_BDS[place], &output);
+        p.start_dma(tile, Direction::MM2S, 0, OUTPUT_BDS[place], 1, false);
         let half = task.core / (CORES / 2);
         let side = [Side::East, Side::Own, Side::Own, Side::West][tile.column as usize];
         let channel = (task.core % 2) as u8;
@@ -442,16 +453,12 @@ pub(super) fn encode(
             side,
             ..Default::default()
         };
-        let memory = Tile::new(tile.column, 1);
-        p.buffer_descriptor(memory, GATHER_BDS[channel as usize], &gather);
-        p.start_dma(
-            memory,
-            Direction::S2MM,
-            channel,
-            GATHER_BDS[channel as usize],
-            1,
-            false,
+        let (memory, id) = (
+            Tile::new(tile.column, 1),
+            GATHER_BDS[channel as usize] + place as u8,
         );
+        p.buffer_descriptor(memory, id, &gather);
+        p.start_dma(memory, Direction::S2MM, channel, id, 1, false);
         // Runs of what goes down: half, first word, words and offset.
         for &(offset, count) in &task.outputs {
             let end = offset + count * 4;
@@ -472,8 +479,12 @@ pub(super) fn encode(
         }
     }
 
-    // Up: what goes in each input buffer, or a word.
-    let mut packets = Vec::new();
+    // Up: the commands, then what goes in each input buffer, or a word.
+    let mut packets = vec![BufferDescriptor {
+        address: commands_at,
+        length: COMMAND_BYTES / 4,
+        ..Default::default()
+    }];
     for index in 0..core::memory::IN.len() {
         let Some(&Source { slot, first, words }) = sources.get(index) else {
             packets.push(BufferDescriptor {
@@ -497,8 +508,9 @@ pub(super) fn encode(
             packets.push(piece);
         }
     }
-    chain(p, sender, BROADCAST_BD, packets);
-    p.start_dma(sender, Direction::MM2S, 0, BROADCAST_BD, 1, false);
+    let first = BROADCAST_BDS + place as u8 * CHAIN;
+    chain(p, sender, first, packets);
+    p.start_dma(sender, Direction::MM2S, 0, first, 1, false);
 
     // Down: a word of each half once all of it is there, then the runs.
     let shim = Tile::new(HALVES[0], 0);
@@ -508,7 +520,7 @@ pub(super) fn encode(
         length: halves.len() as u32,
         ..Default::default()
     };
-    let mut writes = vec![(address(ARG_COMMANDS, RECEIPTS), receipt)];
+    let mut writes = vec![(address(ARG_POOL, host.receipt), receipt)];
     for (half, first, words, offset) in runs {
         let mut bd = read(slot, half, first, words);
         (bd.acquire, bd.release) = (None, None);
@@ -519,9 +531,9 @@ pub(super) fn encode(
         };
         writes.push((address(ARG_POOL, offset), bd));
     }
-    chain(p, sender, WRITER_BD, reads);
-    shim_chain(p, shim, &WRITER_BDS, writes);
-    p.start_dma(sender, Direction::MM2S, 1, WRITER_BD, 1, false);
-    p.start_dma(shim, Direction::S2MM, 0, WRITER_BDS[0], 1, true);
-    p.wait_dma(shim.column, Direction::S2MM, 0);
+    let first = WRITER_BDS + place as u8 * CHAIN;
+    chain(p, sender, first, reads);
+    shim_chain(p, shim, &SHIM_WRITER_BDS[place], writes);
+    p.start_dma(sender, Direction::MM2S, 1, first, 1, false);
+    p.start_dma(shim, Direction::S2MM, 0, SHIM_WRITER_BDS[place][0], 1, true);
 }
