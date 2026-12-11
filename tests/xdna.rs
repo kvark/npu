@@ -112,12 +112,18 @@ fn refusals() {
     let w = g.parameter("w", TensorType::new(&[64, 4096], DType::BF16));
     let y = g.matmul_bt(x, w);
     let z = g.silu(y);
-    g.set_outputs(&[z]);
+    let x = g.input("tokens", TensorType::f32(&[5, 576]));
+    let w = g.parameter("v", TensorType::new(&[64, 576], DType::BF16));
+    let v = g.matmul_bt(x, w);
+    g.set_outputs(&[z, v]);
     let Some(session) = on_npu(g) else {
         return;
     };
-    let refusal = (y, "4096 columns, over 2048".to_string());
-    assert_eq!(session.cpu_operations(), [refusal]);
+    let refusals = [
+        (y, "4096 columns, over 2048".to_string()),
+        (v, "5 tokens, over 4 operations".to_string()),
+    ];
+    assert_eq!(session.cpu_operations(), refusals);
 }
 
 #[test]
@@ -237,7 +243,7 @@ fn ranges() {
 
 #[test]
 fn chained() {
-    for tokens in [1, 5] {
+    for tokens in [1, 4] {
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[tokens, 576]));
         let w = g.parameter("w", TensorType::new(&[576, 576], DType::BF16));
