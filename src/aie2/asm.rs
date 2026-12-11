@@ -8,6 +8,10 @@
 //!
 //! Memory accesses are ordered per pointer register: different pointers are
 //! taken to point to different buffers.
+//!
+//! Each bundle takes the smallest format that holds it, but blocks and the
+//! returns of calls start at multiples of 16 bytes: bundles before them grow
+//! to get there.
 
 use super::isa::{Bundle, Inst, Kind, UNITS, set_target};
 
@@ -22,8 +26,10 @@ const MEMORY_STAGE: usize = 5;
 const LOCK_TO_MEMORY: usize = 4;
 /// Cycles from a memory access to `done`.
 const MEMORY_TO_DONE: usize = 6;
-/// Program memory of a core.
-const MAX_BUNDLES: usize = 16 * 1024 / 16;
+/// Program memory of a core, in bytes.
+const MAX_CODE: usize = 16 * 1024;
+/// Alignment of jump targets.
+const ALIGN: usize = 16;
 
 pub struct Assembler {
     bundles: Vec<Bundle>,
@@ -48,6 +54,21 @@ pub struct Assembler {
     memory: usize,
     labels: Vec<Option<usize>>,
     jumps: Vec<(usize, Label)>,
+    /// Bundles to start at an aligned address.
+    aligned: Vec<usize>,
+}
+
+/// Machine code, for program memory at address 0.
+pub struct Code {
+    pub bytes: Vec<u8>,
+    /// Byte address of each label.
+    labels: Vec<u32>,
+}
+
+impl Code {
+    pub fn address(&self, label: Label) -> u32 {
+        self.labels[label.0]
+    }
 }
 
 impl Default for Assembler {
@@ -66,6 +87,7 @@ impl Default for Assembler {
             memory: 0,
             labels: Vec::new(),
             jumps: Vec::new(),
+            aligned: Vec::new(),
         }
     }
 }
@@ -82,6 +104,7 @@ impl Assembler {
         self.bundles.resize(start, Bundle::default());
         self.floor = start;
         self.labels[label.0] = Some(start);
+        self.aligned.push(start);
     }
 
     /// The first cycle where nothing issued before is still in flight.
@@ -198,24 +221,80 @@ impl Assembler {
                 self.bundles
                     .resize(cycle + 1 + DELAY_SLOTS, Bundle::default());
                 self.floor = self.bundles.len();
+                // Where a call returns.
+                self.aligned.push(self.floor);
             }
         }
     }
 
-    /// The byte address of a bound label.
-    pub fn address(&self, label: Label) -> u32 {
-        self.labels[label.0].expect("Unbound label") as u32 * 16
+    /// Sizes in bytes of the bundles: the smallest that keep the aligned
+    /// bundles aligned.
+    fn layout(&self) -> Vec<u8> {
+        let mut aligned = vec![false; self.bundles.len() + 1];
+        for &i in self.aligned.iter().chain(&[self.bundles.len()]) {
+            aligned[i] = true;
+        }
+        let mut sizes = Vec::with_capacity(self.bundles.len());
+        let mut start = 0;
+        for end in (1..aligned.len()).filter(|&i| aligned[i]) {
+            // The fewest bytes for each remainder modulo `ALIGN`, and the
+            // choices that lead there.
+            let mut best = [None; ALIGN];
+            best[0] = Some(0);
+            let mut choices = Vec::new();
+            for bundle in &self.bundles[start..end] {
+                let mut next = [None; ALIGN];
+                let mut choice = [(0, 0); ALIGN];
+                for (rest, total) in best.iter().enumerate() {
+                    let Some(total) = *total else { continue };
+                    for size in bundle.sizes() {
+                        let r = (rest + size as usize) % ALIGN;
+                        let t = total + size as usize;
+                        if next[r].is_none_or(|n| t < n) {
+                            next[r] = Some(t);
+                            choice[r] = (size, rest);
+                        }
+                    }
+                }
+                best = next;
+                choices.push(choice);
+            }
+            let first = sizes.len();
+            let mut rest = 0;
+            for choice in choices.iter().rev() {
+                let (size, previous) = choice[rest];
+                sizes.push(size);
+                rest = previous;
+            }
+            sizes[first..].reverse();
+            start = end;
+        }
+        sizes
     }
 
-    /// Machine code, for program memory at address 0.
-    pub fn finish(mut self) -> Vec<u8> {
-        for &(cycle, label) in self.jumps.iter() {
-            let target = self.labels[label.0].expect("Unbound label") * 16;
-            let lng = self.bundles[cycle].lng.as_mut().unwrap();
-            *lng = set_target(*lng, target);
+    pub fn finish(mut self) -> Code {
+        let sizes = self.layout();
+        let mut addresses = vec![0];
+        for &size in &sizes {
+            addresses.push(addresses.last().unwrap() + size as usize);
         }
-        let size = self.bundles.len();
-        assert!(size <= MAX_BUNDLES, "Code is too big: {size} bundles");
-        self.bundles.iter().flat_map(Bundle::encode).collect()
+        let labels: Vec<u32> = self
+            .labels
+            .iter()
+            .map(|l| addresses[l.expect("Unbound label")] as u32)
+            .collect();
+        for &(cycle, label) in self.jumps.iter() {
+            let lng = self.bundles[cycle].lng.as_mut().unwrap();
+            *lng = set_target(*lng, labels[label.0] as usize);
+        }
+        let bytes: Vec<u8> = self
+            .bundles
+            .iter()
+            .zip(sizes)
+            .flat_map(|(bundle, size)| bundle.encode(size))
+            .collect();
+        let size = bytes.len();
+        assert!(size <= MAX_CODE, "Code is too big: {size} bytes");
+        Code { bytes, labels }
     }
 }

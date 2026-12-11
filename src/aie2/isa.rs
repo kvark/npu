@@ -632,36 +632,18 @@ impl Bundle {
         }
         .filter(|s| s.is_none())
     }
-
-    pub fn encode(&self) -> [u8; 16] {
-        const NOPM: u64 = 0b111000;
-        const NOPV: u64 = 0b01_1110_0000;
-        let alu_mv = match self.lng {
-            Some(lng) => (lng as u128) << 1,
-            None => {
-                let (alu, mv) = (self.alu.unwrap_or(0), self.mv.unwrap_or(NOPM));
-                (alu as u128) << 23 | (mv as u128) << 1 | 1
-            }
-        };
-        let bits = (self.ldb.unwrap_or(0) as u128) << 112
-            | (self.lda.unwrap_or(0) as u128) << 91
-            | (self.st.unwrap_or(0) as u128) << 70
-            | alu_mv << 27
-            | (self.vec.unwrap_or(NOPV) as u128) << 1;
-        bits.to_le_bytes()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn bundle(insts: &[Inst]) -> [u8; 16] {
+    fn bundle(insts: &[Inst]) -> Vec<u8> {
         let mut b = Bundle::default();
         for inst in insts {
             *b.slot(inst.slot).unwrap() = Some(inst.bits);
         }
-        b.encode()
+        b.encode(16)
     }
 
     /// Bundles as Peano encodes them.
