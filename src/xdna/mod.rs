@@ -19,7 +19,7 @@ mod math;
 use std::{cell::Cell, ops::Range as Words};
 
 use crate::{
-    ArrayInfo, Bf16, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, Device,
+    ArrayInfo, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, DType, Device,
     HwContextDesc, Memory, NotSupportedError, SyncDirection,
     aie2::{BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
     amdxdna::{Buffer, CommandEncoder, Context, HwContext},
@@ -458,34 +458,58 @@ impl Backend {
     }
 
     /// Updates the NPU's copies of a parameter: blocks of 16 rows,
-    /// transposed.
+    /// transposed. `int8` ones go as nibbles, see `core::int8_block`, with
+    /// their scales.
     pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
         let Some(placements) = self.lowerer.placements.get(&id) else {
             return;
         };
-        let shape = &graph.node(id).ty.shape;
-        let (rows, columns) = (shape[0], shape[1]);
-        let source =
-            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const Bf16, rows * columns) };
+        let ty = &graph.node(id).ty;
+        let (rows, columns) = (ty.shape[0], ty.shape[1]);
         let block = core::BLOCK * columns;
+        let target = |offset: usize, bytes: usize| unsafe {
+            std::slice::from_raw_parts_mut(self.weights.data().add(offset), bytes)
+        };
+        let sync = |offset: usize, bytes: usize| {
+            let piece = self.weights.at(offset as u64);
+            (self.context)
+                .sync_buffer(piece, bytes as u64, SyncDirection::ToDevice)
+                .unwrap();
+        };
         for placement in placements {
-            for (i, rows) in source.chunks(block).enumerate() {
-                let offset = placement.offset + i * placement.stride;
-                let target = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        self.weights.data().add(offset) as *mut Bf16,
-                        block,
-                    )
-                };
-                for column in 0..columns {
-                    for row in 0..core::BLOCK {
-                        target[column * core::BLOCK + row] = rows[row * columns + column];
+            let first = placement.block * core::BLOCK;
+            match ty.dtype {
+                DType::BF16 => {
+                    let source = |row: usize, column: usize| {
+                        let at = 2 * ((first + row) * columns + column);
+                        [data[at], data[at + 1]]
+                    };
+                    let weights = target(placement.offset, block * 2);
+                    for (i, value) in weights.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        *value = source(i % core::BLOCK, i / core::BLOCK);
                     }
+                    sync(placement.offset, block * 2);
                 }
-                let piece = self.weights.at(offset as u64);
-                (self.context)
-                    .sync_buffer(piece, (block * 2) as u64, SyncDirection::ToDevice)
-                    .unwrap();
+                DType::Q8 => {
+                    let (scales, values) = data.split_at(rows * 4);
+                    let stored = |row: usize, column: usize| {
+                        (values[(first + row) * columns + column] as i8 as i32 + 128) as u8
+                    };
+                    let weights = target(placement.offset, block);
+                    for (pair, bytes) in weights.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                        bytes.fill(0);
+                        for k in 0..64 {
+                            let (high, column, row) = (k / 32, 2 * pair + k / 16 % 2, k % 16);
+                            let nibble = stored(row, column) >> (4 * high) & 15;
+                            bytes[k / 2] |= nibble << (4 * (k % 2));
+                        }
+                    }
+                    sync(placement.offset, block);
+                    let scales = &scales[first * 4..][..core::BLOCK * 4];
+                    target(placement.scales, scales.len()).copy_from_slice(scales);
+                    sync(placement.scales, scales.len());
+                }
+                _ => unreachable!(),
             }
         }
     }

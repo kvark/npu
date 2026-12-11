@@ -274,7 +274,9 @@ pub fn lshl(d: Reg, a: Reg, b: Reg) -> Inst {
 pub fn lt(d: Reg, a: Reg, b: Reg) -> Inst {
     alu(0b10101, d, a, b)
 }
+/// `d = a + imm`, from -64 to 63.
 pub fn add_imm(d: Reg, a: Reg, imm: i32) -> Inst {
+    assert!((-64..64).contains(&imm), "{imm} is out of range");
     let bits = field(r(a), 5, 15) | field(r(d), 5, 10) | field(imm as i64, 7, 3) | 0b110;
     Inst::new(Slot::Alu, bits).def(d, 1).uses(&[a], 1)
 }

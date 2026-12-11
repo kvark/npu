@@ -44,6 +44,11 @@ fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
                 npu.set(name, &values);
                 cpu.set(name, &values);
             }
+            DType::Q8 => {
+                let bytes = npu::quantize_q8(&values, *node.ty.shape.last().unwrap());
+                npu.set_bytes(name, &bytes);
+                cpu.set_bytes(name, &bytes);
+            }
             _ => {
                 let values: Vec<Bf16> = values.into_iter().map(Bf16::from_f32).collect();
                 npu.set(name, &values);
@@ -87,13 +92,21 @@ fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
 
 #[test]
 fn matrix_vector() {
-    for (rows, columns, tokens) in [(16, 64, 1), (576, 576, 1), (1536, 576, 2), (576, 1536, 1)] {
-        let mut g = Graph::new();
-        let x = g.input("x", TensorType::f32(&[tokens, columns]));
-        let w = g.parameter("w", TensorType::new(&[rows, columns], DType::BF16));
-        let y = g.matmul_bt(x, w);
-        g.set_outputs(&[y]);
-        compare(g, 0, 1e-4);
+    for dtype in [DType::BF16, DType::Q8] {
+        for (rows, columns, tokens) in [
+            (16, 64, 1),
+            (576, 576, 1),
+            (1536, 576, 2),
+            (576, 1536, 1),
+            (8192, 576, 1),
+        ] {
+            let mut g = Graph::new();
+            let x = g.input("x", TensorType::f32(&[tokens, columns]));
+            let w = g.parameter("w", TensorType::new(&[rows, columns], dtype));
+            let y = g.matmul_bt(x, w);
+            g.set_outputs(&[y]);
+            compare(g, 0, 1e-4);
+        }
     }
 }
 
@@ -207,10 +220,15 @@ fn chained() {
 /// before them, and with residuals and `silu(gate) * up` after them.
 #[test]
 fn fused() {
-    for tokens in [1, 3] {
+    for (tokens, dtype) in [
+        (1, DType::BF16),
+        (3, DType::BF16),
+        (1, DType::Q8),
+        (2, DType::Q8),
+    ] {
         let mut g = Graph::new();
         let matrix = |g: &mut Graph, name: &str, rows, columns| {
-            g.parameter(name, TensorType::new(&[rows, columns], DType::BF16))
+            g.parameter(name, TensorType::new(&[rows, columns], dtype))
         };
         let x = g.input("x", TensorType::f32(&[tokens, 576]));
         let n1 = g.parameter("n1", TensorType::new(&[576], DType::BF16));
