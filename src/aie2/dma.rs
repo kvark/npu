@@ -11,6 +11,20 @@ pub struct Lock {
     pub value: i8,
 }
 
+/// The tile whose memory and locks the DMA of a memory tile uses: its own,
+/// or that of its west or east neighbor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Side {
+    West,
+    #[default]
+    Own,
+    East,
+}
+
+/// Bytes of memory and locks of a memory tile.
+pub const MEMORY_TILE_BYTES: u32 = 0x8_0000;
+pub const MEMORY_TILE_LOCKS: u8 = 64;
+
 /// One transfer of a DMA channel. Sizes and steps count 32-bit words.
 #[derive(Clone, Debug, Default)]
 pub struct BufferDescriptor {
@@ -24,6 +38,8 @@ pub struct BufferDescriptor {
     pub acquire: Option<Lock>,
     pub release: Option<Lock>,
     pub next: Option<u8>,
+    /// In memory tiles, whose memory and locks.
+    pub side: Side,
 }
 
 struct Layout {
@@ -71,14 +87,19 @@ impl BufferDescriptor {
     }
 
     /// Lock fields, given the positions of the release value, release ID,
-    /// acquire enable and acquire value. Acquire IDs are at bit 0.
-    fn locks(&self, [release_value, release_id, acquire, acquire_value]: [u32; 4]) -> u32 {
+    /// acquire enable and acquire value, and the first lock of the tile.
+    /// Acquire IDs are at bit 0.
+    fn locks(
+        &self,
+        [release_value, release_id, acquire, acquire_value]: [u32; 4],
+        first: u8,
+    ) -> u32 {
         let value = |v: i8| (v as u32) & 0x7F;
-        let release = (self.release).map_or(0, |l| {
-            value(l.value) << release_value | (l.id as u32) << release_id
-        });
+        let id = |l: Lock| (first + l.id) as u32;
+        let release =
+            (self.release).map_or(0, |l| value(l.value) << release_value | id(l) << release_id);
         let acquire = (self.acquire).map_or(0, |l| {
-            1 << acquire | value(l.value) << acquire_value | l.id as u32
+            1 << acquire | value(l.value) << acquire_value | id(l)
         });
         release | acquire
     }
@@ -87,6 +108,7 @@ impl BufferDescriptor {
         let (next, use_next) = (self.next.unwrap_or(0) as u32, self.next.is_some() as u32);
         let [(s0, w0), (s1, w1), (s2, w2)] = [0, 1, 2].map(|i| self.dimension(i));
         let (s3, _) = self.dimension(3);
+        assert!(self.side == Side::Own || kind == TileKind::Memory);
         match kind {
             TileKind::Compute => {
                 assert_eq!(self.address % 4, 0);
@@ -97,20 +119,24 @@ impl BufferDescriptor {
                     s1 << 13 | s0,
                     w1 << 21 | w0 << 13 | s2,
                     0,
-                    next << 27 | use_next << 26 | 1 << 25 | self.locks([18, 13, 12, 5]),
+                    next << 27 | use_next << 26 | 1 << 25 | self.locks([18, 13, 12, 5], 0),
                 ]
             }
             TileKind::Memory => {
-                assert_eq!(self.address % 4, 0);
+                // West, own and east memory and locks follow each other.
+                assert!(self.address.is_multiple_of(4) && self.address < MEMORY_TILE_BYTES);
+                let side = self.side as u32;
+                let address = side * MEMORY_TILE_BYTES + self.address;
+                let first = side as u8 * MEMORY_TILE_LOCKS;
                 vec![
                     self.length,
-                    next << 20 | use_next << 19 | (self.address / 4),
+                    next << 20 | use_next << 19 | (address / 4),
                     w0 << 17 | s0,
                     w1 << 17 | s1,
                     w2 << 17 | s2,
                     s3,
                     0,
-                    1 << 31 | self.locks([24, 16, 15, 8]),
+                    1 << 31 | self.locks([24, 16, 15, 8], first),
                 ]
             }
             TileKind::Shim => {
@@ -125,7 +151,7 @@ impl BufferDescriptor {
                     BURST | w1 << 20 | s1,
                     AXCACHE | s2,
                     0,
-                    next << 27 | use_next << 26 | 1 << 25 | self.locks([18, 13, 12, 5]),
+                    next << 27 | use_next << 26 | 1 << 25 | self.locks([18, 13, 12, 5], 0),
                 ]
             }
         }
