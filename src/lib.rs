@@ -15,6 +15,8 @@ pub mod amdxdna;
 mod cpu;
 pub mod ir;
 mod session;
+#[cfg(target_os = "linux")]
+mod xdna;
 
 use std::fmt;
 

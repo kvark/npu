@@ -9,7 +9,7 @@ fn matmul_bf16_weights() {
     let w = g.parameter("w", TensorType::new(&[3, 2], DType::BF16));
     let y = g.matmul_bt(a, w);
     g.set_outputs(&[y]);
-    let mut s = Session::new(g);
+    let mut s = Session::new_cpu(g);
     s.set("a", &[1.0f32, 2.0]);
     let w: Vec<Bf16> = [1.0, 2.0, 3.0, 4.0, -1.0, 0.5].map(Bf16::from_f32).to_vec();
     s.set("w", &w);
@@ -24,7 +24,7 @@ fn rope_at_origin_is_identity() {
     let pos = g.input("pos", TensorType::new(&[1], DType::U32));
     let y = g.rope(x, pos, 10000.0);
     g.set_outputs(&[y]);
-    let mut s = Session::new(g);
+    let mut s = Session::new_cpu(g);
     let data: Vec<f32> = (0..8).map(|i| i as f32).collect();
     s.set("x", &data);
     s.set("pos", &[0u32]);
@@ -44,7 +44,7 @@ fn attention_over_state() {
     let zero = g.input("zero", TensorType::f32(&[1, 1, 2]));
     let y = g.attention(zero, cache, cache, pos);
     g.set_outputs(&[y]);
-    let mut s = Session::new(g);
+    let mut s = Session::new_cpu(g);
     s.set("zero", &[0.0f32; 2]);
     let mut outputs = Vec::new();
     for (i, value) in [[1.0f32, 2.0], [3.0, 6.0]].iter().enumerate() {

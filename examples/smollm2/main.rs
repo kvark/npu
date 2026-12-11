@@ -1,6 +1,6 @@
 //! SmolLM2 text generation, with the model expressed in the npu IR.
 //!
-//! Usage: smollm2 <model-dir> [prompt] [max-tokens]
+//! Usage: smollm2 [--cpu] <model-dir> [prompt] [max-tokens]
 //!
 //! The directory holds `config.json`, `tokenizer.json` and
 //! `model.safetensors` of a SmolLM2 model from Hugging Face, such as
@@ -134,9 +134,11 @@ fn load_weights(session: &mut Session, path: &Path) {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let cpu = all.iter().any(|a| a == "--cpu");
+    let mut args = all.into_iter().filter(|a| a != "--cpu");
     let Some(dir) = args.next() else {
-        eprintln!("Usage: smollm2 <model-dir> [prompt] [max-tokens]");
+        eprintln!("Usage: smollm2 [--cpu] <model-dir> [prompt] [max-tokens]");
         std::process::exit(2);
     };
     let dir = Path::new(&dir);
@@ -147,7 +149,17 @@ fn main() {
 
     let config = Config::load(&dir.join("config.json"));
     let tokenizer = tokenizer::Tokenizer::load(&dir.join("tokenizer.json"));
-    let mut session = Session::new(build(&config, 1));
+    let graph = build(&config, 1);
+    let mut session = match cpu {
+        true => Session::new_cpu(graph),
+        false => Session::new(graph),
+    };
+    let backend = if session.has_npu() {
+        "NPU and CPU"
+    } else {
+        "CPU"
+    };
+    eprintln!("Running on the {backend}");
     load_weights(&mut session, &dir.join("model.safetensors"));
 
     let prompt_ids = tokenizer.encode(&prompt);

@@ -96,6 +96,7 @@ fn program(code: &[u8]) -> Program {
     p.shim_buffer_descriptor(shim, 0, &whole, 0);
     p.start_dma(shim, Direction::MM2S, 0, 0, 1, false);
     p.shim_buffer_descriptor(shim, 1, &whole, 1);
+    p.enable_tokens(shim, Direction::S2MM, 0);
     p.start_dma(shim, Direction::S2MM, 0, 1, 1, true);
     p.wait_dma(0, Direction::S2MM, 0);
     p

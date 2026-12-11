@@ -169,9 +169,21 @@ impl Program {
         self.mask_write(tile, control, CHANNEL_RESET, 0);
     }
 
+    /// Makes a shim channel issue task completion tokens when asked by
+    /// [`start_dma`](Self::start_dma), to be waited on with [`Command::Sync`].
+    pub fn enable_tokens(&mut self, tile: Tile, direction: Direction, channel: u8) {
+        assert_eq!(
+            tile.kind(),
+            TileKind::Shim,
+            "Only shim tasks can be waited on"
+        );
+        self.route_tokens(tile);
+        let control = Self::channel(tile, direction, channel);
+        self.mask_write(tile, control, 0x1F << 8, TOKEN_CONTROLLER << 8);
+    }
+
     /// Queues a task on a DMA channel: `repeat` runs of the descriptor chain
-    /// starting at `bd`. With `token`, completion can be waited on by
-    /// [`Command::Sync`] (shim channels only).
+    /// starting at `bd`, issuing a completion token if `token`.
     pub fn start_dma(
         &mut self,
         tile: Tile,
@@ -182,17 +194,7 @@ impl Program {
         token: bool,
     ) {
         assert!(repeat >= 1);
-        let control = Self::channel(tile, direction, channel);
-        if token {
-            assert_eq!(
-                tile.kind(),
-                TileKind::Shim,
-                "Only shim tasks can be waited on"
-            );
-            self.route_tokens(tile);
-            self.mask_write(tile, control, 0x1F << 8, TOKEN_CONTROLLER << 8);
-        }
-        let queue = control + 4;
+        let queue = Self::channel(tile, direction, channel) + 4;
         let value = (token as u32) << 31 | ((repeat - 1) as u32) << 16 | bd as u32;
         self.write(tile, queue, value);
     }

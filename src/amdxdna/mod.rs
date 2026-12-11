@@ -239,6 +239,24 @@ unsafe fn map(fd: RawFd, offset: u64, size: usize) -> io::Result<*mut u8> {
     }
 }
 
+/// Writes back and invalidates the cache lines over a range.
+#[cfg(target_arch = "x86_64")]
+fn flush_cache(data: *const u8, size: usize) {
+    use std::arch::x86_64::{_mm_clflush, _mm_mfence};
+    const LINE: usize = 64;
+    let start = data as usize & !(LINE - 1);
+    let end = data as usize + size;
+    // `clflush` is in the x86-64 baseline and ordered with respect to writes;
+    // the fences order it with everything else.
+    unsafe {
+        _mm_mfence();
+        for line in (start..end).step_by(LINE) {
+            _mm_clflush(line as *const u8);
+        }
+        _mm_mfence();
+    }
+}
+
 fn page_size() -> u64 {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
@@ -577,20 +595,29 @@ impl Context {
     ) -> Result<(), DeviceError> {
         debug_assert!(piece.offset + size <= piece.buffer.size);
         // The driver's cache maintenance is the same for both directions:
-        // `clflush` of the range, which writes back and invalidates. With
-        // `FROM_DEVICE` it additionally syncs hardware-context debug buffers,
-        // and until Linux 7.0 it does so unconditionally, failing with EINVAL
-        // for any other BO (fixed upstream by checking `assigned_hwctx`).
-        // We have no debug buffers, so always ask for `TO_DEVICE`.
+        // `clflush`, which writes back and invalidates, over the whole BO
+        // whatever the range. On x86 we flush just the range ourselves.
         let _ = direction;
-        let mut sync = sys::SyncBo {
-            handle: piece.buffer.handle,
-            direction: sys::SYNC_DIRECT_TO_DEVICE,
-            offset: piece.offset,
-            size,
-        };
-        ioctl(self.fd(), sys::DRM_IOCTL_AMDXDNA_SYNC_BO, &mut sync)
-            .map_err(|e| device_error("sync BO", e))
+        #[cfg(target_arch = "x86_64")]
+        {
+            flush_cache(piece.data(), size as usize);
+            Ok(())
+        }
+        // With `FROM_DEVICE` the driver additionally syncs hardware-context
+        // debug buffers, and until Linux 7.0 it does so unconditionally,
+        // failing with EINVAL for any other BO. We have no debug buffers, so
+        // always ask for `TO_DEVICE`.
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let mut sync = sys::SyncBo {
+                handle: piece.buffer.handle,
+                direction: sys::SYNC_DIRECT_TO_DEVICE,
+                offset: piece.offset,
+                size,
+            };
+            ioctl(self.fd(), sys::DRM_IOCTL_AMDXDNA_SYNC_BO, &mut sync)
+                .map_err(|e| device_error("sync BO", e))
+        }
     }
 
     pub fn create_hw_context(&self, desc: HwContextDesc) -> Result<HwContext, DeviceError> {

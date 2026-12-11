@@ -1,4 +1,7 @@
 //! Running a graph.
+//!
+//! All values live in one pool of memory. With an NPU, the pool is shared
+//! with it, and the operations it supports run there; the CPU runs the rest.
 
 use std::collections::HashMap;
 
@@ -7,31 +10,63 @@ use crate::{
     ir::{Element, Graph, NodeId, Op},
 };
 
+/// A step of a run.
+pub(crate) enum Step {
+    Cpu(NodeId),
+    /// A segment of operations on the NPU.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Npu(usize),
+}
+
+/// Values are aligned to cache lines, which keeps the CPU and the NPU from
+/// sharing one.
+const ALIGNMENT: usize = 64;
+
+enum Pool {
+    Host {
+        _memory: Box<[[u8; ALIGNMENT]]>,
+    },
+    #[cfg(target_os = "linux")]
+    Npu(Box<crate::xdna::Backend>),
+}
+
 /// A graph with storage for all of its values, ready to run.
 pub struct Session {
     graph: Graph,
-    /// Allocation holding each node's value.
-    storage: Vec<usize>,
-    allocations: Vec<Box<[u32]>>,
+    /// Byte offset of each node's value in the pool.
+    offsets: Vec<usize>,
+    pool: Pool,
+    base: *mut u8,
+    plan: Vec<Step>,
     /// Inputs, parameters and states by name.
     names: HashMap<String, NodeId>,
 }
 
 impl Session {
+    /// Runs on the NPU if there is one, on the CPU otherwise.
     pub fn new(graph: Graph) -> Self {
-        let mut storage = Vec::with_capacity(graph.nodes().len());
-        let mut allocations = Vec::new();
+        Self::with_npu(graph, true)
+    }
+
+    /// Runs on the CPU only.
+    pub fn new_cpu(graph: Graph) -> Self {
+        Self::with_npu(graph, false)
+    }
+
+    fn with_npu(graph: Graph, npu: bool) -> Self {
+        let mut offsets = Vec::with_capacity(graph.nodes().len());
+        let mut size = 0;
         let mut names = HashMap::new();
         for (id, node) in graph.nodes().iter().enumerate() {
-            let index = match node.op.alias() {
-                Some(input) => storage[node.inputs[input] as usize],
+            let offset = match node.op.alias() {
+                Some(input) => offsets[node.inputs[input] as usize],
                 None => {
-                    let words = node.ty.size().div_ceil(size_of::<u32>());
-                    allocations.push(vec![0; words].into_boxed_slice());
-                    allocations.len() - 1
+                    let offset = size;
+                    size += node.ty.size().next_multiple_of(ALIGNMENT);
+                    offset
                 }
             };
-            storage.push(index);
+            offsets.push(offset);
             if let Op::Input { ref name } | Op::Parameter { ref name } | Op::State { ref name } =
                 node.op
             {
@@ -39,10 +74,30 @@ impl Session {
                 assert!(previous.is_none(), "Duplicate name '{name}'");
             }
         }
+
+        #[cfg(target_os = "linux")]
+        if npu && let Some((backend, plan)) = crate::xdna::Backend::new(&graph, &offsets, size) {
+            let base = backend.pool();
+            unsafe { base.write_bytes(0, size) };
+            return Self {
+                graph,
+                offsets,
+                pool: Pool::Npu(Box::new(backend)),
+                base,
+                plan,
+                names,
+            };
+        }
+        let _ = npu;
+        let mut host = vec![[0; ALIGNMENT]; size / ALIGNMENT].into_boxed_slice();
+        let base = host.as_mut_ptr() as *mut u8;
+        let plan = (0..graph.nodes().len() as NodeId).map(Step::Cpu).collect();
         Self {
             graph,
-            storage,
-            allocations,
+            offsets,
+            pool: Pool::Host { _memory: host },
+            base,
+            plan,
             names,
         }
     }
@@ -51,26 +106,37 @@ impl Session {
         &self.graph
     }
 
-    fn bytes_mut(&mut self, name: &str) -> &mut [u8] {
-        let id = *self
+    /// Whether operations run on an NPU.
+    pub fn has_npu(&self) -> bool {
+        !matches!(self.pool, Pool::Host { .. })
+    }
+
+    fn bytes_mut(&mut self, id: NodeId) -> &mut [u8] {
+        let size = self.graph.node(id).ty.size();
+        unsafe { std::slice::from_raw_parts_mut(self.base.add(self.offsets[id as usize]), size) }
+    }
+
+    fn named(&self, name: &str) -> NodeId {
+        *self
             .names
             .get(name)
-            .unwrap_or_else(|| panic!("No input, parameter or state named '{name}'"));
-        let size = self.graph.node(id).ty.size();
-        let allocation = &mut self.allocations[self.storage[id as usize]];
-        let ptr = allocation.as_mut_ptr() as *mut u8;
-        unsafe { std::slice::from_raw_parts_mut(ptr, size) }
+            .unwrap_or_else(|| panic!("No input, parameter or state named '{name}'"))
     }
 
     /// Sets an input, parameter or state from its raw little-endian bytes.
     pub fn set_bytes(&mut self, name: &str, data: &[u8]) {
-        let bytes = self.bytes_mut(name);
+        let id = self.named(name);
+        let bytes = self.bytes_mut(id);
         assert_eq!(bytes.len(), data.len(), "Size of '{name}' differs");
         bytes.copy_from_slice(data);
+        #[cfg(target_os = "linux")]
+        if let Pool::Npu(ref backend) = self.pool {
+            backend.set_parameter(&self.graph, id, data);
+        }
     }
 
     pub fn set<T: Element>(&mut self, name: &str, data: &[T]) {
-        let id = self.names[name];
+        let id = self.named(name);
         assert_eq!(
             self.graph.node(id).ty.dtype,
             T::DTYPE,
@@ -83,9 +149,9 @@ impl Session {
 
     /// Zeroes all states.
     pub fn reset(&mut self) {
-        for id in 0..self.graph.nodes().len() {
-            if let Op::State { .. } = self.graph.nodes()[id].op {
-                self.allocations[self.storage[id]].fill(0);
+        for id in 0..self.graph.nodes().len() as NodeId {
+            if let Op::State { .. } = self.graph.node(id).op {
+                self.bytes_mut(id).fill(0);
             }
         }
     }
@@ -94,25 +160,33 @@ impl Session {
         let id = self.graph.outputs()[index];
         let ty = &self.graph.node(id).ty;
         assert_eq!(ty.dtype, T::DTYPE, "Type of output {index} differs");
-        let allocation = &self.allocations[self.storage[id as usize]];
-        let ptr = allocation.as_ptr() as *const T;
-        unsafe { std::slice::from_raw_parts(ptr, ty.num_elements()) }
+        let data = unsafe { self.base.add(self.offsets[id as usize]) } as *const T;
+        unsafe { std::slice::from_raw_parts(data, ty.num_elements()) }
     }
 
     pub fn run(&mut self) {
-        let pointers: Vec<*mut u8> = (self.allocations.iter_mut())
-            .map(|a| a.as_mut_ptr() as *mut u8)
-            .collect();
         let tensor = |id: NodeId| cpu::Tensor {
-            data: pointers[self.storage[id as usize]],
+            data: unsafe { self.base.add(self.offsets[id as usize]) },
             ty: &self.graph.node(id).ty,
         };
         let mut inputs = Vec::new();
-        for (id, node) in self.graph.nodes().iter().enumerate() {
-            inputs.clear();
-            inputs.extend(node.inputs.iter().map(|&input| tensor(input)));
-            // Distinct nodes have distinct allocations unless they alias.
-            unsafe { cpu::execute(node, &inputs, tensor(id as NodeId)) };
+        for step in self.plan.iter() {
+            match *step {
+                Step::Cpu(id) => {
+                    let node = self.graph.node(id);
+                    inputs.clear();
+                    inputs.extend(node.inputs.iter().map(|&input| tensor(input)));
+                    // Distinct nodes have distinct storage unless they alias.
+                    unsafe { cpu::execute(node, &inputs, tensor(id)) };
+                }
+                #[cfg(target_os = "linux")]
+                Step::Npu(segment) => match self.pool {
+                    Pool::Npu(ref mut backend) => backend.run_segment(segment),
+                    Pool::Host { .. } => unreachable!(),
+                },
+                #[cfg(not(target_os = "linux"))]
+                Step::Npu(_) => unreachable!(),
+            }
         }
     }
 }
