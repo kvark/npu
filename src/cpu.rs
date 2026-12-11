@@ -22,6 +22,12 @@ impl Scalar for Bf16 {
     }
 }
 
+impl Scalar for i8 {
+    fn to_f32(self) -> f32 {
+        self as f32
+    }
+}
+
 /// Storage of one tensor.
 #[derive(Clone, Copy)]
 pub(crate) struct Tensor<'a> {
@@ -35,6 +41,20 @@ impl Tensor<'_> {
     unsafe fn slice<T>(&self) -> &[T] {
         let len = self.ty.size() / size_of::<T>();
         unsafe { std::slice::from_raw_parts(self.data as *const T, len) }
+    }
+
+    /// The scales and the integers of a [`DType::Q8`] tensor.
+    ///
+    /// # Safety
+    /// As for [`Self::slice`].
+    unsafe fn q8(&self) -> (&[f32], &[i8]) {
+        let count = self.ty.num_elements();
+        let rows = count / self.ty.shape[self.ty.shape.len() - 1];
+        unsafe {
+            let scales = std::slice::from_raw_parts(self.data as *const f32, rows);
+            let values = std::slice::from_raw_parts(self.data.add(rows * 4) as *const i8, count);
+            (scales, values)
+        }
     }
 
     /// # Safety
@@ -66,6 +86,14 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 match dtype(0) {
                     DType::F32 => gather(inputs[0].slice::<f32>(), ids, out),
                     DType::BF16 => gather(inputs[0].slice::<Bf16>(), ids, out),
+                    DType::Q8 => {
+                        let (scales, values) = inputs[0].q8();
+                        gather(values, ids, out);
+                        let d = out.len() / ids.len();
+                        for (row, &id) in out.chunks_exact_mut(d).zip(ids) {
+                            row.iter_mut().for_each(|v| *v *= scales[id as usize]);
+                        }
+                    }
                     DType::U32 => unreachable!(),
                 }
             }
@@ -76,6 +104,15 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 match dtype(1) {
                     DType::F32 => matmul(a, inputs[1].slice::<f32>(), out, dims, transpose_b),
                     DType::BF16 => matmul(a, inputs[1].slice::<Bf16>(), out, dims, transpose_b),
+                    // Scales of the rows of `b`: of the columns of the result.
+                    DType::Q8 => {
+                        assert!(transpose_b, "Q8 is for the rows of a transposed matrix");
+                        let (scales, values) = inputs[1].q8();
+                        matmul(a, values, out, dims, true);
+                        for row in out.chunks_exact_mut(dims[2]) {
+                            row.iter_mut().zip(scales).for_each(|(v, s)| *v *= s);
+                        }
+                    }
                     DType::U32 => unreachable!(),
                 }
             }
@@ -100,7 +137,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 match dtype(1) {
                     DType::F32 => rms_norm(x, inputs[1].slice::<f32>(), eps, out),
                     DType::BF16 => rms_norm(x, inputs[1].slice::<Bf16>(), eps, out),
-                    DType::U32 => unreachable!(),
+                    DType::Q8 | DType::U32 => unreachable!(),
                 }
             }
             Op::Rope { theta } => {
