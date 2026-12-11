@@ -1,52 +1,51 @@
 //! The program of every core: wait for a command, run its kernel, repeat.
 //!
-//! A command is written to core memory by the transaction, along with the
-//! DMA setup that feeds the kernel, and started by setting a lock.
+//! A command is written to core memory by the transaction, after the DMA
+//! setup that feeds the kernel; its first word, the kernel, goes last. Input
+//! streams into two buffers in turn, set up once for the session: every
+//! kernel takes an even number of chunks, so each starts at the first.
 
 use crate::aie2::{Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, isa::Reg::*, isa::*};
 
 /// Core memory.
 pub mod memory {
     pub const COMMAND: u32 = 0x0000;
-    pub const X: u32 = 0x0100;
-    pub const X_HIGH: u32 = 0x1A00;
-    pub const X_LOW: u32 = 0x2600;
-    pub const W: [u32; 2] = [0x3200, 0x3600];
-    pub const Y: u32 = 0x4000;
+    pub const X_HIGH: u32 = 0x0100;
+    pub const X_LOW: u32 = 0x1100;
+    /// Input buffers.
+    pub const W: [u32; 2] = [0x2100, 0x2500];
+    pub const Y: u32 = 0x2900;
     pub const END: u32 = 0x1_0000;
 }
 /// Longest vector of a matrix product.
-pub const MAX_COLUMNS: usize = (memory::X_HIGH - memory::X) as usize / 4;
+pub const MAX_COLUMNS: usize = (memory::X_LOW - memory::X_HIGH) as usize / 2;
 
 /// Locks, with their initial values.
 pub mod lock {
-    pub const COMMAND: u8 = 0;
-    pub const X_FREE: u8 = 1;
-    pub const X_FULL: u8 = 2;
-    pub const W_FREE: u8 = 3;
-    pub const W_FULL: u8 = 4;
-    pub const Y_FREE: u8 = 5;
-    pub const Y_FULL: u8 = 6;
-    pub const INITIAL: [(u8, u8); 7] = [
-        (COMMAND, 0),
-        (X_FREE, 1),
-        (X_FULL, 0),
-        (W_FREE, 2),
-        (W_FULL, 0),
-        (Y_FREE, 1),
-        (Y_FULL, 0),
-    ];
+    pub const W_FREE: u8 = 0;
+    pub const W_FULL: u8 = 1;
+    pub const Y_FREE: u8 = 2;
+    pub const Y_FULL: u8 = 3;
+    pub const INITIAL: [(u8, u8); 4] = [(W_FREE, 2), (W_FULL, 0), (Y_FREE, 1), (Y_FULL, 0)];
 }
 
+/// Bytes of an input buffer.
+pub const CHUNK_BYTES: usize = 1024;
 /// Rows of a matrix product per accumulator.
 pub const BLOCK: usize = 16;
 /// Columns of a block per buffer of weights.
-pub const CHUNK: usize = 32;
+pub const CHUNK: usize = CHUNK_BYTES / (2 * BLOCK);
 
 /// Command words: the kernel, then its parameters.
 pub mod command {
-    /// `y = W x`, with parameters: columns / 64, blocks of rows.
+    /// `y = W x`, with parameters: columns / 64, blocks of rows, and pairs
+    /// of chunks of `x` that come first.
     pub const MATRIX_VECTOR: u32 = 1;
+}
+
+/// Pairs of chunks taken by an `f32` vector.
+pub fn vector_chunk_pairs(length: usize) -> usize {
+    (length * 4).div_ceil(2 * CHUNK_BYTES)
 }
 
 // Registers kept by all kernels.
@@ -56,6 +55,7 @@ const MODE_BF16: Reg = R(2);
 const SHIFT_HALF: Reg = R(3);
 const MODE_ACC: Reg = R(5);
 const ZEROS: Reg = X(11);
+const ZERO: Reg = R(4);
 const COMMAND_POINTER: Reg = P(7);
 
 fn lock(id: u8) -> u8 {
@@ -72,13 +72,17 @@ pub fn program() -> Vec<u8> {
     a.emit(mova(ONE, 1));
     a.emit(mova(MODE_BF16, MODE_BF16_ELEMENTWISE));
     a.emit(mova(SHIFT_HALF, -16));
-    a.emit(mova(R(4), 0));
+    a.emit(mova(ZERO, 0));
     a.emit(mova(MODE_ACC, MODE_F32));
-    a.emit(vbcst16(ZEROS, R(4)));
+    a.emit(vbcst16(ZEROS, ZERO));
     a.emit(movxm(COMMAND_POINTER, local(memory::COMMAND)));
+    // Wait for a kernel, and take it.
     let top = a.label();
     a.bind(top);
-    a.emit(acquire(lock(lock::COMMAND), MINUS_ONE));
+    let kernel = R(19);
+    a.emit(lda(kernel, COMMAND_POINTER, 0));
+    a.emit(jz(kernel, top));
+    a.emit(st(ZERO, COMMAND_POINTER, 0));
     matrix_vector(&mut a);
     a.emit(jump(top));
     a.finish()
@@ -92,35 +96,37 @@ fn matrix_vector(a: &mut Assembler) {
     let (x, x_high, x_low, w0, w1, y) = (P(0), P(1), P(2), P(3), P(4), P(5));
     a.emit(lda(chunk_pairs, COMMAND_POINTER, 4));
     a.emit(lda(blocks, COMMAND_POINTER, 8));
+    a.emit(lda(chunks_left, COMMAND_POINTER, 12));
 
     // Split `x`, 16 elements at a time.
-    a.emit(acquire(lock(lock::X_FULL), MINUS_ONE));
-    a.emit(mova(R(17), 2));
-    a.emit(lshl(groups, chunk_pairs, R(17)));
-    for (p, address) in [
-        (x, memory::X),
-        (x_high, memory::X_HIGH),
-        (x_low, memory::X_LOW),
-    ] {
-        a.emit(movxm(p, local(address)));
+    a.emit(movxm(x_high, local(memory::X_HIGH)));
+    a.emit(movxm(x_low, local(memory::X_LOW)));
+    let vector = a.label();
+    a.bind(vector);
+    for address in memory::W {
+        a.emit(acquire(lock(lock::W_FULL), MINUS_ONE));
+        a.emit(movxm(x, local(address)));
+        a.emit(mova(groups, (CHUNK_BYTES / 64) as i32));
+        let split = a.label();
+        a.bind(split);
+        let (full, back, rest, high, low) = (Bm(4), Bm(5), Bm(6), W(20), W(21));
+        a.emit(vlda_acc(Am(8), x, 0));
+        a.emit(vlda_acc(Am(9), x, 32));
+        a.emit(padda(x, 64));
+        a.emit(vconv_bf16(high, full));
+        a.emit(vconv_f32(back, high));
+        a.emit(vsub(rest, full, back, MODE_ACC));
+        a.emit(vconv_bf16(low, rest));
+        a.emit(vst(high, x_high, 0));
+        a.emit(vst(low, x_low, 0));
+        a.emit(padds(x_high, 32));
+        a.emit(padds(x_low, 32));
+        a.emit(add_imm(groups, groups, -1));
+        a.emit(jnz(groups, split));
+        a.emit(release(lock(lock::W_FREE), ONE));
     }
-    let split = a.label();
-    a.bind(split);
-    let (full, back, rest, high, low) = (Bm(4), Bm(5), Bm(6), W(20), W(21));
-    a.emit(vlda_acc(Am(8), x, 0));
-    a.emit(vlda_acc(Am(9), x, 32));
-    a.emit(padda(x, 64));
-    a.emit(vconv_bf16(high, full));
-    a.emit(vconv_f32(back, high));
-    a.emit(vsub(rest, full, back, MODE_ACC));
-    a.emit(vconv_bf16(low, rest));
-    a.emit(vst(high, x_high, 0));
-    a.emit(vst(low, x_low, 0));
-    a.emit(padds(x_high, 32));
-    a.emit(padds(x_low, 32));
-    a.emit(add_imm(groups, groups, -1));
-    a.emit(jnz(groups, split));
-    a.emit(release(lock(lock::X_FREE), ONE));
+    a.emit(add_imm(chunks_left, chunks_left, -1));
+    a.emit(jnz(chunks_left, vector));
 
     // Rows, a block at a time.
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));

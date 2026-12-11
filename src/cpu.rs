@@ -55,9 +55,6 @@ impl Tensor<'_> {
 pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
     let dtype = |i: usize| inputs[i].ty.dtype;
     let shape = |i: usize| &inputs[i].ty.shape[..];
-    if node.inputs.is_empty() || node.op == Op::Reshape {
-        return;
-    }
     unsafe {
         let out = output.slice_mut::<f32>();
         match node.op {
