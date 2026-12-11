@@ -48,9 +48,10 @@ type Range = (usize, usize);
 struct Segment {
     instructions: Buffer,
     words: u32,
-    /// Ranges of the pool the NPU reads or writes, then those it writes.
-    touched: Vec<Range>,
-    written: Vec<Range>,
+    /// Values the host writes that the NPU reads, made visible before, and
+    /// values the NPU writes that the host reads, made visible after.
+    flushed: Vec<Range>,
+    invalidated: Vec<Range>,
     /// Nodes lowered again for each run, with their words.
     dynamic: Vec<(NodeId, Words<usize>)>,
 }
@@ -334,12 +335,32 @@ impl Backend {
                 Lowered::Cpu | Lowered::Absorbed => {}
             }
         }
-        let states: Vec<Range> = (0..graph.nodes().len())
-            .filter(|&id| matches!(graph.nodes()[id].op, Op::State { .. }))
-            .map(|id| (offsets[id], graph.nodes()[id].ty.size()))
+        // Values the host writes for a run, and those it reads: inputs, and
+        // what goes in and out of CPU steps. Sessions make other values the
+        // host writes visible as it sets them.
+        let range = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
+        let cpu_steps = (plan.iter()).filter_map(|step| match *step {
+            Step::Cpu(id) => Some(id),
+            Step::Npu(_) => None,
+        });
+        let inputs = (0..graph.nodes().len() as NodeId)
+            .filter(|&id| matches!(graph.node(id).op, Op::Input { .. }));
+        let host_written: Vec<Range> = inputs.chain(cpu_steps.clone()).map(range).collect();
+        let host_read: Vec<Range> = cpu_steps
+            .flat_map(|id| graph.node(id).inputs.clone())
+            .chain(graph.outputs().iter().copied())
+            .map(range)
             .collect();
-        let shared = |&(offset, _): &Range| {
-            !(states.iter()).any(|&(start, size)| (start..start + size).contains(&offset))
+        // Those of `values` that `ranges` overlap.
+        let overlapping = |values: &[Range], ranges: &[Range]| {
+            let overlap = |a: &Range, b: &Range| a.0 < b.0 + b.1 && b.0 < a.0 + a.1;
+            let mut found: Vec<Range> = (values.iter())
+                .filter(|v| ranges.iter().any(|r| overlap(v, r)))
+                .copied()
+                .collect();
+            found.sort();
+            found.dedup();
+            found
         };
         let weights_size = lowerer.weights_size;
 
@@ -410,15 +431,12 @@ impl Backend {
                         dynamic.push((id, p.word(start)..p.word(p.commands.len())));
                     }
                 }
-                touched.retain(shared);
-                written.retain(shared);
-                touched.extend_from_slice(&written);
                 let (instructions, words) = upload(&p);
                 Segment {
                     instructions,
                     words,
-                    touched,
-                    written,
+                    flushed: overlapping(&host_written, &touched),
+                    invalidated: overlapping(&host_read, &written),
                     dynamic,
                 }
             })
@@ -583,7 +601,7 @@ impl Backend {
                 .sync_buffer(piece, size as u64, SyncDirection::ToDevice)
                 .unwrap();
         };
-        segment.touched.iter().for_each(sync);
+        segment.flushed.iter().for_each(sync);
         let (instructions, words) = (segment.instructions, segment.words);
         self.submit(instructions, words);
         let segment = &self.segments[index];
@@ -593,7 +611,7 @@ impl Backend {
                 .sync_buffer(piece, size as u64, SyncDirection::FromDevice)
                 .unwrap();
         };
-        segment.written.iter().for_each(sync);
+        segment.invalidated.iter().for_each(sync);
     }
 }
 
