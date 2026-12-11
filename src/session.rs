@@ -90,7 +90,17 @@ impl Session {
                 assert!(previous.is_none(), "Duplicate name '{name}'");
             }
         }
+        let mut session = Self::with_pool(graph, names, npu);
+        for id in 0..session.graph.nodes().len() as NodeId {
+            if let Op::Constant { ref data } = session.graph.node(id).op {
+                let data = data.clone();
+                session.write(id, &data);
+            }
+        }
+        session
+    }
 
+    fn with_pool(graph: Graph, names: HashMap<String, NodeId>, npu: bool) -> Self {
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         if npu {
             let unstored = crate::device::Backend::unstored(&graph);
@@ -184,6 +194,11 @@ impl Session {
         let id = self.named(name);
         let size = self.graph.node(id).ty.size();
         assert_eq!(size, data.len(), "Size of '{name}' differs");
+        self.write(id, data);
+    }
+
+    /// Writes the value of a node the host provides.
+    fn write(&mut self, id: NodeId, data: &[u8]) {
         let bytes = self.bytes_mut(id);
         let stored = bytes.len();
         bytes.copy_from_slice(&data[..stored]);
