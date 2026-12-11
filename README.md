@@ -41,9 +41,16 @@ cargo run --release --example smollm2 -- ~/models/SmolLM2-135M "The capital of F
 cargo run --release --example smollm2 -- --cpu ~/models/SmolLM2-135M "The capital of France is"
 ```
 
+`--int8` quantizes the matrices to `int8`, with a scale per row.
+
 On a Ryzen 7 7840HS, all of the model but the embedding lookup runs on the
-NPU, a submission per token, and generates the same text as the CPU: 53
-tokens/s at the start, 43 on average over 300 tokens (the CPU: 42 and 37).
+NPU, a submission per token, and generates the same text as the CPU. In
+tokens/s, at the start and on average over 300 tokens:
+
+| | NPU | CPU |
+|---|---|---|
+| `bf16` | 53, 43 | 42, 37 |
+| `int8` | 65, 51 | 41, 38 |
 
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
