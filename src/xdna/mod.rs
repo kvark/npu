@@ -131,8 +131,9 @@ fn setup(code: &[u8]) -> Program {
 }
 
 /// Writes the commands and DMA tasks of an operation, then waits for it.
-/// Transfers must stay inside their buffers, of `sizes` bytes by argument.
-fn encode(p: &mut Program, operation: &Operation, sizes: [usize; 2]) {
+/// Transfers must stay inside their `buffers`, by argument.
+fn encode(p: &mut Program, operation: &Operation, buffers: [Buffer; 2]) {
+    let sizes = buffers.map(|b| b.size() as usize);
     let lock = |id, value| Some(Lock { id, value });
     for task in operation {
         let streamed: usize = task.inputs.iter().map(|i| i.bytes).sum();
@@ -177,7 +178,8 @@ fn encode(p: &mut Program, operation: &Operation, sizes: [usize; 2]) {
             let count = parts.len();
             for (i, (arg, mut bd)) in parts.into_iter().enumerate() {
                 bd.next = (i + 1 < count).then_some(first + i as u8 + 1);
-                p.shim_buffer_descriptor(shim, first + i as u8, &bd, arg);
+                let address = buffers[arg as usize].device_address() + bd.address as u64;
+                p.shim_buffer_descriptor_at(shim, first + i as u8, &bd, address);
             }
         };
         let bd = |offset: usize, words: usize| BufferDescriptor {
@@ -371,7 +373,6 @@ impl Backend {
         let pool_size = lowerer.pool_size + core::CHUNK_BYTES;
         let pool = buffer("pool", pool_size, Memory::Shared);
         let weights = buffer("weights", weights_size, Memory::Shared);
-        let sizes = [pool, weights].map(|b| b.size() as usize);
 
         let upload = |program: &Program| {
             let words = program.transaction(PARTITION);
@@ -397,7 +398,7 @@ impl Backend {
                 for &(id, depends, ref operations) in nodes {
                     let start = p.commands.len();
                     for operation in operations {
-                        encode(&mut p, operation, sizes);
+                        encode(&mut p, operation, [pool, weights]);
                         for task in operation {
                             let inputs = task.inputs.iter().filter(|i| i.arg == ARG_POOL);
                             touched.extend(inputs.map(|i| (i.offset, i.bytes)));
@@ -561,10 +562,8 @@ impl Backend {
                 unreachable!()
             };
             let mut p = Program::default();
-            let sizes = [self.pool, self.weights].map(|b| b.size() as usize);
-            operations
-                .iter()
-                .for_each(|operation| encode(&mut p, operation, sizes));
+            let buffers = [self.pool, self.weights];
+            (operations.iter()).for_each(|operation| encode(&mut p, operation, buffers));
             let new = p.words();
             assert_eq!(new.len(), words.len(), "Operations changed shape");
             let target = segment.instructions.data() as *mut u32;
