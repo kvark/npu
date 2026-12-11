@@ -434,7 +434,11 @@ pub fn vmov_x(d: Reg, s: Reg) -> Inst {
 
 /// An operation on 16 lanes of 32 bits, in the move slot.
 fn lanes32(op: u64, d: Reg, a: Reg, b: Reg) -> Inst {
-    let bits = field(x(d), 4, 18) | op << 10 | field(x(a), 4, 6) | field(x(b), 4, 2) | 0b10;
+    lanes(op, d, a, b, 0b10)
+}
+/// An operation on lanes of `size` (16 bits 0b01, 32 bits 0b10).
+fn lanes(op: u64, d: Reg, a: Reg, b: Reg, size: u64) -> Inst {
+    let bits = field(x(d), 4, 18) | op << 10 | field(x(a), 4, 6) | field(x(b), 4, 2) | size;
     Inst::new(Slot::Mv, bits)
         .def(d, 2)
         .uses(&[a, b], 1)
@@ -451,6 +455,15 @@ pub fn vmin(d: Reg, mask: Reg, a: Reg, b: Reg, signed: bool) -> Inst {
     assert!((0..8).contains(&code), "{mask:?} cannot take a mask");
     let op = field(code, 3, 5) | 0b10000 | signed as u64;
     lanes32(op, d, a, b).def(mask, 2).port(port::RS_WM, 1, 1)
+}
+/// `d = max(a, b)` of 32 lanes of `bf16`. `mask` gets a bit per lane:
+/// whether `a < b`. It must be `R(16..24)`.
+pub fn vmax_bf16(d: Reg, mask: Reg, a: Reg, b: Reg) -> Inst {
+    let code = r(mask) - 16;
+    assert!((0..8).contains(&code), "{mask:?} cannot take a mask");
+    lanes(field(code, 3, 5) | 0b10110, d, a, b, 0b01)
+        .def(mask, 2)
+        .port(port::RS_WM, 1, 1)
 }
 /// Rearranges the 1024 bits of `a` and `b` as the shuffle mode in `mode`
 /// says, see [`shuffle`].
