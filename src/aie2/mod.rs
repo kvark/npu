@@ -12,7 +12,7 @@ pub mod isa;
 mod switch;
 
 pub use asm::{Assembler, Code, Label};
-pub use dma::{BufferDescriptor, Lock};
+pub use dma::{BufferDescriptor, Lock, MEMORY_TILE_BYTES, MEMORY_TILE_LOCKS, Side};
 pub use switch::Port;
 
 /// Where a core sees its own tile's data memory.
