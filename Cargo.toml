@@ -1,0 +1,10 @@
+[package]
+name = "npu"
+version = "0.1.0"
+edition = "2024"
+description = "Neural Processor Unit"
+keywords = []
+license = "MIT"
+repository = "https://github.com/kvark/npu"
+
+[dependencies]
