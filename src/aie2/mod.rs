@@ -1,14 +1,23 @@
 //! The AIE-ML ("AIE2") array of XDNA NPUs.
 //!
 //! A [`Program`] is everything a run does to the array, as register
-//! commands: it configures tiles, starts DMA transfers and waits for them.
-//! The NPU firmware executes it as one transaction.
+//! commands: it configures tiles, loads core code, starts DMA transfers and
+//! waits for them. The NPU firmware executes it as one transaction. Core code
+//! comes from the [`Assembler`].
 
+mod asm;
 mod dma;
+pub mod isa;
 mod switch;
 
+pub use asm::{Assembler, Label};
 pub use dma::{BufferDescriptor, Lock};
 pub use switch::Port;
+
+/// Where a core sees its own tile's data memory.
+pub const CORE_LOCAL_MEMORY: u32 = 0x7_0000;
+/// Where a core sees its own tile's locks.
+pub const CORE_LOCAL_LOCKS: u8 = 48;
 
 /// Bits of a tile address taken by the column and the row.
 const COLUMN_SHIFT: u32 = 25;
