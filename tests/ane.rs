@@ -19,6 +19,17 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
     (0..count).map(|_| next()).collect()
 }
 
+/// A session of `g` on the Neural Engine, or none on CI machines.
+fn on_npu(g: Graph) -> Option<Session> {
+    let session = Session::new(g);
+    if !session.has_npu() && std::env::var_os("CI").is_some() {
+        eprintln!("Skipping: no Neural Engine");
+        return None;
+    }
+    assert!(session.has_npu(), "No Neural Engine");
+    Some(session)
+}
+
 /// Runs `g` on the Neural Engine and the CPU, where `cpu_nodes` operations
 /// stay on the CPU either way, and compares the outputs relative to their
 /// scale.
@@ -34,12 +45,9 @@ fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
 
 /// Like [`compare_at`], with matrices of weights scaled by `scale`.
 fn compare_scaled(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32], scale: f32) {
-    let mut npu = Session::new(g.clone());
-    if !npu.has_npu() && std::env::var_os("CI").is_some() {
-        eprintln!("Skipping: no Neural Engine");
+    let Some(mut npu) = on_npu(g.clone()) else {
         return;
-    }
-    assert!(npu.has_npu(), "No Neural Engine");
+    };
     assert_eq!(npu.cpu_nodes(), cpu_nodes, "Operations on the CPU");
     let mut cpu = Session::new_cpu(g);
     let nodes = cpu.graph().nodes().to_vec();
@@ -195,7 +203,9 @@ fn silu_ranges() {
     let x = g.input("x", TensorType::f32(&[1, count]));
     let y = g.silu(x);
     g.set_outputs(&[y]);
-    let mut npu = Session::new(g.clone());
+    let Some(mut npu) = on_npu(g.clone()) else {
+        return;
+    };
     let mut cpu = Session::new_cpu(g);
     for amplitude in [1e-3, 1.0, 30.0, 200.0] {
         let x: Vec<f32> = (0..count)
@@ -237,7 +247,9 @@ fn rms_norm_ranges() {
     let w = g.parameter("w", TensorType::new(&[count], DType::BF16));
     let y = g.rms_norm(x, w, 1e-5);
     g.set_outputs(&[y]);
-    let mut npu = Session::new(g.clone());
+    let Some(mut npu) = on_npu(g.clone()) else {
+        return;
+    };
     let mut cpu = Session::new_cpu(g);
     let ones = vec![Bf16::from_f32(1.0); count];
     for amplitude in [1e-2, 1.0, 100.0, 1000.0] {
@@ -397,7 +409,9 @@ fn states() {
     });
     let a = g.attention(q, k, v, pos);
     g.set_outputs(&[a]);
-    let mut npu = Session::new(g.clone());
+    let Some(mut npu) = on_npu(g.clone()) else {
+        return;
+    };
     let mut cpu = Session::new_cpu(g);
     assert_eq!(npu.cpu_nodes(), 0);
     for session in [&mut npu, &mut cpu] {
