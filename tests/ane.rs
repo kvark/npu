@@ -35,6 +35,10 @@ fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
 /// Like [`compare_at`], with matrices of weights scaled by `scale`.
 fn compare_scaled(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32], scale: f32) {
     let mut npu = Session::new(g.clone());
+    if !npu.has_npu() && std::env::var_os("CI").is_some() {
+        eprintln!("Skipping: no Neural Engine");
+        return;
+    }
     assert!(npu.has_npu(), "No Neural Engine");
     assert_eq!(npu.cpu_nodes(), cpu_nodes, "Operations on the CPU");
     let mut cpu = Session::new_cpu(g);
@@ -51,6 +55,11 @@ fn compare_scaled(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32],
             DType::F32 => {
                 npu.set(name, &values);
                 cpu.set(name, &values);
+            }
+            DType::Q8 => {
+                let bytes = npu::quantize_q8(&values, *node.ty.shape.last().unwrap());
+                npu.set_bytes(name, &bytes);
+                cpu.set_bytes(name, &bytes);
             }
             _ => {
                 let values: Vec<Bf16> = values.into_iter().map(Bf16::from_f32).collect();
@@ -98,13 +107,16 @@ fn compare_scaled(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32],
 
 #[test]
 fn matrix_vector() {
-    for (rows, columns, tokens) in [(16, 64, 1), (576, 576, 1), (1536, 576, 2), (576, 1536, 1)] {
-        let mut g = Graph::new();
-        let x = g.input("x", TensorType::f32(&[tokens, columns]));
-        let w = g.parameter("w", TensorType::new(&[rows, columns], DType::BF16));
-        let y = g.matmul_bt(x, w);
-        g.set_outputs(&[y]);
-        compare(g, 0, 1e-3);
+    for dtype in [DType::BF16, DType::Q8] {
+        for (rows, columns, tokens) in [(16, 64, 1), (576, 576, 1), (1536, 576, 2), (576, 1536, 1)]
+        {
+            let mut g = Graph::new();
+            let x = g.input("x", TensorType::f32(&[tokens, columns]));
+            let w = g.parameter("w", TensorType::new(&[rows, columns], dtype));
+            let y = g.matmul_bt(x, w);
+            g.set_outputs(&[y]);
+            compare(g, 0, 1e-3);
+        }
     }
 }
 

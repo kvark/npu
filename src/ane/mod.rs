@@ -259,8 +259,8 @@ fn upload(surface: &Surface, layout: &Layout, data: &[f32], first: usize) {
         let rows = layout.rows().skip(first);
         for (offset, row) in rows.zip(data.chunks_exact(layout.width)) {
             let target = &mut bytes[offset..offset + 2 * layout.width];
-            for (target, &value) in target.chunks_exact_mut(2).zip(row) {
-                target.copy_from_slice(&mil::f16_bits(value).to_le_bytes());
+            for (target, &value) in target.as_chunks_mut().0.iter_mut().zip(row) {
+                *target = mil::f16_bits(value).to_le_bytes();
             }
         }
     });
@@ -272,8 +272,8 @@ fn download(surface: &Surface, layout: &Layout, data: &mut [f32], columns: &Rang
     surface.access(|bytes| {
         for (offset, row) in layout.rows().zip(data.chunks_exact_mut(width)) {
             let source = &bytes[offset..offset + 2 * layout.width];
-            for (target, value) in row[columns.clone()].iter_mut().zip(source.chunks_exact(2)) {
-                *target = mil::f16_to_f32(u16::from_le_bytes([value[0], value[1]]));
+            for (target, &value) in row[columns.clone()].iter_mut().zip(source.as_chunks().0) {
+                *target = mil::f16_to_f32(u16::from_le_bytes(value));
             }
         }
     });
@@ -400,6 +400,16 @@ impl Backend {
             DType::BF16 => {
                 let data = unsafe { std::slice::from_raw_parts(data as *const Bf16, count) };
                 data.iter().map(|v| v.to_f32()).collect()
+            }
+            DType::Q8 => {
+                // The scales of the rows, then their integers.
+                let columns = *graph.node(root(graph, id)).ty.shape.last().unwrap();
+                let rows = count / columns;
+                let scales = unsafe { std::slice::from_raw_parts(data as *const f32, rows) };
+                let data = unsafe { std::slice::from_raw_parts(data.add(rows * 4), count) };
+                (data.chunks(columns).zip(scales))
+                    .flat_map(|(row, &scale)| row.iter().map(move |&v| v as i8 as f32 * scale))
+                    .collect()
             }
             DType::U32 => unreachable!(),
         }
