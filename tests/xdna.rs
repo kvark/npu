@@ -17,18 +17,23 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
 /// Sessions take the whole NPU, so tests take turns.
 static NPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Runs a graph on the NPU and the CPU, with random inputs and parameters,
-/// and compares outputs relative to their largest value.
 /// Runs `g` on the NPU and the CPU, where `cpu_nodes` operations stay on the
 /// CPU either way, and compares the outputs relative to their scale.
 fn compare(g: Graph, cpu_nodes: usize, tolerance: f32) {
+    compare_at(g, cpu_nodes, tolerance, &[0, 0]);
+}
+
+/// Like [`compare`], for a run at each position: `u32` inputs hold it, and
+/// the others are random again.
+fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
     let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
     let mut npu = Session::new(g.clone());
     assert!(npu.has_npu(), "No NPU");
     assert_eq!(npu.cpu_nodes(), cpu_nodes, "Operations on the CPU");
     let mut cpu = Session::new_cpu(g);
-    for (seed, node) in cpu.graph().clone().nodes().iter().enumerate() {
-        let (npu::Op::Input { name } | npu::Op::Parameter { name }) = &node.op else {
+    let nodes = cpu.graph().nodes().to_vec();
+    for (seed, node) in nodes.iter().enumerate() {
+        let npu::Op::Parameter { name } = &node.op else {
             continue;
         };
         let values = noise(node.ty.num_elements(), seed as u32 + 1);
@@ -37,19 +42,28 @@ fn compare(g: Graph, cpu_nodes: usize, tolerance: f32) {
                 npu.set(name, &values);
                 cpu.set(name, &values);
             }
-            DType::BF16 => {
+            _ => {
                 let values: Vec<Bf16> = values.into_iter().map(Bf16::from_f32).collect();
                 npu.set(name, &values);
                 cpu.set(name, &values);
             }
-            DType::U32 => {
-                let zeros = vec![0u32; node.ty.num_elements()];
-                npu.set(name, &zeros);
-                cpu.set(name, &zeros);
-            }
         }
     }
-    for _ in 0..2 {
+    for (run, &position) in positions.iter().enumerate() {
+        for (seed, node) in nodes.iter().enumerate() {
+            let npu::Op::Input { name } = &node.op else {
+                continue;
+            };
+            let count = node.ty.num_elements();
+            if node.ty.dtype == DType::U32 {
+                npu.set(name, &vec![position; count]);
+                cpu.set(name, &vec![position; count]);
+            } else {
+                let values = noise(count, (seed + 1000 * run) as u32 + 1);
+                npu.set(name, &values);
+                cpu.set(name, &values);
+            }
+        }
         npu.run();
         cpu.run();
         for index in 0..cpu.graph().outputs().len() {
@@ -61,7 +75,7 @@ fn compare(g: Graph, cpu_nodes: usize, tolerance: f32) {
                 .fold((0, 0.0), |m, (i, e)| if e > m.1 { (i, e) } else { m });
             assert!(
                 worst <= tolerance,
-                "Output {index} is off by {worst} at {at}: {} instead of {}",
+                "Output {index} at position {position} is off by {worst} at {at}: {} instead of {}",
                 a[at],
                 b[at]
             );
@@ -184,4 +198,82 @@ fn chained() {
         g.set_outputs(&[y, z]);
         compare(g, 0, 1e-4);
     }
+}
+
+/// A transformer layer without attention: products fused with the norms
+/// before them, and with residuals and `silu(gate) * up` after them.
+#[test]
+fn fused() {
+    for tokens in [1, 3] {
+        let mut g = Graph::new();
+        let matrix = |g: &mut Graph, name: &str, rows, columns| {
+            g.parameter(name, TensorType::new(&[rows, columns], DType::BF16))
+        };
+        let x = g.input("x", TensorType::f32(&[tokens, 576]));
+        let n1 = g.parameter("n1", TensorType::new(&[576], DType::BF16));
+        let h = g.rms_norm(x, n1, 1e-5);
+        let [wq, wk, wv] =
+            [("q", 576), ("k", 192), ("v", 192)].map(|(n, r)| matrix(&mut g, n, r, 576));
+        let q = g.matmul_bt(h, wq);
+        let k = g.matmul_bt(h, wk);
+        let v = g.matmul_bt(h, wv);
+        let wo = matrix(&mut g, "o", 576, 576);
+        let o = g.matmul_bt(q, wo);
+        let x = g.add(x, o);
+        let n2 = g.parameter("n2", TensorType::new(&[576], DType::BF16));
+        let h = g.rms_norm(x, n2, 1e-5);
+        let [wg, wu] = ["gate", "up"].map(|n| matrix(&mut g, n, 1536, 576));
+        let gate = g.matmul_bt(h, wg);
+        let up = g.matmul_bt(h, wu);
+        let gate = g.silu(gate);
+        let m = g.mul(gate, up);
+        let wd = matrix(&mut g, "down", 576, 1536);
+        let down = g.matmul_bt(m, wd);
+        let x = g.add(x, down);
+        g.set_outputs(&[k, v, x]);
+        compare(g, 0, 1e-4);
+    }
+}
+
+#[test]
+fn rope() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 9, 64]));
+    let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+    let y = g.rope(x, pos, 1e5);
+    g.set_outputs(&[y]);
+    compare_at(g, 0, 1e-6, &[0, 1, 7, 100, 1000]);
+}
+
+/// A layer's attention, with its products, through positions of a cache.
+#[test]
+fn attention() {
+    let mut g = Graph::new();
+    let matrix = |g: &mut Graph, name: &str, rows| {
+        g.parameter(name, TensorType::new(&[rows, 576], DType::BF16))
+    };
+    let x = g.input("x", TensorType::f32(&[1, 576]));
+    let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+    let n = g.parameter("n", TensorType::new(&[576], DType::BF16));
+    let h = g.rms_norm(x, n, 1e-5);
+    let [q, k, v] = [("q", 576), ("k", 192), ("v", 192)].map(|(name, rows)| {
+        let w = matrix(&mut g, name, rows);
+        g.matmul_bt(h, w)
+    });
+    let q = g.reshape(q, &[1, 9, 64]);
+    let k = g.reshape(k, &[1, 3, 64]);
+    let v = g.reshape(v, &[1, 3, 64]);
+    let q = g.rope(q, pos, 1e5);
+    let k = g.rope(k, pos, 1e5);
+    let caches = ["k", "v"].map(|name| g.state(name, TensorType::f32(&[64, 3, 64])));
+    let k = g.write(caches[0], k, pos);
+    let v = g.write(caches[1], v, pos);
+    let a = g.attention(q, k, v, pos);
+    let a = g.reshape(a, &[1, 576]);
+    let wo = matrix(&mut g, "o", 576);
+    let o = g.matmul_bt(a, wo);
+    let x = g.add(x, o);
+    g.set_outputs(&[a, x]);
+    let positions: Vec<u32> = (0..20).chain([40, 63]).collect();
+    compare_at(g, 0, 1e-4, &positions);
 }

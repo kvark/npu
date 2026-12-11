@@ -134,6 +134,14 @@ pub fn product(a: &mut Assembler, e: Env, d: Reg, acc: Option<Reg>, l: Left, r: 
     a.emit(vmac(d, d, a3, b3, e.bf16));
 }
 
+/// `d = acc - l r`.
+pub fn product_sub(a: &mut Assembler, e: Env, d: Reg, acc: Reg, l: Left, r: Right) {
+    let (Left([a1, a2, a3]), Right([b1, b3])) = (l, r);
+    a.emit(vmsc(d, acc, a1, b1, e.bf16));
+    a.emit(vmsc(d, d, a2, b1, e.bf16));
+    a.emit(vmsc(d, d, a3, b3, e.bf16));
+}
+
 /// `d = x y`.
 pub fn multiply(a: &mut Assembler, e: Env, d: Reg, x: Reg, y: Reg) {
     split_left(a, e, x, L0);
@@ -249,8 +257,7 @@ pub fn reciprocal_sqrt(a: &mut Assembler, e: Env, d: Reg, h: Reg, [bits, magic]:
     let (y, t, c) = (Bm(10), Bm(11), Bm(12));
     // Out through memory, as all lanes hold the same bits.
     a.emit(vmov_x(X(8), h));
-    a.emit(vst(low(X(8)), e.constants, SCRATCH - 1024));
-    a.emit(lda(bits, e.constants, SCRATCH - 1024));
+    first_lane(a, e, bits, low(X(8)));
     a.emit(lda(magic, e.constants, RECIPROCAL_SQRT_MAGIC - 1024));
     a.emit(lshl(bits, bits, e.minus_one));
     a.emit(sub(bits, magic, bits));
@@ -270,6 +277,25 @@ pub fn reciprocal_sqrt(a: &mut Assembler, e: Env, d: Reg, h: Reg, [bits, magic]:
     });
     a.emit(vmov_x(X(8), y));
     a.emit(vmov_x(d, X(8)));
+}
+
+/// The scalar `d` = the first 32 bits of the 256-bit `v`.
+pub fn first_lane(a: &mut Assembler, e: Env, d: Reg, v: Reg) {
+    a.emit(vst(v, e.constants, SCRATCH - 1024));
+    a.emit(lda(d, e.constants, SCRATCH - 1024));
+}
+
+/// `d` = the greatest of the 32 lanes of `bf16` in `v`, in the first lane,
+/// for `v` whose halves are the same. `shift` and `mask` get clobbered.
+pub fn max_lanes(a: &mut Assembler, e: Env, d: Reg, v: Reg, [shift, mask]: [Reg; 2]) {
+    let rotated = X(9);
+    a.emit(vmov_x(d, v));
+    a.emit(mova(shift, 16));
+    repeat(a, 4, |a| {
+        a.emit(vshift(rotated, d, d, shift));
+        a.emit(vmax_bf16(d, mask, d, rotated));
+        a.emit(lshl(shift, shift, e.minus_one));
+    });
 }
 
 /// `d` = the sum of the lanes of `v`, in every lane. `shift` gets clobbered.

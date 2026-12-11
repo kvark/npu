@@ -6,16 +6,21 @@
 //! a matrix product, slices of a lane-wise one. A run of consecutive
 //! operations the NPU supports becomes one transaction: for each operation
 //! it writes commands and DMA tasks, then waits for the results to land in
-//! host memory.
+//! host memory. Operations that depend on the position of the run get
+//! encoded again before each, in place.
+//!
+//! States are the NPU's: the host makes them visible to it only when it
+//! writes them, and never reads them back.
 
 mod core;
+mod lower;
 mod math;
 
-use std::collections::HashMap;
+use std::{cell::Cell, ops::Range as Words};
 
 use crate::{
-    Bf16, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, DType, HwContextDesc,
-    Memory, SyncDirection,
+    Bf16, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, HwContextDesc, Memory,
+    SyncDirection,
     aie2::{BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
     amdxdna::{Buffer, CommandEncoder, Context, HwContext},
     ir::{Graph, NodeId, Op},
@@ -46,22 +51,11 @@ struct Segment {
     /// Ranges of the pool the NPU reads or writes, then those it writes.
     touched: Vec<Range>,
     written: Vec<Range>,
+    /// Nodes lowered again for each run, with their words.
+    dynamic: Vec<(NodeId, Words<usize>)>,
 }
 
-/// A core's share of an operation: its command, its input streamed from host
-/// memory, and where its output goes.
-struct Task {
-    core: usize,
-    command: Vec<u32>,
-    /// Buffer argument, byte offset and length of each input, in whole pairs
-    /// of chunks.
-    inputs: Vec<(u8, usize, usize)>,
-    /// Byte offset in the pool and length in words of the output.
-    output: (usize, usize),
-}
-
-/// An operation: tasks on distinct cores, done together.
-type Operation = Vec<Task>;
+use lower::{Lowered, Lowerer, Operation};
 
 pub(crate) struct Backend {
     context: Context,
@@ -70,168 +64,8 @@ pub(crate) struct Backend {
     image: Buffer,
     pool: Buffer,
     weights: Buffer,
-    /// Byte offset of the NPU layout of each matrix in `weights`.
-    weight_offsets: HashMap<NodeId, usize>,
+    lowerer: Lowerer,
     segments: Vec<Segment>,
-}
-
-/// Input of `bytes` from `offset` of buffer `arg`, read in pairs of chunks.
-fn input(arg: u8, offset: usize, bytes: usize) -> (u8, usize, usize) {
-    (
-        arg,
-        offset,
-        core::chunk_pairs(bytes) * 2 * core::CHUNK_BYTES,
-    )
-}
-
-/// `count` items over the cores: the first index and count of each share.
-fn shares(count: usize) -> impl Iterator<Item = (usize, usize, usize)> {
-    let cores = count.min(CORES);
-    (0..cores).scan(0, move |first, core| {
-        let share = count / cores + (core < count % cores) as usize;
-        *first += share;
-        Some((core, *first - share, share))
-    })
-}
-
-/// How the NPU runs a node, if it does. `weights` gives the offset of the
-/// NPU layout of a matrix, allocating it on first use.
-fn lower(
-    graph: &Graph,
-    id: NodeId,
-    offsets: &[usize],
-    routines: &[u32],
-    weights: &mut impl FnMut(NodeId) -> usize,
-) -> Option<Vec<Operation>> {
-    let node = graph.node(id);
-    let value = |i: usize| graph.node(node.inputs[i]);
-    let offset = |i: usize| offsets[node.inputs[i] as usize];
-    let y = offsets[id as usize];
-    if !node
-        .inputs
-        .iter()
-        .all(|&i| graph.node(i).ty.dtype == DType::F32)
-        && !matches!(node.op, Op::MatMul { .. } | Op::RmsNorm { .. })
-    {
-        return None;
-    }
-    match node.op {
-        Op::MatMul { transpose_b: true } => {
-            let (x, w) = (value(0), value(1));
-            let &[rows, columns] = &w.ty.shape[..] else {
-                return None;
-            };
-            let supported = matches!(w.op, Op::Parameter { .. })
-                && w.ty.dtype == DType::BF16
-                && x.ty.dtype == DType::F32
-                && rows.is_multiple_of(core::BLOCK)
-                && columns.is_multiple_of(2 * core::CHUNK)
-                && columns <= core::MAX_COLUMNS
-                && rows / core::BLOCK
-                    <= CORES * ((core::memory::END - core::memory::Y) as usize / 64);
-            if !supported {
-                return None;
-            }
-            let matrix = weights(node.inputs[1]);
-            let block_bytes = core::BLOCK * columns * 2;
-            let tokens = x.ty.num_elements() / columns;
-            let operation = |t: usize| {
-                let x = offset(0) + t * columns * 4;
-                shares(rows / core::BLOCK).map(move |(core, first, blocks)| Task {
-                    core,
-                    command: vec![
-                        core::command::MATRIX_VECTOR,
-                        (columns / 64) as u32,
-                        blocks as u32,
-                        core::chunk_pairs(columns * 4) as u32,
-                    ],
-                    inputs: vec![
-                        input(ARG_POOL, x, columns * 4),
-                        (
-                            ARG_WEIGHTS,
-                            matrix + first * block_bytes,
-                            blocks * block_bytes,
-                        ),
-                    ],
-                    output: (
-                        y + (t * rows + first * core::BLOCK) * 4,
-                        blocks * core::BLOCK,
-                    ),
-                })
-            };
-            Some((0..tokens).map(|t| operation(t).collect()).collect())
-        }
-        Op::Add | Op::Mul | Op::Silu => {
-            let count = node.ty.num_elements();
-            let supported = count.is_multiple_of(16) && count <= CORES * core::MAX_LANES;
-            if !supported {
-                return None;
-            }
-            let routine = match node.op {
-                Op::Add => core::Routine::Add,
-                Op::Mul => core::Routine::Mul,
-                _ => core::Routine::Silu,
-            };
-            let operation = shares(count / 16).map(|(core, first, vectors)| {
-                let (start, bytes) = (first * 64, vectors * 64);
-                Task {
-                    core,
-                    command: vec![
-                        core::command::MAP,
-                        routines[routine as usize],
-                        (node.inputs.len() == 2) as u32,
-                        core::chunk_pairs(bytes) as u32,
-                    ],
-                    inputs: (0..node.inputs.len())
-                        .map(|i| input(ARG_POOL, offset(i) + start, bytes))
-                        .collect(),
-                    output: (y + start, vectors * 16),
-                }
-            });
-            Some(vec![operation.collect()])
-        }
-        Op::RmsNorm { eps } => {
-            let (x, w) = (value(0), value(1));
-            let length = w.ty.num_elements();
-            let supported = x.ty.dtype == DType::F32
-                && w.ty.dtype == DType::BF16
-                && length.is_multiple_of(16)
-                && length <= core::MAX_LANES;
-            if !supported {
-                return None;
-            }
-            let rows = x.ty.num_elements() / length;
-            // 1 / (2 length) in three parts.
-            let scale = 0.5 / length as f32;
-            let h = Bf16::from_f32(scale);
-            let m = Bf16::from_f32(scale - h.to_f32());
-            let l = Bf16::from_f32(scale - h.to_f32() - m.to_f32());
-            let task = |row: usize| Task {
-                core: row % CORES,
-                command: vec![
-                    core::command::RMS_NORM,
-                    core::chunk_pairs(length * 4) as u32,
-                    core::chunk_pairs(length * 2) as u32,
-                    (length / 16) as u32,
-                    h.0 as u32 | (m.0 as u32) << 16,
-                    l.0 as u32,
-                    (eps / 2.0).to_bits(),
-                ],
-                inputs: vec![
-                    input(ARG_POOL, offset(0) + row * length * 4, length * 4),
-                    input(ARG_POOL, offset(1), length * 2),
-                ],
-                output: (y + row * length * 4, length),
-            };
-            let rows: Vec<_> = (0..rows).collect();
-            Some(
-                rows.chunks(CORES)
-                    .map(|rows| rows.iter().map(|&r| task(r)).collect())
-                    .collect(),
-            )
-        }
-        _ => None,
-    }
 }
 
 fn core_tile(index: usize) -> Tile {
@@ -300,10 +134,17 @@ fn setup(code: &[u8]) -> Program {
 fn encode(p: &mut Program, operation: &Operation) {
     let lock = |id, value| Some(Lock { id, value });
     for task in operation {
+        let streamed: usize = task.inputs.iter().map(|i| i.bytes).sum();
+        assert_eq!(
+            streamed,
+            core::input_bytes(&task.command),
+            "Input of {task:?}"
+        );
         let tile = core_tile(task.core);
+        let words: usize = task.outputs.iter().map(|o| o.1).sum();
         let y_bd = BufferDescriptor {
-            address: core::memory::Y,
-            length: task.output.1 as u32,
+            address: task.local,
+            length: words as u32,
             acquire: lock(core::lock::Y_FULL, -1),
             release: lock(core::lock::Y_FREE, 1),
             ..Default::default()
@@ -313,29 +154,42 @@ fn encode(p: &mut Program, operation: &Operation) {
         p.block_write(tile, core::memory::COMMAND + 4, &task.command[1..]);
         p.write(tile, core::memory::COMMAND, task.command[0]);
 
-        // The shim: inputs up, chained, and the output down.
+        // The shim: inputs up and outputs down, each a chain of descriptors.
         let shim = Tile::new(tile.column, 0);
         let channel = (task.core % 2) as u8;
-        let ids = [2 * channel, 2 * channel + 1];
-        assert!(task.inputs.len() <= ids.len());
-        for (i, &(arg, offset, bytes)) in task.inputs.iter().enumerate() {
-            let bd = BufferDescriptor {
-                address: offset as u32,
-                length: (bytes / 4) as u32,
-                next: (i + 1 < task.inputs.len()).then(|| ids[i + 1]),
-                ..Default::default()
-            };
-            p.shim_buffer_descriptor(shim, ids[i], &bd, arg);
-        }
-        p.start_dma(shim, Direction::MM2S, channel, ids[0], 1, false);
-        let (offset, words) = task.output;
-        let bd = BufferDescriptor {
+        let chain = |p: &mut Program, first: u8, parts: Vec<(u8, BufferDescriptor)>| {
+            assert!(parts.len() <= 4);
+            let count = parts.len();
+            for (i, (arg, mut bd)) in parts.into_iter().enumerate() {
+                bd.next = (i + 1 < count).then_some(first + i as u8 + 1);
+                p.shim_buffer_descriptor(shim, first + i as u8, &bd, arg);
+            }
+        };
+        let bd = |offset: usize, words: usize| BufferDescriptor {
             address: offset as u32,
             length: words as u32,
             ..Default::default()
         };
-        p.shim_buffer_descriptor(shim, 4 + channel, &bd, ARG_POOL);
-        p.start_dma(shim, Direction::S2MM, channel, 4 + channel, 1, true);
+        let inputs = (task.inputs.iter())
+            .map(|input| {
+                let mut bd = bd(input.offset, input.bytes / 4);
+                // Rows by groups of a pair of chunks: wraps take 10 bits.
+                if let Some((row, stride)) = input.rows {
+                    let group = 2 * core::CHUNK_BYTES / row;
+                    assert!(input.bytes.is_multiple_of(group * row));
+                    let [row, stride, group] = [row / 4, stride / 4, group].map(|v| v as u32);
+                    bd.dimensions = vec![(1, row), (stride, group), (group * stride, 0)];
+                }
+                (input.arg, bd)
+            })
+            .collect();
+        chain(p, 8 * channel, inputs);
+        p.start_dma(shim, Direction::MM2S, channel, 8 * channel, 1, false);
+        let outputs = (task.outputs.iter())
+            .map(|&(offset, words)| (ARG_POOL, bd(offset, words)))
+            .collect();
+        chain(p, 8 * channel + 4, outputs);
+        p.start_dma(shim, Direction::S2MM, channel, 8 * channel + 4, 1, true);
     }
     for task in operation {
         let tile = core_tile(task.core);
@@ -369,31 +223,37 @@ impl Backend {
         };
 
         let core = core::program();
-        // Plan: NPU segments and CPU nodes in turn.
+        // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
+        // tells which nodes depend on it.
+        let lowerer = Lowerer::new(graph, pool_size, &core.routines);
         let mut plan = Vec::new();
-        let mut segments: Vec<Vec<Operation>> = Vec::new();
-        let mut weight_offsets = HashMap::new();
-        let mut weights_size = 0;
-        let mut weights = |id: NodeId| {
-            *weight_offsets.entry(id).or_insert_with(|| {
-                let offset = weights_size;
-                weights_size += graph.node(id).ty.size();
-                offset
-            })
-        };
+        let mut segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>> = Vec::new();
         for id in 0..graph.nodes().len() as NodeId {
-            match lower(graph, id, offsets, &core.routines, &mut weights) {
-                Some(ops) => {
+            let dynamic = Cell::new(false);
+            let position = |_| {
+                dynamic.set(true);
+                0
+            };
+            match lowerer.lower(graph, offsets, id, &position) {
+                Lowered::Npu(ops) => {
                     if !matches!(plan.last(), Some(Step::Npu(_))) {
                         plan.push(Step::Npu(segments.len()));
                         segments.push(Vec::new());
                     }
-                    segments.last_mut().unwrap().extend(ops);
+                    segments.last_mut().unwrap().push((id, dynamic.get(), ops));
                 }
-                None if graph.node(id).op.computes() => plan.push(Step::Cpu(id)),
-                None => {}
+                Lowered::Cpu if graph.node(id).op.computes() => plan.push(Step::Cpu(id)),
+                Lowered::Cpu | Lowered::Absorbed => {}
             }
         }
+        let states: Vec<Range> = (0..graph.nodes().len())
+            .filter(|&id| matches!(graph.nodes()[id].op, Op::State { .. }))
+            .map(|id| (offsets[id], graph.nodes()[id].ty.size()))
+            .collect();
+        let shared = |&(offset, _): &Range| {
+            !(states.iter()).any(|&(start, size)| (start..start + size).contains(&offset))
+        };
+        let weights_size = lowerer.weights_size;
 
         let hw = context
             .create_hw_context(HwContextDesc {
@@ -422,7 +282,8 @@ impl Backend {
             })
             .unwrap();
         // Vectors are read in whole chunks, past their end.
-        let pool = buffer("pool", pool_size + 2 * core::CHUNK_BYTES, Memory::Shared);
+        let pool_size = lowerer.pool_size + 2 * core::CHUNK_BYTES;
+        let pool = buffer("pool", pool_size, Memory::Shared);
         let weights = buffer("weights", weights_size, Memory::Shared);
 
         let upload = |program: &Program| {
@@ -443,17 +304,26 @@ impl Backend {
         };
         let segments = segments
             .iter()
-            .map(|operations| {
+            .map(|nodes| {
                 let mut p = Program::default();
-                let (mut touched, mut written) = (Vec::new(), Vec::new());
-                for operation in operations {
-                    encode(&mut p, operation);
-                    for task in operation {
-                        let inputs = task.inputs.iter().filter(|i| i.0 == ARG_POOL);
-                        touched.extend(inputs.map(|&(_, offset, bytes)| (offset, bytes)));
-                        written.push((task.output.0, task.output.1 * 4));
+                let (mut touched, mut written, mut dynamic) = (Vec::new(), Vec::new(), Vec::new());
+                for &(id, depends, ref operations) in nodes {
+                    let start = p.commands.len();
+                    for operation in operations {
+                        encode(&mut p, operation);
+                        for task in operation {
+                            let inputs = task.inputs.iter().filter(|i| i.arg == ARG_POOL);
+                            touched.extend(inputs.map(|i| (i.offset, i.bytes)));
+                            let outputs = task.outputs.iter();
+                            written.extend(outputs.map(|&(offset, words)| (offset, words * 4)));
+                        }
+                    }
+                    if depends {
+                        dynamic.push((id, p.word(start)..p.word(p.commands.len())));
                     }
                 }
+                touched.retain(shared);
+                written.retain(shared);
                 touched.extend_from_slice(&written);
                 let (instructions, words) = upload(&p);
                 Segment {
@@ -461,6 +331,7 @@ impl Backend {
                     words,
                     touched,
                     written,
+                    dynamic,
                 }
             })
             .collect();
@@ -473,7 +344,7 @@ impl Backend {
             image,
             pool,
             weights,
-            weight_offsets,
+            lowerer,
             segments,
         };
         backend.submit(instructions, words);
@@ -491,35 +362,45 @@ impl Backend {
         self.pool.data()
     }
 
-    /// Updates the NPU's copy of a parameter: blocks of 16 rows, transposed.
+    /// Makes what the host wrote to bytes of the pool visible to the NPU.
+    pub(crate) fn flush(&self, offset: usize, size: usize) {
+        let piece = self.pool.at(offset as u64);
+        (self.context)
+            .sync_buffer(piece, size as u64, SyncDirection::ToDevice)
+            .unwrap();
+    }
+
+    /// Updates the NPU's copies of a parameter: blocks of 16 rows,
+    /// transposed.
     pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
-        let Some(&offset) = self.weight_offsets.get(&id) else {
+        let Some(placements) = self.lowerer.placements.get(&id) else {
             return;
         };
         let shape = &graph.node(id).ty.shape;
         let (rows, columns) = (shape[0], shape[1]);
         let source =
             unsafe { std::slice::from_raw_parts(data.as_ptr() as *const Bf16, rows * columns) };
-        let target = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.weights.data().add(offset) as *mut Bf16,
-                rows * columns,
-            )
-        };
-        let mut index = 0;
-        for block in source.chunks(core::BLOCK * columns) {
-            for column in 0..columns {
-                for row in 0..core::BLOCK {
-                    target[index] = block[row * columns + column];
-                    index += 1;
+        let block = core::BLOCK * columns;
+        for placement in placements {
+            for (i, rows) in source.chunks(block).enumerate() {
+                let offset = placement.offset + i * placement.stride;
+                let target = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.weights.data().add(offset) as *mut Bf16,
+                        block,
+                    )
+                };
+                for column in 0..columns {
+                    for row in 0..core::BLOCK {
+                        target[column * core::BLOCK + row] = rows[row * columns + column];
+                    }
                 }
+                let piece = self.weights.at(offset as u64);
+                (self.context)
+                    .sync_buffer(piece, (block * 2) as u64, SyncDirection::ToDevice)
+                    .unwrap();
             }
         }
-        let piece = self.weights.at(offset as u64);
-        let size = (rows * columns * 2) as u64;
-        (self.context)
-            .sync_buffer(piece, size, SyncDirection::ToDevice)
-            .unwrap();
     }
 
     fn submit(&mut self, instructions: Buffer, words: u32) {
@@ -547,8 +428,44 @@ impl Backend {
         assert!(done, "NPU timed out");
     }
 
-    pub(crate) fn run_segment(&mut self, index: usize) {
+    /// Runs a segment of the plan, at the positions the pool holds.
+    pub(crate) fn run_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
+        let pool = self.pool.data();
+        let pos = |id: NodeId| unsafe { *(pool.add(offsets[id as usize]) as *const u32) } as usize;
+        for table in &self.lowerer.tables {
+            let half = table.dim / 2;
+            let data = unsafe {
+                std::slice::from_raw_parts_mut(pool.add(table.offset) as *mut f32, table.dim)
+            };
+            for i in 0..half {
+                let rotation =
+                    crate::cpu::rotation(pos(table.pos) as f32, i, table.theta, table.dim);
+                (data[i], data[half + i]) = rotation;
+            }
+            self.flush(table.offset, table.dim * 4);
+        }
         let segment = &self.segments[index];
+        for (id, words) in &segment.dynamic {
+            let Lowered::Npu(operations) = self.lowerer.lower(graph, offsets, *id, &pos) else {
+                unreachable!()
+            };
+            let mut p = Program::default();
+            operations
+                .iter()
+                .for_each(|operation| encode(&mut p, operation));
+            let new = p.words();
+            assert_eq!(new.len(), words.len(), "Operations changed shape");
+            let target = segment.instructions.data() as *mut u32;
+            unsafe {
+                target
+                    .add(words.start)
+                    .copy_from_nonoverlapping(new.as_ptr(), new.len())
+            };
+            let piece = segment.instructions.at(words.start as u64 * 4);
+            (self.context)
+                .sync_buffer(piece, words.len() as u64 * 4, SyncDirection::ToDevice)
+                .unwrap();
+        }
         let sync = |&(offset, size): &Range| {
             let piece = self.pool.at(offset as u64);
             (self.context)

@@ -79,6 +79,7 @@ impl Session {
         if npu && let Some((backend, plan)) = crate::xdna::Backend::new(&graph, &offsets, size) {
             let base = backend.pool();
             unsafe { base.write_bytes(0, size) };
+            backend.flush(0, size);
             return Self {
                 graph,
                 offsets,
@@ -143,6 +144,9 @@ impl Session {
         #[cfg(target_os = "linux")]
         if let Pool::Npu(ref backend) = self.pool {
             backend.set_parameter(&self.graph, id, data);
+            if let Op::State { .. } = self.graph.node(id).op {
+                backend.flush(self.offsets[id as usize], data.len());
+            }
         }
     }
 
@@ -163,6 +167,11 @@ impl Session {
         for id in 0..self.graph.nodes().len() as NodeId {
             if let Op::State { .. } = self.graph.node(id).op {
                 self.bytes_mut(id).fill(0);
+                #[cfg(target_os = "linux")]
+                if let Pool::Npu(ref backend) = self.pool {
+                    let size = self.graph.node(id).ty.size();
+                    backend.flush(self.offsets[id as usize], size);
+                }
             }
         }
     }
@@ -192,7 +201,9 @@ impl Session {
                 }
                 #[cfg(target_os = "linux")]
                 Step::Npu(segment) => match self.pool {
-                    Pool::Npu(ref mut backend) => backend.run_segment(segment),
+                    Pool::Npu(ref mut backend) => {
+                        backend.run_segment(segment, &self.graph, &self.offsets)
+                    }
                     Pool::Host { .. } => unreachable!(),
                 },
                 #[cfg(not(target_os = "linux"))]
