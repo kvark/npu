@@ -1,7 +1,8 @@
 //! Running a graph.
 //!
-//! All values live in one pool of memory. With an NPU, the pool is shared
-//! with it, and the operations it supports run there; the CPU runs the rest.
+//! All values live in one pool of memory. With an NPU, its backend provides
+//! the pool, and the operations it supports run there; the CPU runs the
+//! rest.
 
 use std::collections::HashMap;
 
@@ -14,7 +15,7 @@ use crate::{
 pub(crate) enum Step {
     Cpu(NodeId),
     /// A segment of operations on the NPU.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     Npu(usize),
 }
 
@@ -26,8 +27,8 @@ enum Pool {
     Host {
         _memory: Box<[[u8; ALIGNMENT]]>,
     },
-    #[cfg(target_os = "linux")]
-    Npu(Box<crate::xdna::Backend>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Npu(Box<crate::device::Backend>),
 }
 
 /// A graph with storage for all of its values, ready to run.
@@ -75,8 +76,8 @@ impl Session {
             }
         }
 
-        #[cfg(target_os = "linux")]
-        if npu && let Some((backend, plan)) = crate::xdna::Backend::new(&graph, &offsets, size) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if npu && let Some((backend, plan)) = crate::device::Backend::new(&graph, &offsets, size) {
             let base = backend.pool();
             unsafe { base.write_bytes(0, size) };
             backend.flush(0, size);
@@ -141,8 +142,8 @@ impl Session {
         let bytes = self.bytes_mut(id);
         assert_eq!(bytes.len(), data.len(), "Size of '{name}' differs");
         bytes.copy_from_slice(data);
-        #[cfg(target_os = "linux")]
-        if let Pool::Npu(ref backend) = self.pool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Pool::Npu(ref mut backend) = self.pool {
             backend.set_parameter(&self.graph, id, data);
             if let Op::State { .. } = self.graph.node(id).op {
                 backend.flush(self.offsets[id as usize], data.len());
@@ -167,7 +168,7 @@ impl Session {
         for id in 0..self.graph.nodes().len() as NodeId {
             if let Op::State { .. } = self.graph.node(id).op {
                 self.bytes_mut(id).fill(0);
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if let Pool::Npu(ref backend) = self.pool {
                     let size = self.graph.node(id).ty.size();
                     backend.flush(self.offsets[id as usize], size);
@@ -199,14 +200,14 @@ impl Session {
                     // Distinct nodes have distinct storage unless they alias.
                     unsafe { cpu::execute(node, &inputs, tensor(id)) };
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Step::Npu(segment) => match self.pool {
                     Pool::Npu(ref mut backend) => {
                         backend.run_segment(segment, &self.graph, &self.offsets)
                     }
                     Pool::Host { .. } => unreachable!(),
                 },
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 Step::Npu(_) => unreachable!(),
             }
         }

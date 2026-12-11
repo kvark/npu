@@ -1,0 +1,558 @@
+//! Runs graphs on the Apple Neural Engine (ANE), through the `aned` daemon.
+//!
+//! A run of consecutive operations the Neural Engine supports is a segment,
+//! lowered to one [MIL program](lower) with the parameters it reads as
+//! constants. Programs are compiled at the first run, once parameters are
+//! bound, and again at the next run if a parameter changes. The daemon
+//! keeps compiled programs, by the location of their source: sources go to
+//! the temporary directory, named by their content.
+//!
+//! Values stay in host memory, as for the CPU: a program's inputs are
+//! copied to its IOSurfaces at every run, as `fp16`, and its outputs copied
+//! back. States that attention reads stay on the Neural Engine's side as
+//! well, updated by the host as it writes them.
+
+mod lower;
+mod mil;
+mod sys;
+
+use std::{
+    collections::HashSet,
+    hash::{Hash as _, Hasher as _},
+    ops::Range,
+    path::PathBuf,
+};
+
+use crate::{
+    Bf16,
+    ir::{DType, Graph, NodeId, Op},
+    session::Step,
+};
+use lower::{MASKED, MAX_WIDTH, Segment, Source, root, split};
+use sys::{Layout, Model, Request, Surface};
+
+/// Values are aligned to cache lines, as in the session's own pool.
+const ALIGNMENT: usize = 64;
+
+/// A copy of a state for the Neural Engine to read.
+struct State {
+    id: NodeId,
+    /// Where the state is in the pool, and its number of elements.
+    offset: usize,
+    count: usize,
+    surface: Surface,
+    layout: Layout,
+}
+
+/// A segment's program, ready to run.
+struct Compiled {
+    model: Model,
+    request: Request,
+    /// Surfaces filled at each run, with their sources and layouts. Inputs
+    /// that are states read their copies instead.
+    inputs: Vec<(Source, Surface, Layout)>,
+    /// Surfaces of outputs: parts of the last dimension of values.
+    outputs: Vec<(NodeId, Range<usize>, Surface, Layout)>,
+}
+
+pub(crate) struct Backend {
+    /// Owned, written through pointers the session holds.
+    pool: *mut [[u8; ALIGNMENT]],
+    segments: Vec<Segment>,
+    states: Vec<State>,
+    /// Parameters that programs hold as constants.
+    constants: HashSet<NodeId>,
+    /// Programs of the segments, if compiled with the current parameters.
+    compiled: Vec<Compiled>,
+}
+
+/// Whether a tensor of the shape of a node can be an input or output.
+fn fits(graph: &Graph, id: NodeId) -> bool {
+    let shape = &graph.node(id).ty.shape;
+    (1..=3).contains(&shape.len()) && shape[shape.len() - 1] <= MAX_WIDTH
+}
+
+/// Whether a node is an activation the Neural Engine can read: from the
+/// pool, or computed by the program.
+fn activation(graph: &Graph, id: NodeId) -> bool {
+    let source = root(graph, id);
+    let node = graph.node(source);
+    node.ty.dtype == DType::F32
+        && !matches!(node.op, Op::Parameter { .. })
+        && fits(graph, source)
+        && fits(graph, id)
+        && !split(graph, source)
+}
+
+/// Whether the Neural Engine can compute a node, given which writes are
+/// taken in by attention.
+fn supported(graph: &Graph, id: NodeId, absorbed: &[bool]) -> bool {
+    let shape = |id: NodeId| &graph.node(id).ty.shape[..];
+    let parameter = |id: NodeId| {
+        let node = graph.node(root(graph, id));
+        matches!(node.op, Op::Parameter { .. }) && node.ty.dtype != DType::U32
+    };
+    let value = |id| activation(graph, id);
+    let node = graph.node(id);
+    let i = &node.inputs;
+    match node.op {
+        Op::MatMul { .. } => value(i[0]) && (parameter(i[1]) || value(i[1]) && fits(graph, id)),
+        Op::Add | Op::Mul => {
+            let operand = |id| value(id) || parameter(id);
+            operand(i[0]) && operand(i[1]) && (value(i[0]) || value(i[1]))
+        }
+        Op::Silu => value(i[0]),
+        Op::RmsNorm { .. } => value(i[0]) && parameter(i[1]),
+        Op::Rope { .. } => value(i[0]) && shape(id)[2] % 2 == 0,
+        Op::Attention => {
+            let fresh = absorbed[i[1] as usize];
+            let rows = shape(i[1])[0] + if fresh { shape(i[0])[0] } else { 0 };
+            value(i[0])
+                && fresh == absorbed[i[2] as usize]
+                && (fresh || value(i[1]) && value(i[2]))
+                && rows <= MAX_WIDTH
+        }
+        _ => false,
+    }
+}
+
+/// Splits the graph between the CPU and segments for the Neural Engine.
+fn plan(graph: &Graph) -> (Vec<Step>, Vec<Segment>) {
+    let count = graph.nodes().len();
+    let root = |id| root(graph, id) as usize;
+    // Operations reading each value, through reshapes.
+    let mut users = vec![Vec::new(); count];
+    for (id, node) in graph.nodes().iter().enumerate() {
+        if node.op.computes() {
+            for &input in &node.inputs {
+                users[root(input)].push(id as NodeId);
+            }
+        }
+    }
+    let outputs: HashSet<usize> = graph.outputs().iter().map(|&id| root(id)).collect();
+
+    // Writes to a state read by nothing else, of rows that only attention
+    // at the same position reads, as keys or values.
+    let mut absorbed: Vec<bool> = (0..count)
+        .map(|id| {
+            let node = &graph.nodes()[id];
+            if node.op != Op::Write || outputs.contains(&id) || users[id].is_empty() {
+                return false;
+            }
+            let [state, value, pos] = node.inputs[..] else {
+                unreachable!()
+            };
+            matches!(graph.node(state).op, Op::State { .. })
+                && users[state as usize] == [id as NodeId]
+                && fits(graph, state)
+                && activation(graph, value)
+                && users[id].iter().all(|&user| {
+                    let attention = graph.node(user);
+                    let i = &attention.inputs;
+                    attention.op == Op::Attention
+                        && i[0] != id as NodeId
+                        && (i[1] == id as NodeId || i[2] == id as NodeId)
+                        && root(i[3]) == root(pos)
+                        && graph.node(value).ty.shape[0] == graph.node(i[0]).ty.shape[0]
+                })
+        })
+        .collect();
+
+    // Writes must be in the segment of the attention that takes them in:
+    // fewer writes taken in until they are.
+    loop {
+        let on_device: Vec<bool> = (0..count)
+            .map(|id| absorbed[id] || supported(graph, id as NodeId, &absorbed))
+            .collect();
+        let mut segment_of = vec![None; count];
+        let mut segments = 0;
+        let mut open = false;
+        for (id, node) in graph.nodes().iter().enumerate() {
+            if !node.op.computes() {
+                continue;
+            }
+            if on_device[id] {
+                if !open {
+                    segments += 1;
+                    open = true;
+                }
+                segment_of[id] = Some(segments - 1);
+            } else {
+                open = false;
+            }
+        }
+        let mut changed = false;
+        for id in 0..count {
+            if absorbed[id]
+                && users[id]
+                    .iter()
+                    .any(|&u| segment_of[u as usize] != segment_of[id])
+            {
+                absorbed[id] = false;
+                changed = true;
+            }
+        }
+        if changed {
+            continue;
+        }
+
+        let mut plan = Vec::new();
+        let mut list: Vec<Segment> = (0..segments).map(|_| Segment::default()).collect();
+        for (id, node) in graph.nodes().iter().enumerate() {
+            if !node.op.computes() {
+                continue;
+            }
+            let Some(index) = segment_of[id] else {
+                plan.push(Step::Cpu(id as NodeId));
+                continue;
+            };
+            if !matches!(plan.last(), Some(&Step::Npu(last)) if last == index) {
+                plan.push(Step::Npu(index));
+            }
+            let segment = &mut list[index];
+            segment.nodes.push(id as NodeId);
+            if absorbed[id] {
+                segment.writes.push(id as NodeId);
+            }
+        }
+        for segment in list.iter_mut() {
+            let written: HashSet<usize> = (segment.writes.iter())
+                .map(|&w| root(graph.node(w).inputs[1]))
+                .collect();
+            segment.outputs = (segment.nodes.iter().copied())
+                .filter(|&id| {
+                    let id = id as usize;
+                    !absorbed[id]
+                        && (outputs.contains(&id)
+                            || written.contains(&id)
+                            || users[id]
+                                .iter()
+                                .any(|&u| segment_of[u as usize] != segment_of[id]))
+                })
+                .collect();
+        }
+        return (plan, list);
+    }
+}
+
+/// Copies rows of `f32` values to a surface as `fp16`, from row `first`.
+fn upload(surface: &Surface, layout: &Layout, data: &[f32], first: usize) {
+    surface.access(|bytes| {
+        let rows = layout.rows().skip(first);
+        for (offset, row) in rows.zip(data.chunks_exact(layout.width)) {
+            let target = &mut bytes[offset..offset + 2 * layout.width];
+            for (target, &value) in target.chunks_exact_mut(2).zip(row) {
+                target.copy_from_slice(&mil::f16_bits(value).to_le_bytes());
+            }
+        }
+    });
+}
+
+/// Copies a surface to `columns` of the rows of `data`, as `f32`.
+fn download(surface: &Surface, layout: &Layout, data: &mut [f32], columns: &Range<usize>) {
+    let width = data.len() / (layout.channels * layout.height);
+    surface.access(|bytes| {
+        for (offset, row) in layout.rows().zip(data.chunks_exact_mut(width)) {
+            let source = &bytes[offset..offset + 2 * layout.width];
+            for (target, value) in row[columns.clone()].iter_mut().zip(source.chunks_exact(2)) {
+                *target = mil::f16_to_f32(u16::from_le_bytes([value[0], value[1]]));
+            }
+        }
+    });
+}
+
+/// Writes a program where the daemon reads it, unless it is there: a
+/// directory named by the content, with the program and its weights.
+fn store(text: &str, weights: &[u8]) -> PathBuf {
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.hash(&mut hasher);
+    weights.hash(&mut hasher);
+    let base = std::env::temp_dir().join("npu-ane");
+    let dir = base.join(format!("{:016x}", hasher.finish()));
+    if dir.join("model.mil").exists() {
+        return dir;
+    }
+    // Written aside first, so that a directory is complete once there.
+    let partial = base.join(format!("{:016x}-{}", hasher.finish(), std::process::id()));
+    std::fs::create_dir_all(partial.join("weights")).unwrap();
+    std::fs::write(partial.join(mil::Builder::WEIGHTS), weights).unwrap();
+    std::fs::write(partial.join("model.mil"), text).unwrap();
+    if std::fs::rename(&partial, &dir).is_err() {
+        // Written by another process meanwhile.
+        let _ = std::fs::remove_dir_all(&partial);
+    }
+    dir
+}
+
+impl Backend {
+    /// Plans a graph whose values are at `offsets` in a pool of `pool_size`
+    /// bytes, or `None` if there is no Neural Engine or nothing for it.
+    pub(crate) fn new(
+        graph: &Graph,
+        offsets: &[usize],
+        pool_size: usize,
+    ) -> Option<(Self, Vec<Step>)> {
+        if !sys::available() {
+            log::info!("No Neural Engine");
+            return None;
+        }
+        let (plan, segments) = plan(graph);
+        if segments.is_empty() {
+            return None;
+        }
+        let mut constants = HashSet::new();
+        let mut states = Vec::new();
+        for segment in &segments {
+            for &id in &segment.nodes {
+                for &input in &graph.node(id).inputs {
+                    let source = root(graph, input);
+                    if matches!(graph.node(source).op, Op::Parameter { .. }) {
+                        constants.insert(source);
+                    }
+                }
+            }
+            for &write in &segment.writes {
+                let id = graph.node(write).inputs[0];
+                let layout = Layout::of(&graph.node(id).ty.shape);
+                let surface = Surface::new(layout.size());
+                states.push(State {
+                    id,
+                    offset: offsets[id as usize],
+                    count: graph.node(id).ty.num_elements(),
+                    surface,
+                    layout,
+                });
+            }
+        }
+        log::info!(
+            "Neural Engine runs {} segments, {} operations stay on the CPU",
+            segments.len(),
+            plan.iter().filter(|s| matches!(s, Step::Cpu(_))).count()
+        );
+        let backend = Self {
+            pool: Box::into_raw(
+                vec![[0; ALIGNMENT]; pool_size.div_ceil(ALIGNMENT)].into_boxed_slice(),
+            ),
+            segments,
+            states,
+            constants,
+            compiled: Vec::new(),
+        };
+        Some((backend, plan))
+    }
+
+    /// Host memory of all values.
+    pub(crate) fn pool(&self) -> *mut u8 {
+        self.pool as *mut u8
+    }
+
+    /// Takes what the host wrote to bytes of the pool: states the Neural
+    /// Engine keeps a copy of are copied again.
+    pub(crate) fn flush(&self, offset: usize, size: usize) {
+        for state in &self.states {
+            if state.offset < offset + size && offset < state.offset + state.count * 4 {
+                let data = unsafe { self.pool().add(state.offset) } as *const f32;
+                let data = unsafe { std::slice::from_raw_parts(data, state.count) };
+                upload(&state.surface, &state.layout, data, 0);
+            }
+        }
+    }
+
+    pub(crate) fn set_parameter(&mut self, _graph: &Graph, id: NodeId, _data: &[u8]) {
+        if self.constants.contains(&id) {
+            self.compiled.clear();
+        }
+    }
+
+    fn position(&self, offsets: &[usize], id: NodeId) -> usize {
+        unsafe { *(self.pool().add(offsets[id as usize]) as *const u32) as usize }
+    }
+
+    fn values(&self, offsets: &[usize], id: NodeId, count: usize) -> &[f32] {
+        let data = unsafe { self.pool().add(offsets[id as usize]) } as *const f32;
+        unsafe { std::slice::from_raw_parts(data, count) }
+    }
+
+    /// Values of a parameter, any type.
+    fn parameter(&self, graph: &Graph, offsets: &[usize], id: NodeId) -> Vec<f32> {
+        let count = graph.node(id).ty.num_elements();
+        let data = unsafe { self.pool().add(offsets[id as usize]) };
+        match graph.node(root(graph, id)).ty.dtype {
+            DType::F32 => self.values(offsets, id, count).to_vec(),
+            DType::BF16 => {
+                let data = unsafe { std::slice::from_raw_parts(data as *const Bf16, count) };
+                data.iter().map(|v| v.to_f32()).collect()
+            }
+            DType::U32 => unreachable!(),
+        }
+    }
+
+    fn compile(&mut self, graph: &Graph, offsets: &[usize]) {
+        let start = std::time::Instant::now();
+        let mut compiled = Vec::with_capacity(self.segments.len());
+        for (index, segment) in self.segments.iter().enumerate() {
+            let parameter = |id| self.parameter(graph, offsets, id);
+            let program = lower::lower(graph, segment, &parameter);
+            let dir = store(&program.text, &program.weights);
+            let model = Model::load(&dir)
+                .unwrap_or_else(|e| panic!("Neural Engine program {}: {e}", dir.display()));
+            // Inputs in the order of the model: states read their copies.
+            let mut inputs = Vec::new();
+            let mut states = Vec::new();
+            for (name, layout) in &model.inputs {
+                let (_, source, shape) = (program.inputs.iter())
+                    .find(|input| &input.0 == name)
+                    .unwrap_or_else(|| panic!("No input {name}"));
+                assert_eq!(layout, &Layout::of(shape), "Layout of {name}");
+                states.push(match *source {
+                    Source::State(id) => self.states.iter().position(|s| s.id == id),
+                    _ => {
+                        let surface = Surface::new(layout.size());
+                        inputs.push((source.clone(), surface, layout.clone()));
+                        None
+                    }
+                });
+            }
+            let mut own = inputs.iter().map(|input| &input.1);
+            let input_surfaces: Vec<&Surface> = (states.iter())
+                .map(|state| match *state {
+                    Some(index) => &self.states[index].surface,
+                    None => own.next().unwrap(),
+                })
+                .collect();
+            let outputs: Vec<_> = (model.outputs.iter())
+                .map(|(name, layout)| {
+                    let (_, id, columns) = (program.outputs.iter())
+                        .find(|output| &output.0 == name)
+                        .unwrap_or_else(|| panic!("No output {name}"));
+                    let surface = Surface::new(layout.size());
+                    (*id, columns.clone(), surface, layout.clone())
+                })
+                .collect();
+            let output_surfaces: Vec<&Surface> = outputs.iter().map(|o| &o.2).collect();
+            let request = Request::new(&input_surfaces, &output_surfaces);
+            log::debug!(
+                "Segment {index}: {} operations, {} inputs, {} outputs, {} KB of weights",
+                segment.nodes.len(),
+                inputs.len(),
+                outputs.len(),
+                program.weights.len() >> 10
+            );
+            compiled.push(Compiled {
+                model,
+                request,
+                inputs,
+                outputs,
+            });
+        }
+        self.compiled = compiled;
+        log::info!("Neural Engine programs ready in {:.1?}", start.elapsed());
+    }
+
+    /// Runs a segment of the plan, at the positions the pool holds.
+    pub(crate) fn run_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
+        if self.compiled.is_empty() {
+            self.compile(graph, offsets);
+        }
+        let position = |id| self.position(offsets, id);
+        let compiled = &self.compiled[index];
+        for (source, surface, layout) in &compiled.inputs {
+            let data = match *source {
+                Source::Value(id) => {
+                    let count = graph.node(id).ty.num_elements();
+                    self.values(offsets, id, count).to_vec()
+                }
+                Source::State(_) => unreachable!(),
+                Source::Rotation {
+                    pos,
+                    theta,
+                    tokens,
+                    dim,
+                    sine,
+                } => {
+                    let start = position(pos);
+                    let half = dim / 2;
+                    (0..tokens * half)
+                        .map(|i| {
+                            let at = (start + i / half) as f32;
+                            let (cos, sin) = crate::cpu::rotation(at, i % half, theta, dim);
+                            if sine { sin } else { cos }
+                        })
+                        .collect()
+                }
+                Source::Mask {
+                    pos,
+                    tokens,
+                    rows,
+                    fresh,
+                } => {
+                    let start = position(pos);
+                    assert!(
+                        start + tokens <= rows,
+                        "attention past the end of the cache"
+                    );
+                    let length = rows + if fresh { tokens } else { 0 };
+                    (0..tokens * length)
+                        .map(|i| {
+                            let (t, j) = (i / length, i % length);
+                            let visible = match fresh {
+                                true if j < rows => j < start,
+                                true => j - rows <= t,
+                                false => j <= start + t,
+                            };
+                            if visible { 0.0 } else { MASKED }
+                        })
+                        .collect()
+                }
+            };
+            upload(surface, layout, &data, 0);
+        }
+
+        if let Err(e) = compiled.model.evaluate(&compiled.request) {
+            panic!("Neural Engine run failed: {e}");
+        }
+
+        let pool = self.pool();
+        for (id, columns, surface, layout) in &compiled.outputs {
+            let count = graph.node(*id).ty.num_elements();
+            let data = unsafe {
+                std::slice::from_raw_parts_mut(pool.add(offsets[*id as usize]) as *mut f32, count)
+            };
+            download(surface, layout, data, columns);
+        }
+        for &write in &self.segments[index].writes {
+            let [state, value, pos] = graph.node(write).inputs[..] else {
+                unreachable!()
+            };
+            let start = position(pos);
+            let value_ty = &graph.node(value).ty;
+            let rows = value_ty.shape[0];
+            let row = value_ty.num_elements() / rows;
+            let state_ty = &graph.node(state).ty;
+            assert!(
+                start + rows <= state_ty.shape[0],
+                "write past the end of the state"
+            );
+            let data = self
+                .values(offsets, value, value_ty.num_elements())
+                .to_vec();
+            let target = unsafe {
+                std::slice::from_raw_parts_mut(
+                    pool.add(offsets[state as usize]) as *mut f32,
+                    state_ty.num_elements(),
+                )
+            };
+            target[start * row..][..data.len()].copy_from_slice(&data);
+            let copy = self.states.iter().find(|s| s.id == state).unwrap();
+            // Rows of the surface per row of the state.
+            let per_row = row / copy.layout.width;
+            upload(&copy.surface, &copy.layout, &data, start * per_row);
+        }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        drop(unsafe { Box::from_raw(self.pool) });
+    }
+}

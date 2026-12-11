@@ -1,5 +1,7 @@
 //! Hardware tests. They pass vacuously on machines without a supported NPU.
 
+#![cfg(target_os = "linux")]
+
 use npu::{BufferDesc, Context, ContextDesc, HwContextDesc, Memory, SyncDirection};
 
 fn context() -> Option<Context> {

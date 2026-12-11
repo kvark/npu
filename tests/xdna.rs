@@ -1,5 +1,7 @@
 //! The NPU against the CPU reference. Needs an XDNA NPU.
 
+#![cfg(target_os = "linux")]
+
 use npu::{Bf16, DType, Graph, Session, TensorType};
 
 /// Pseudo-random numbers in [-1, 1).
