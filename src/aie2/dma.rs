@@ -40,6 +40,11 @@ pub struct BufferDescriptor {
     pub next: Option<u8>,
     /// In memory tiles, whose memory and locks.
     pub side: Side,
+    /// For the runs of a task: `(step, count)` to start each run `step`
+    /// words past the last, starting over after `count` runs.
+    pub iteration: Option<(u32, u32)>,
+    /// Whether the packet goes on past the descriptor: no TLAST at its end.
+    pub continues: bool,
 }
 
 struct Layout {
@@ -109,6 +114,11 @@ impl BufferDescriptor {
         let [(s0, w0), (s1, w1), (s2, w2)] = [0, 1, 2].map(|i| self.dimension(i));
         let (s3, _) = self.dimension(3);
         assert!(self.side == Side::Own || kind == TileKind::Memory);
+        // Iteration at its step's position, with the wrap past the step.
+        let iteration = |wrap: u32| {
+            (self.iteration).map_or(0, |(step, count)| (count - 1) << wrap | (step - 1))
+        };
+        let tlast = (self.continues as u32) << 31;
         match kind {
             TileKind::Compute => {
                 assert_eq!(self.address % 4, 0);
@@ -118,8 +128,8 @@ impl BufferDescriptor {
                     0,
                     s1 << 13 | s0,
                     w1 << 21 | w0 << 13 | s2,
-                    0,
-                    next << 27 | use_next << 26 | 1 << 25 | self.locks([18, 13, 12, 5], 0),
+                    iteration(13),
+                    tlast | next << 27 | use_next << 26 | 1 << 25 | self.locks([18, 13, 12, 5], 0),
                 ]
             }
             TileKind::Memory => {
@@ -131,11 +141,11 @@ impl BufferDescriptor {
                 vec![
                     self.length,
                     next << 20 | use_next << 19 | (address / 4),
-                    w0 << 17 | s0,
+                    tlast | w0 << 17 | s0,
                     w1 << 17 | s1,
                     w2 << 17 | s2,
                     s3,
-                    0,
+                    iteration(17),
                     1 << 31 | self.locks([24, 16, 15, 8], first),
                 ]
             }
@@ -150,8 +160,8 @@ impl BufferDescriptor {
                     w0 << 20 | s0,
                     BURST | w1 << 20 | s1,
                     AXCACHE | s2,
-                    0,
-                    next << 27 | use_next << 26 | 1 << 25 | self.locks([18, 13, 12, 5], 0),
+                    iteration(20),
+                    tlast | next << 27 | use_next << 26 | 1 << 25 | self.locks([18, 13, 12, 5], 0),
                 ]
             }
         }
@@ -212,6 +222,14 @@ impl Program {
             Direction::MM2S => layout.mm2s,
         };
         base + channel as u32 * 8
+    }
+
+    /// Makes an S2MM channel finish each descriptor at the end of a packet,
+    /// before its length if need be.
+    pub fn finish_on_tlast(&mut self, tile: Tile, channel: u8) {
+        assert_ne!(tile.kind(), TileKind::Shim);
+        let control = Self::channel(tile, Direction::S2MM, channel);
+        self.mask_write(tile, control, 3 << 16, 1 << 16);
     }
 
     pub fn reset_channel(&mut self, tile: Tile, direction: Direction, channel: u8) {
