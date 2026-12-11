@@ -1,22 +1,31 @@
 //! NPU abstraction.
 //!
 //! Models are expressed in an operation-based [IR](ir) and run by a
-//! [`Session`]. Neural processing units are driven through their kernel
-//! drivers directly, without a vendor runtime: AMD XDNA (`amdxdna` on Linux)
-//! for now. The host CPU runs whatever a device cannot.
+//! [`Session`]. Neural processing units are driven without a vendor runtime:
+//! AMD XDNA through the `amdxdna` kernel driver on Linux, and the Apple
+//! Neural Engine through its system framework on macOS. The host CPU runs
+//! whatever a device cannot.
 //!
-//! Resources follow the [blade](https://github.com/kvark/blade) conventions:
-//! they are plain `Copy` handles, created and destroyed explicitly through
-//! the [`Context`].
+//! Resources of the XDNA driver follow the
+//! [blade](https://github.com/kvark/blade) conventions: they are plain `Copy`
+//! handles, created and destroyed explicitly through its `Context`.
 
 pub mod aie2;
 #[cfg(target_os = "linux")]
 pub mod amdxdna;
+#[cfg(target_os = "macos")]
+mod ane;
 mod cpu;
 pub mod ir;
 mod session;
 #[cfg(target_os = "linux")]
 mod xdna;
+
+// The NPU backend of the platform.
+#[cfg(target_os = "macos")]
+use ane as device;
+#[cfg(target_os = "linux")]
+use xdna as device;
 
 use std::fmt;
 
@@ -30,6 +39,7 @@ pub use session::Session;
 pub struct PlatformError(String);
 
 impl PlatformError {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
@@ -187,18 +197,21 @@ pub struct BufferDesc<'a> {
     pub memory: Memory,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 pub struct BufferPiece {
     pub buffer: Buffer,
     pub offset: u64,
 }
 
+#[cfg(target_os = "linux")]
 impl From<Buffer> for BufferPiece {
     fn from(buffer: Buffer) -> Self {
         Self { buffer, offset: 0 }
     }
 }
 
+#[cfg(target_os = "linux")]
 impl BufferPiece {
     /// CPU pointer to this piece.
     pub fn data(&self) -> *mut u8 {
@@ -211,6 +224,7 @@ impl BufferPiece {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Buffer {
     pub fn at(self, offset: u64) -> BufferPiece {
         BufferPiece {
@@ -249,6 +263,7 @@ pub struct HwContextDesc<'a> {
 
 /// A compute unit (CU) of a hardware context: a configuration image (PDI)
 /// that programs the partition, plus the firmware function to run it with.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 pub struct ComputeUnitDesc {
     /// The PDI, in [`Memory::Device`] memory.
@@ -256,6 +271,7 @@ pub struct ComputeUnitDesc {
     pub function: u8,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct CommandEncoderDesc<'a> {
     pub name: &'a str,

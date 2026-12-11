@@ -1,14 +1,15 @@
 # npu
 
-Runs neural networks on NPUs, starting with AMD XDNA (Ryzen AI), without a
-vendor runtime or compiler.
+Runs neural networks on NPUs: AMD XDNA (Ryzen AI) without a vendor runtime or
+compiler, and the Apple Neural Engine without Core ML.
 
 Models are graphs of tensor operations in a small public [IR](src/ir.rs). A
-`Session` lowers a graph for the device it finds at run time: the machine code
-of the cores, the array setup and every data transfer are generated in Rust,
-when the session is made. There is nothing to build ahead for a device, and
-nothing to install but the kernel driver. The CPU runs what the device does
-not.
+`Session` lowers a graph for the device it finds at run time. On XDNA, the
+machine code of the cores, the array setup and every data transfer are
+generated in Rust, when the session is made; on the Neural Engine, programs
+are generated in Apple's MIL and compiled by the system. There is nothing to
+build ahead for a device, and nothing to install but the kernel driver. The
+CPU runs what the device does not.
 
 ```rust
 let mut g = Graph::new();
@@ -40,6 +41,10 @@ On a Ryzen 7 7840HS, all of the model but the embedding lookup runs on the
 NPU, a submission per token, and generates the same text as the CPU: 53
 tokens/s at the start, 43 on average over 300 tokens (the CPU: 42 and 37).
 
+On an Apple M3, all of the model but the embedding lookup runs on the Neural
+Engine, one program run per token, and generates the same text as the CPU over
+300 tokens: 179 tokens/s on average (the CPU: 124).
+
 ## AMD XDNA
 
 The `amdxdna` driver (in Linux since 6.14) takes submissions directly: no XRT,
@@ -59,3 +64,24 @@ for a KV cache are written straight to their row.
 
 Needs read and write access to `/dev/accel/accel0`, usually through the
 `render` group. Tests compare the NPU with the CPU: `cargo test --release`.
+
+## Apple Neural Engine
+
+The Neural Engine runs programs that the `aned` daemon compiles, reached
+through the private `AppleNeuralEngine.framework`: no Core ML, no
+entitlements. A run of operations becomes one program in MIL text, with the
+parameters it reads as constants; programs are compiled at the first run,
+once parameters are bound. The daemon keeps compiled programs, so the next
+session with the same weights starts in a fraction of a second instead of
+seconds. Their sources stay in `$TMPDIR/npu-ane`.
+
+The Neural Engine computes in `fp16`, so results follow the CPU's to about
+1e-3 of their scale. `bf16` weights become `fp16`, exactly unless out of its
+range. Its own `silu` is off by percents, so SiLU is built from `exp`; RMS
+norms are layer norms of `x` next to `-x`. Programs are static: attention
+covers the whole KV cache, masked, and rope angles come from the host. Values
+headed for a KV cache are attended to straight from the program, and written
+to the cache by the host after it.
+
+Tests compare the Neural Engine with the CPU: `cargo test --release --test
+ane`.
