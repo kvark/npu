@@ -585,7 +585,7 @@ impl Context<'_> {
                     .filter_map(|&(row, count, node)| {
                         let (a, b) = (start.max(row), end.min(row + count));
                         let offset = self.destination(node) + (t * count + a - row) * 4;
-                        (a < b).then_some((offset, b - a))
+                        (a < b).then(|| (offset, b - a))
                     })
                     .collect();
                 Task {
