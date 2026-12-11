@@ -58,36 +58,36 @@ pub const BLOCK: usize = 16;
 /// Columns of a block per buffer of weights.
 pub const CHUNK: usize = CHUNK_BYTES / (2 * BLOCK);
 
-/// Command words: the kernel, then its parameters. Inputs come in pairs of
+/// Command words: the kernel, then its parameters. Inputs come in whole
 /// chunks, in the order of the parameters that count them.
 pub mod command {
     /// Products of `x` with blocks of 16 rows of `W`, in units of one or two
     /// blocks, each unit going through a [routine](super::Routine): `B` is
     /// the last block, `A` the one before or a row of the residual. Words:
-    /// columns / 64, columns / 16, pairs of `x`, pairs of the weight of an
-    /// [RMS norm](RMS_NORM) of `x` or 0, its scale (two words) and
-    /// `eps / 2`, the routine, pairs of the residual or 0, units, blocks per
+    /// chunks of a block, columns / 16, chunks of `x`, chunks of the weight
+    /// of an [RMS norm](RMS_NORM) of `x` or 0, its scale (two words) and
+    /// `eps / 2`, the routine, chunks of the residual or 0, units, blocks per
     /// unit. The weights come last, in blocks of rows, transposed.
     pub const MATRIX_VECTOR: u32 = 1;
     /// `y = f(a)` or `f(a, b)` for a routine: its address, whether it takes
-    /// `b`, pairs of each input.
+    /// `b`, chunks of each input.
     pub const MAP: u32 = 2;
     /// `y = x / sqrt(mean(x^2) + eps) * w` for `w` in `bf16`, into
-    /// `memory::SCRATCH`: pairs of `x`, pairs of `w`, length / 16, the
+    /// `memory::SCRATCH`: chunks of `x`, chunks of `w`, length / 16, the
     /// scale `1 / (2 length)` in three `bf16` parts (two words), bits of
     /// `eps / 2`.
     pub const RMS_NORM: u32 = 3;
     /// Rotary embedding of heads of `x`, by a table of the cosines of its
     /// angles followed by their sines: heads, vectors of 16 lanes per half a
-    /// head, pairs of `x`, pairs of the table, bytes of half a head.
+    /// head, chunks of `x`, chunks of the table, bytes of half a head.
     pub const ROPE: u32 = 4;
     /// Attention of a group of heads of `q` to the rows of `k` and `v` they
-    /// share: heads, vectors of 64 lanes per head, pairs of `q`, pairs of
+    /// share: heads, vectors of 64 lanes per head, chunks of `q`, chunks of
     /// `k` and of `v`, rows per chunk, vectors of 16 scores per head, scores
     /// past the last row, bytes of a head's scores, the scale (bits of an
     /// `f32`), bytes of a row, vectors of 16 lanes of `q`. Rows of `k` and
-    /// `v` come in whole pairs of chunks: those past the last get a weight
-    /// of about zero.
+    /// `v` come in whole chunks: those past the last get a weight of about
+    /// zero.
     pub const ATTENTION: u32 = 5;
 }
 
@@ -95,7 +95,7 @@ pub mod command {
 /// them, or the core waits forever, or leaves some for the next command.
 pub fn input_bytes(command: &[u32]) -> usize {
     let word = |i: usize| command[i] as usize;
-    let pairs = match command[0] {
+    let chunks = match command[0] {
         command::MATRIX_VECTOR => word(3) + word(4) + word(9) + word(10) * word(11) * word(1),
         command::MAP => (word(2) + 1) * word(3),
         command::RMS_NORM => word(1) + word(2),
@@ -103,7 +103,7 @@ pub fn input_bytes(command: &[u32]) -> usize {
         command::ATTENTION => word(3) + 2 * word(4),
         other => panic!("No command {other}"),
     };
-    pairs * 2 * CHUNK_BYTES
+    chunks * CHUNK_BYTES
 }
 
 /// Lane-wise functions, `D = f(A, B)` or `f(B)`.
@@ -124,9 +124,9 @@ pub struct Core {
     pub routines: [u32; ROUTINES],
 }
 
-/// Pairs of chunks taken by `bytes`.
-pub fn chunk_pairs(bytes: usize) -> usize {
-    bytes.div_ceil(2 * CHUNK_BYTES)
+/// Chunks taken by `bytes`.
+pub fn chunks(bytes: usize) -> usize {
+    bytes.div_ceil(CHUNK_BYTES)
 }
 
 // Registers kept by all kernels. Kernels and routines take the rest.
@@ -137,6 +137,9 @@ const SHIFT_HALF: Reg = R(3);
 const ZERO: Reg = R(4);
 const MODE_ACC: Reg = R(5);
 const EVEN: Reg = R(21);
+/// The input buffer that the next chunk lands in, from one command to the
+/// next.
+const NEXT: Reg = R(27);
 const ZEROS: Reg = X(11);
 const CONSTANTS: Reg = P(6);
 const COMMAND_POINTER: Reg = P(7);
@@ -172,6 +175,7 @@ pub fn program() -> Core {
     a.emit(mova(EVEN, shuffle::EVEN_16));
     a.emit(vbcst16(ZEROS, ZERO));
     a.emit(movxm(COMMAND_POINTER, local(memory::COMMAND)));
+    a.emit(movxm(NEXT, local(memory::W[0])));
     a.emit(movxm(CONSTANTS, local(memory::CONSTANTS) + 1024));
     // Wait for a kernel, and take it.
     let top = a.label();
@@ -242,19 +246,19 @@ fn copy_acc(a: &mut Assembler, d: Reg, s: Reg) {
     a.emit(vmov_x(d, X(10)));
 }
 
-/// Runs `body` on each chunk of `pairs` pairs of input, `p` pointing at it.
-fn each_chunk(a: &mut Assembler, pairs: Reg, p: Reg, body: impl FnOnce(&mut Assembler)) {
-    let (count, next, sum) = (R(23), R(24), R(25));
-    a.emit(add(count, pairs, pairs));
-    a.emit(movxm(next, local(memory::W[0])));
+/// Runs `body` on each of `chunks` chunks of input, which must not be zero,
+/// `p` pointing at it.
+fn each_chunk(a: &mut Assembler, chunks: Reg, p: Reg, body: impl FnOnce(&mut Assembler)) {
+    let (count, sum) = (R(23), R(25));
+    a.emit(mov(count, chunks));
     a.emit(movxm(sum, local(memory::W[0]) + local(memory::W[1])));
     let top = a.label();
     a.bind(top);
     a.emit(acquire(lock(lock::W_FULL), MINUS_ONE));
-    a.emit(mov(p, next));
+    a.emit(mov(p, NEXT));
     body(a);
     a.emit(release(lock(lock::W_FREE), ONE));
-    a.emit(sub(next, sum, next));
+    a.emit(sub(NEXT, sum, NEXT));
     a.emit(add_imm(count, count, -1));
     a.emit(jnz(count, top));
 }
@@ -268,11 +272,11 @@ fn repeat(a: &mut Assembler, count: Reg, body: impl FnOnce(&mut Assembler)) {
     a.emit(jnz(count, top));
 }
 
-/// Copies `pairs` pairs of input chunks to `address`.
-fn copy_input(a: &mut Assembler, pairs: Reg, address: u32) {
+/// Copies `chunks` chunks of input to `address`.
+fn copy_input(a: &mut Assembler, chunks: Reg, address: u32) {
     let (source, target, count) = (P(0), P(3), R(7));
     a.emit(movxm(target, local(address)));
-    each_chunk(a, pairs, source, |a| {
+    each_chunk(a, chunks, source, |a| {
         a.emit(mova(count, (CHUNK_BYTES / 256) as i32));
         repeat(a, count, |a| {
             for i in 0..8 {
@@ -319,19 +323,19 @@ fn param(a: &mut Assembler, d: Reg, index: i32) {
 
 /// `y = f(a, b)`, 16 lanes at a time: `a` from a copy, `b` as it comes.
 fn map(a: &mut Assembler) {
-    let (pairs, binary, count) = (R(6), R(8), R(7));
+    let (chunks, binary, count) = (R(6), R(8), R(7));
     let (routine, first, input, y) = (P(0), P(1), P(2), P(5));
     a.emit(lda(binary, COMMAND_POINTER, 8));
-    a.emit(lda(pairs, COMMAND_POINTER, 12));
+    a.emit(lda(chunks, COMMAND_POINTER, 12));
     let unary = a.label();
     a.emit(jz(binary, unary));
-    copy_input(a, pairs, memory::SCRATCH);
+    copy_input(a, chunks, memory::SCRATCH);
     a.bind(unary);
     a.emit(lda(routine, COMMAND_POINTER, 4));
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     a.emit(movxm(first, local(memory::SCRATCH)));
     a.emit(movxm(y, local(memory::Y)));
-    each_chunk(a, pairs, input, |a| {
+    each_chunk(a, chunks, input, |a| {
         a.emit(mova(count, (CHUNK_BYTES / 64) as i32));
         repeat(a, count, |a| {
             load(a, A, first);
@@ -345,22 +349,22 @@ fn map(a: &mut Assembler) {
 
 /// `x / sqrt(mean(x^2) + eps) * w`, for one row, into `memory::SCRATCH`.
 fn rms_norm(a: &mut Assembler) {
-    let (pairs, weight_pairs, vectors) = (R(6), R(8), R(9));
-    a.emit(lda(pairs, COMMAND_POINTER, 4));
-    a.emit(lda(weight_pairs, COMMAND_POINTER, 8));
+    let (chunks, weight_chunks, vectors) = (R(6), R(8), R(9));
+    a.emit(lda(chunks, COMMAND_POINTER, 4));
+    a.emit(lda(weight_chunks, COMMAND_POINTER, 8));
     a.emit(lda(vectors, COMMAND_POINTER, 12));
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
-    normalize(a, pairs, weight_pairs, vectors, 16);
+    normalize(a, chunks, weight_chunks, vectors, 16);
     a.emit(release(lock(lock::Y_FULL), ONE));
 }
 
 /// Takes `x` from the input to `memory::SCRATCH`, divided by its root mean
 /// square and scaled by `w` from the input. The scale and `eps / 2` are the
 /// command words from byte `scale`.
-fn normalize(a: &mut Assembler, pairs: Reg, weight_pairs: Reg, vectors: Reg, scale: i32) {
+fn normalize(a: &mut Assembler, chunks: Reg, weight_chunks: Reg, vectors: Reg, scale: i32) {
     let (scalar, odd, count) = (R(10), R(11), R(12));
     let (first, input, y) = (P(1), P(2), P(5));
-    copy_input(a, pairs, memory::SCRATCH);
+    copy_input(a, chunks, memory::SCRATCH);
     let (x, sum, t, u) = (Bm(0), Bm(1), Bm(2), Bm(3));
     let (left, right) = (Left([X(0), X(1), X(2)]), Right([X(3), X(4)]));
     a.emit(vmul(sum, ZEROS, ZEROS, MODE_BF16));
@@ -391,7 +395,7 @@ fn normalize(a: &mut Assembler, pairs: Reg, weight_pairs: Reg, vectors: Reg, sca
     let (pair, single) = (X(8), X(9));
     a.emit(movxm(first, local(memory::SCRATCH)));
     a.emit(movxm(y, local(memory::SCRATCH)));
-    each_chunk(a, weight_pairs, input, |a| {
+    each_chunk(a, weight_chunks, input, |a| {
         a.emit(mova(count, (CHUNK_BYTES / 32) as i32));
         repeat(a, count, |a| {
             load(a, x, first);
@@ -411,21 +415,21 @@ fn normalize(a: &mut Assembler, pairs: Reg, weight_pairs: Reg, vectors: Reg, sca
 /// See [`command::MATRIX_VECTOR`].
 fn matrix_vector(a: &mut Assembler) {
     // `x`, normalized or not.
-    let (pairs, weight_pairs, vectors) = (R(6), R(8), R(9));
-    param(a, pairs, 3);
-    param(a, weight_pairs, 4);
+    let (chunks, weight_chunks, vectors) = (R(6), R(8), R(9));
+    param(a, chunks, 3);
+    param(a, weight_chunks, 4);
     param(a, vectors, 2);
     let (plain, ready) = (a.label(), a.label());
-    a.emit(jz(weight_pairs, plain));
-    normalize(a, pairs, weight_pairs, vectors, 20);
+    a.emit(jz(weight_chunks, plain));
+    normalize(a, chunks, weight_chunks, vectors, 20);
     a.emit(jump(ready));
     a.bind(plain);
-    copy_input(a, pairs, memory::SCRATCH);
+    copy_input(a, chunks, memory::SCRATCH);
     a.bind(ready);
     let residual = a.label();
-    param(a, pairs, 9);
-    a.emit(jz(pairs, residual));
-    copy_input(a, pairs, memory::RESIDUAL);
+    param(a, chunks, 9);
+    a.emit(jz(chunks, residual));
+    copy_input(a, chunks, memory::RESIDUAL);
     a.bind(residual);
 
     // Split `x`, 16 elements at a time.
@@ -448,7 +452,7 @@ fn matrix_vector(a: &mut Assembler) {
     });
 
     // Units of blocks of rows, the weights coming in chunks of `CHUNK`
-    // columns: a chunk pair per 64 columns.
+    // columns.
     let (x_high, x_low) = (P(1), P(2));
     let (units, blocks, routine, flag) = (R(7), R(20), R(22), R(6));
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
@@ -516,11 +520,11 @@ fn matrix_vector(a: &mut Assembler) {
 
 /// See [`command::ROPE`].
 fn rope(a: &mut Assembler) {
-    let (pairs, half, scalar, heads, vectors) = (R(6), R(8), R(9), R(10), R(11));
-    param(a, pairs, 3);
-    copy_input(a, pairs, memory::SCRATCH);
-    param(a, pairs, 4);
-    copy_input(a, pairs, memory::X_HIGH);
+    let (chunks, half, scalar, heads, vectors) = (R(6), R(8), R(9), R(10), R(11));
+    param(a, chunks, 3);
+    copy_input(a, chunks, memory::SCRATCH);
+    param(a, chunks, 4);
+    copy_input(a, chunks, memory::X_HIGH);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     param(a, half, 5);
     // Halves of a head of `x`, of the table and of `y`.
@@ -567,12 +571,12 @@ fn rope(a: &mut Assembler) {
 /// See [`command::ATTENTION`]. Scores go to `memory::SCORES`, a head's
 /// after another's.
 fn attention(a: &mut Assembler) {
-    let (pairs, stride, rows, row, score, heads) = (R(6), R(8), R(9), R(10), R(11), R(12));
+    let (chunks, stride, rows, row, score, heads) = (R(6), R(8), R(9), R(10), R(11), R(12));
     let (shift, scalar, blocks, mask, row_scores, temp, row_bytes) =
         (R(13), R(14), R(15), R(16), R(18), R(19), R(22));
     let (q, k, right, out) = (P(1), P(0), P(5), P(5));
-    param(a, pairs, 3);
-    copy_input(a, pairs, memory::SCRATCH);
+    param(a, chunks, 3);
+    copy_input(a, chunks, memory::SCRATCH);
     param(a, stride, 8);
     param(a, row_bytes, 10);
 
@@ -602,8 +606,8 @@ fn attention(a: &mut Assembler) {
     // score in `score`, the row in `row`.
     let each_row = |a: &mut Assembler, body: &dyn Fn(&mut Assembler)| {
         a.emit(movxm(row_scores, local(memory::SCORES)));
-        param(a, pairs, 4);
-        each_chunk(a, pairs, P(2), |a| {
+        param(a, chunks, 4);
+        each_chunk(a, chunks, P(2), |a| {
             a.emit(mov(row, P(2)));
             param(a, rows, 5);
             repeat(a, rows, |a| {

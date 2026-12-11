@@ -188,9 +188,9 @@ fn encode(p: &mut Program, operation: &Operation, sizes: [usize; 2]) {
         let inputs = (task.inputs.iter())
             .map(|input| {
                 let mut bd = bd(input.offset, input.bytes / 4);
-                // Rows by groups of a pair of chunks: wraps take 10 bits.
+                // Rows by groups of a chunk: wraps take 10 bits.
                 if let Some((row, stride)) = input.rows {
-                    let group = 2 * core::CHUNK_BYTES / row;
+                    let group = core::CHUNK_BYTES / row;
                     assert!(input.bytes.is_multiple_of(group * row));
                     let [row, stride, group] = [row / 4, stride / 4, group].map(|v| v as u32);
                     bd.dimensions = vec![(1, row), (stride, group), (group * stride, 0)];
@@ -368,7 +368,7 @@ impl Backend {
             })
             .unwrap();
         // Vectors are read in whole chunks, past their end.
-        let pool_size = lowerer.pool_size + 2 * core::CHUNK_BYTES;
+        let pool_size = lowerer.pool_size + core::CHUNK_BYTES;
         let pool = buffer("pool", pool_size, Memory::Shared);
         let weights = buffer("weights", weights_size, Memory::Shared);
         let sizes = [pool, weights].map(|b| b.size() as usize);
