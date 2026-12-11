@@ -97,7 +97,8 @@ fn matrix_vector() {
 
 #[test]
 fn segments() {
-    // NPU, CPU, NPU, with two products in one segment.
+    // NPU, CPU, NPU, with two products in one segment: the NPU takes heads
+    // of multiples of 32 only.
     let mut g = Graph::new();
     let x = g.input("x", TensorType::f32(&[1, 576]));
     let pos = g.input("pos", TensorType::new(&[1], DType::U32));
@@ -106,7 +107,7 @@ fn segments() {
     let w3 = g.parameter("w3", TensorType::new(&[64, 576], DType::BF16));
     let a = g.matmul_bt(x, w1);
     let b = g.matmul_bt(x, w2);
-    let heads = g.reshape(b, &[1, 9, 64]);
+    let heads = g.reshape(b, &[1, 12, 48]);
     let c = g.rope(heads, pos, 10000.0);
     let c = g.reshape(c, &[1, 576]);
     let d = g.matmul_bt(c, w3);
@@ -246,6 +247,8 @@ fn rope() {
 }
 
 /// A layer's attention, with its products, through positions of a cache.
+/// Products of random weights make scores in the tens, where the softmax
+/// magnifies their rounding: [`attention_alone`] checks the kernel closely.
 #[test]
 fn attention() {
     let mut g = Graph::new();
@@ -265,7 +268,7 @@ fn attention() {
     let v = g.reshape(v, &[1, 3, 64]);
     let q = g.rope(q, pos, 1e5);
     let k = g.rope(k, pos, 1e5);
-    let caches = ["k", "v"].map(|name| g.state(name, TensorType::f32(&[64, 3, 64])));
+    let caches = ["k_cache", "v_cache"].map(|name| g.state(name, TensorType::f32(&[64, 3, 64])));
     let k = g.write(caches[0], k, pos);
     let v = g.write(caches[1], v, pos);
     let a = g.attention(q, k, v, pos);
@@ -275,5 +278,23 @@ fn attention() {
     let x = g.add(x, o);
     g.set_outputs(&[a, x]);
     let positions: Vec<u32> = (0..20).chain([40, 63]).collect();
-    compare_at(g, 0, 1e-4, &positions);
+    compare_at(g, 0, 5e-4, &positions);
+}
+
+/// Attention alone: `q` from the input, `k` and `v` through a rope.
+#[test]
+fn attention_alone() {
+    let mut g = Graph::new();
+    let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+    let q = g.input("q", TensorType::f32(&[1, 9, 64]));
+    let [k, v] = ["k", "v"].map(|name| {
+        let x = g.input(name, TensorType::f32(&[1, 3, 64]));
+        let x = g.rope(x, pos, 1e5);
+        let cache = g.state(&format!("{name}_cache"), TensorType::f32(&[64, 3, 64]));
+        g.write(cache, x, pos)
+    });
+    let a = g.attention(q, k, v, pos);
+    g.set_outputs(&[a]);
+    let positions: Vec<u32> = (0..20).chain([40, 63]).collect();
+    compare_at(g, 0, 1e-6, &positions);
 }
