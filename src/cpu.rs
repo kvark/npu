@@ -207,6 +207,13 @@ fn rms_norm<T: Scalar>(x: &[f32], weight: &[T], eps: f32, out: &mut [f32]) {
     }
 }
 
+/// Cosine and sine of the angle of pair `i` of a rope of heads of `dim`.
+pub(crate) fn rotation(position: f32, i: usize, theta: f32, dim: usize) -> (f32, f32) {
+    let frequency = theta.powf(-2.0 * i as f32 / dim as f32);
+    let (sin, cos) = (position * frequency).sin_cos();
+    (cos, sin)
+}
+
 fn rope(x: &[f32], pos: u32, theta: f32, [heads, dim]: [usize; 2], out: &mut [f32]) {
     let half = dim / 2;
     for (t, (row, out_row)) in x
@@ -216,8 +223,7 @@ fn rope(x: &[f32], pos: u32, theta: f32, [heads, dim]: [usize; 2], out: &mut [f3
     {
         let position = (pos as usize + t) as f32;
         for i in 0..half {
-            let frequency = theta.powf(-2.0 * i as f32 / dim as f32);
-            let (sin, cos) = (position * frequency).sin_cos();
+            let (cos, sin) = rotation(position, i, theta, dim);
             for h in 0..heads {
                 let (x1, x2) = (row[h * dim + i], row[h * dim + half + i]);
                 out_row[h * dim + i] = x1 * cos - x2 * sin;
