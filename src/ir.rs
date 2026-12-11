@@ -130,8 +130,19 @@ pub enum Op {
     State {
         name: String,
     },
+    /// Values fixed with the graph, as little-endian bytes.
+    Constant {
+        data: Vec<u8>,
+    },
     /// Same data, different shape.
     Reshape,
+    /// `x` repeated along its axes of 1 to a shape of the same rank.
+    Broadcast,
+    /// The axes of `x` in another order: axis `i` of the result is axis
+    /// `perm[i]` of `x`.
+    Permute {
+        perm: Vec<usize>,
+    },
     /// Rows of `table [V, D]` at `ids [N]`, giving `[N, D]`.
     Gather,
     /// `a [M, K]` times `b [K, N]`, or `b [N, K]` transposed.
@@ -165,7 +176,11 @@ impl Op {
     pub fn computes(&self) -> bool {
         !matches!(
             *self,
-            Self::Input { .. } | Self::Parameter { .. } | Self::State { .. } | Self::Reshape
+            Self::Input { .. }
+                | Self::Parameter { .. }
+                | Self::State { .. }
+                | Self::Constant { .. }
+                | Self::Reshape
         )
     }
 
@@ -252,10 +267,52 @@ impl Graph {
     }
 
     #[track_caller]
+    pub fn constant<T: Element>(&mut self, shape: &[usize], data: &[T]) -> NodeId {
+        let ty = TensorType::new(shape, T::DTYPE);
+        assert_eq!(
+            ty.num_elements(),
+            data.len(),
+            "constant data does not fill its shape"
+        );
+        let data = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, ty.size()) };
+        let op = Op::Constant {
+            data: data.to_vec(),
+        };
+        self.add_node(op, &[], ty)
+    }
+
+    #[track_caller]
     pub fn reshape(&mut self, x: NodeId, shape: &[usize]) -> NodeId {
         let ty = TensorType::new(shape, self.ty(x).dtype);
         assert_eq!(ty.num_elements(), self.ty(x).num_elements());
         self.add_node(Op::Reshape, &[x], ty)
+    }
+
+    #[track_caller]
+    pub fn broadcast(&mut self, x: NodeId, shape: &[usize]) -> NodeId {
+        let from = self.shape(x);
+        let fits =
+            from.len() == shape.len() && from.iter().zip(shape).all(|(&a, &b)| a == b || a == 1);
+        assert!(fits, "cannot broadcast {from:?} to {shape:?}");
+        assert_eq!(self.ty(x).dtype, DType::F32, "broadcast of f32 only");
+        self.add_node(Op::Broadcast, &[x], TensorType::f32(shape))
+    }
+
+    #[track_caller]
+    pub fn permute(&mut self, x: NodeId, perm: &[usize]) -> NodeId {
+        let from = self.shape(x);
+        let mut sorted = perm.to_vec();
+        sorted.sort_unstable();
+        assert!(
+            sorted.iter().copied().eq(0..from.len()),
+            "{perm:?} permutes no {from:?}"
+        );
+        assert_eq!(self.ty(x).dtype, DType::F32, "permute of f32 only");
+        let shape: Vec<usize> = perm.iter().map(|&axis| from[axis]).collect();
+        let op = Op::Permute {
+            perm: perm.to_vec(),
+        };
+        self.add_node(op, &[x], TensorType::f32(&shape))
     }
 
     #[track_caller]

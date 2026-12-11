@@ -55,3 +55,24 @@ fn attention_over_state() {
     }
     assert_eq!(outputs, [[1.0, 2.0], [2.0, 4.0]]);
 }
+
+/// Constants, broadcasts and permutations put values where their shapes
+/// say.
+#[test]
+fn constant_broadcast_permute() {
+    let mut g = Graph::new();
+    let c = g.constant(&[2, 1], &[1.0f32, 2.0]);
+    let b = g.broadcast(c, &[2, 3]);
+    let values: Vec<f32> = (0..24).map(|v| v as f32).collect();
+    let x = g.constant(&[2, 3, 4], &values);
+    let p = g.permute(x, &[2, 0, 1]);
+    g.set_outputs(&[b, p]);
+    let mut s = Session::new_cpu(g);
+    s.run();
+    assert_eq!(s.output::<f32>(0), [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+    // Element `[a, b, c]` of the result is `[b, c, a]` of `x`.
+    let want: Vec<f32> = (0..4)
+        .flat_map(|a| (0..2).flat_map(move |b| (0..3).map(move |c| (b * 12 + c * 4 + a) as f32)))
+        .collect();
+    assert_eq!(s.output::<f32>(1), want);
+}

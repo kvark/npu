@@ -75,7 +75,23 @@ impl Session {
                 assert!(previous.is_none(), "Duplicate name '{name}'");
             }
         }
+        let mut session = Self::with_pool(graph, offsets, size, names, npu);
+        for id in 0..session.graph.nodes().len() as NodeId {
+            if let Op::Constant { ref data } = session.graph.node(id).op {
+                let data = data.clone();
+                session.write(id, &data);
+            }
+        }
+        session
+    }
 
+    fn with_pool(
+        graph: Graph,
+        offsets: Vec<usize>,
+        size: usize,
+        names: HashMap<String, NodeId>,
+        npu: bool,
+    ) -> Self {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if npu && let Some((backend, plan)) = crate::device::Backend::new(&graph, &offsets, size) {
             let base = backend.pool();
@@ -157,9 +173,17 @@ impl Session {
     /// Sets an input, parameter or state from its raw little-endian bytes.
     pub fn set_bytes(&mut self, name: &str, data: &[u8]) {
         let id = self.named(name);
-        let bytes = self.bytes_mut(id);
-        assert_eq!(bytes.len(), data.len(), "Size of '{name}' differs");
-        bytes.copy_from_slice(data);
+        assert_eq!(
+            self.graph.node(id).ty.size(),
+            data.len(),
+            "Size of '{name}' differs"
+        );
+        self.write(id, data);
+    }
+
+    /// Writes the value of a node the host provides.
+    fn write(&mut self, id: NodeId, data: &[u8]) {
+        self.bytes_mut(id).copy_from_slice(data);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Pool::Npu(ref mut backend) = self.pool {
             backend.set_parameter(&self.graph, id, data);

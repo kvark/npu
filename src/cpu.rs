@@ -78,8 +78,41 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
     unsafe {
         let out = output.slice_mut::<f32>();
         match node.op {
-            Op::Input { .. } | Op::Parameter { .. } | Op::State { .. } | Op::Reshape => {
-                unreachable!()
+            Op::Input { .. }
+            | Op::Parameter { .. }
+            | Op::State { .. }
+            | Op::Constant { .. }
+            | Op::Reshape => unreachable!(),
+            Op::Broadcast => {
+                let (x, from, to) = (inputs[0].slice::<f32>(), shape(0), &node.ty.shape);
+                for (i, out) in out.iter_mut().enumerate() {
+                    // Coordinates from the last axis; repeated axes read 0.
+                    let (mut rest, mut source, mut stride) = (i, 0, 1);
+                    for (&f, &t) in from.iter().zip(to).rev() {
+                        if f != 1 {
+                            source += rest % t * stride;
+                        }
+                        rest /= t;
+                        stride *= f;
+                    }
+                    *out = x[source];
+                }
+            }
+            Op::Permute { ref perm } => {
+                let (x, from) = (inputs[0].slice::<f32>(), shape(0));
+                let mut strides = vec![1; from.len()];
+                for axis in (1..from.len()).rev() {
+                    strides[axis - 1] = strides[axis] * from[axis];
+                }
+                let to = &node.ty.shape;
+                for (i, out) in out.iter_mut().enumerate() {
+                    let (mut rest, mut source) = (i, 0);
+                    for (&t, &axis) in to.iter().zip(perm).rev() {
+                        source += rest % t * strides[axis];
+                        rest /= t;
+                    }
+                    *out = x[source];
+                }
             }
             Op::Gather => {
                 let ids = inputs[1].slice::<u32>();
