@@ -35,7 +35,7 @@ pub(super) struct Input {
 pub(super) struct Task {
     pub core: usize,
     pub command: Vec<u32>,
-    /// In whole pairs of chunks.
+    /// In whole chunks.
     pub inputs: Vec<Input>,
     /// Core memory that the output streams from.
     pub local: u32,
@@ -89,13 +89,12 @@ enum End {
     SwiGlu(NodeId),
 }
 
-/// Input of `bytes` from `offset` of buffer `arg`, read in pairs of chunks.
+/// Input of `bytes` from `offset` of buffer `arg`, read in whole chunks.
 fn input(arg: u8, offset: usize, bytes: usize) -> Input {
-    let pairs = core::chunk_pairs(bytes);
     Input {
         arg,
         offset,
-        bytes: pairs * 2 * core::CHUNK_BYTES,
+        bytes: core::chunks(bytes) * core::CHUNK_BYTES,
         rows: None,
     }
 }
@@ -179,12 +178,12 @@ fn takes_attention(q: &[usize], state: &[usize]) -> bool {
         return false;
     };
     let group = hq / hkv;
-    let rows_per_pair = 2 * core::CHUNK_BYTES / (d * 4);
+    let rows_per_chunk = core::CHUNK_BYTES / (d * 4);
     hq.is_multiple_of(hkv)
         && d.is_multiple_of(64)
         && core::CHUNK_BYTES.is_multiple_of(d * 4)
         && group * d <= core::MAX_QUERY
-        && s.is_multiple_of(rows_per_pair)
+        && s.is_multiple_of(rows_per_chunk)
         && group * s.next_multiple_of(16) <= core::MAX_SCORES
 }
 
@@ -507,14 +506,14 @@ impl Context<'_> {
                 )];
                 let mut command = vec![
                     command::MATRIX_VECTOR,
-                    (columns / 64) as u32,
+                    (block_bytes / core::CHUNK_BYTES) as u32,
                     (columns / 16) as u32,
-                    core::chunk_pairs(columns * 4) as u32,
+                    core::chunks(columns * 4) as u32,
                 ];
                 match norm {
                     Some((weight, words)) => {
                         inputs.push(input(ARG_POOL, self.offset(weight), columns * 2));
-                        command.push(core::chunk_pairs(columns * 2) as u32);
+                        command.push(core::chunks(columns * 2) as u32);
                         command.extend(words);
                     }
                     None => command.extend([0; 4]),
@@ -526,7 +525,7 @@ impl Context<'_> {
                         let bytes = (end - start) * 4;
                         let offset = self.offset(r) + (t * total + start) * 4;
                         inputs.push(input(ARG_POOL, offset, bytes));
-                        command.push(core::chunk_pairs(bytes) as u32);
+                        command.push(core::chunks(bytes) as u32);
                     }
                     None => command.push(0),
                 }
@@ -582,7 +581,7 @@ impl Context<'_> {
                             command::MAP,
                             routines[routine as usize],
                             (node.inputs.len() == 2) as u32,
-                            core::chunk_pairs(bytes) as u32,
+                            core::chunks(bytes) as u32,
                         ],
                         inputs: (0..node.inputs.len())
                             .map(|i| input(ARG_POOL, offset(i) + start, bytes))
@@ -599,8 +598,8 @@ impl Context<'_> {
                 let task = |row: usize| {
                     let mut command = vec![
                         command::RMS_NORM,
-                        core::chunk_pairs(length * 4) as u32,
-                        core::chunk_pairs(length * 2) as u32,
+                        core::chunks(length * 4) as u32,
+                        core::chunks(length * 2) as u32,
                         (length / 16) as u32,
                     ];
                     command.extend(norm_words(length, eps));
@@ -629,8 +628,8 @@ impl Context<'_> {
                         command::ROPE,
                         heads as u32,
                         (dim / 32) as u32,
-                        core::chunk_pairs(heads * head) as u32,
-                        core::chunk_pairs(head) as u32,
+                        core::chunks(heads * head) as u32,
+                        core::chunks(head) as u32,
                         (head / 2) as u32,
                     ],
                     inputs: vec![
@@ -663,7 +662,7 @@ impl Context<'_> {
         let length = (self.pos)(pos) + 1;
         assert!(length <= s, "Attention past the end of the cache");
         let vectors = length.div_ceil(16);
-        let rows = length.next_multiple_of(2 * core::CHUNK_BYTES / row);
+        let rows = length.next_multiple_of(core::CHUNK_BYTES / row);
         let scale = 1.0 / (d as f32).sqrt();
         let task = |core: usize, head: usize| {
             let rows_of = |state: NodeId| Input {
@@ -678,8 +677,8 @@ impl Context<'_> {
                     command::ATTENTION,
                     group as u32,
                     (d / 64) as u32,
-                    core::chunk_pairs(group * row) as u32,
-                    core::chunk_pairs(rows * row) as u32,
+                    core::chunks(group * row) as u32,
+                    core::chunks(rows * row) as u32,
                     (core::CHUNK_BYTES / row) as u32,
                     vectors as u32,
                     (vectors * 16 - length) as u32,
