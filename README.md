@@ -27,8 +27,8 @@ let y: &[f32] = session.output(0);
 ```
 
 The examples run on whichever NPU there is: [`info`](examples/info.rs) prints
-it, and [`gemv`](examples/gemv.rs) times a matrix-vector product on it against
-the CPU.
+it, [`gemv`](examples/gemv.rs) times a matrix-vector product on it against
+the CPU, and [`bench`](examples/bench.rs) times operations in chains.
 
 ## SmolLM2
 
@@ -49,8 +49,8 @@ tokens/s, at the start and on average over 300 tokens:
 
 | | NPU | CPU |
 |---|---|---|
-| `bf16` | 57, 49 | 42, 37 |
-| `int8` | 78, 63 | 41, 38 |
+| `bf16` | 77, 59 | 43, 37 |
+| `int8` | 112, 77 | 41, 38 |
 
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
@@ -62,17 +62,22 @@ The `amdxdna` driver (in Linux since 6.14) takes submissions directly: no XRT,
 no xclbin. The code is for XDNA (AIE-ML) arrays; elsewhere, sessions run on the
 CPU. A session takes four columns of the array: eight cores run one
 program, generated from Rust with an instruction encoder and scheduler for
-AIE2 ([`aie2`](src/aie2)). Each core waits for a command, runs its kernel and
-streams the result back. A run of operations becomes one transaction that the
-firmware executes.
+AIE2 ([`aie2`](src/aie2)). A run of operations becomes one transaction that
+the firmware executes, two operations at a time. For each, the memory tiles
+send every core its command and inputs, weights stream from host memory, and
+results gather back in the memory tiles for the operations after it. Only what
+the host or a KV cache needs goes back to host memory.
+[`firmware`](examples/firmware.rs) measures what the firmware takes per
+command.
 
 The cores multiply only `bf16`. Activations stay `f32`: a factor splits into
 `bf16` parts that sum to it, three of them against another activation and two
 against a weight, so results follow the CPU's closely. Weights stay `bf16`,
 read straight from the checkpoint, or come as `int8` with a scale per row:
-their nibbles become `bf16` numbers next to constant high bytes. Matrix products absorb the RMS norm before
-them and a residual addition or `silu(gate) * up` after them; values headed
-for a KV cache are written straight to their row.
+their nibbles become `bf16` numbers next to constant high bytes. Matrix
+products absorb the RMS norm before them and a residual addition or
+`silu(gate) * up` after them; values headed for a KV cache are written
+straight to their row.
 
 Needs read and write access to `/dev/accel/accel0`, usually through the
 `render` group. Tests compare the NPU with the CPU: `cargo test --release`.
@@ -88,11 +93,11 @@ session with the same weights starts in a fraction of a second instead of
 seconds. Their sources stay in `$TMPDIR/npu-ane`.
 
 The Neural Engine computes in `fp16`, so results follow the CPU's to about
-1e-3 of their scale. `bf16` weights become `fp16`, exactly unless out of its
-range. Its own `silu` is off by percents, so SiLU is built from `exp`; RMS
-norms are layer norms of `x` next to `-x`. Programs are static: attention
-covers the whole KV cache, masked, and rope angles come from the host. Values
-headed for a KV cache are attended to straight from the program, and written
-to the cache by the host after it.
+1e-3 of their scale. Weights become `fp16`: `bf16` ones exactly unless out of
+its range, and `int8` ones times their scales. Its own `silu` is off by
+percents, so SiLU is built from `exp`; RMS norms are layer norms of `x` next
+to `-x`. Programs are static: attention covers the whole KV cache, masked, and
+rope angles come from the host. Values headed for a KV cache are attended to
+straight from the program, and written to the cache by the host after it.
 
 Tests compare the Neural Engine with the CPU: `cargo test --release`.
