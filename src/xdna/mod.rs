@@ -39,7 +39,10 @@ const PARTITION: Partition = Partition {
 /// Buffer arguments of every transaction.
 const ARG_POOL: u8 = 0;
 const ARG_WEIGHTS: u8 = 1;
+const ARG_COMMANDS: u8 = 2;
 const TIMEOUT_MS: u32 = 10_000;
+/// Shim descriptors of a channel's inputs, of its 8: the rest are outputs.
+const INPUT_BDS: u8 = 5;
 
 /// Byte ranges of the pool.
 type Range = (usize, usize);
@@ -51,11 +54,36 @@ struct Segment {
     /// values the NPU writes that the host reads, made visible after.
     flushed: Vec<Range>,
     invalidated: Vec<Range>,
-    /// Nodes lowered again for each run, with their words.
-    dynamic: Vec<(NodeId, Words<usize>)>,
+    /// Nodes lowered again for each run, with their words and the offset
+    /// of their first command.
+    dynamic: Vec<(NodeId, Words<usize>, usize)>,
 }
 
-use lower::{Lowered, Lowerer, Operation};
+use lower::{Input, Lowered, Lowerer, Operation};
+
+/// Chunks of host memory that hold commands, handed out in turn.
+struct Commands {
+    buffer: Buffer,
+    next: usize,
+}
+
+impl Commands {
+    /// Writes a command in the next chunk: the input that goes first.
+    fn put(&mut self, command: &[u32]) -> Input {
+        assert!(command.len() <= core::COMMAND_WORDS);
+        assert!(self.next + core::CHUNK_BYTES <= self.buffer.size() as usize);
+        let words = unsafe { self.buffer.data().add(self.next) } as *mut u32;
+        unsafe { words.copy_from_nonoverlapping(command.as_ptr(), command.len()) };
+        let offset = self.next;
+        self.next += core::CHUNK_BYTES;
+        Input {
+            arg: ARG_COMMANDS,
+            offset,
+            bytes: core::CHUNK_BYTES,
+            rows: None,
+        }
+    }
+}
 
 pub(crate) struct Backend {
     context: Context,
@@ -64,6 +92,7 @@ pub(crate) struct Backend {
     image: Buffer,
     pool: Buffer,
     weights: Buffer,
+    commands: Buffer,
     lowerer: Lowerer,
     segments: Vec<Segment>,
 }
@@ -130,9 +159,9 @@ fn setup(code: &[u8]) -> Program {
     p
 }
 
-/// Writes the commands and DMA tasks of an operation, then waits for it.
-/// Transfers must stay inside their `buffers`, by argument.
-fn encode(p: &mut Program, operation: &Operation, buffers: [Buffer; 2]) {
+/// Writes the DMA tasks of an operation, with its commands, then waits for
+/// it. Transfers must stay inside their `buffers`, by argument.
+fn encode(p: &mut Program, operation: &Operation, buffers: [Buffer; 3], commands: &mut Commands) {
     let sizes = buffers.map(|b| b.size() as usize);
     let lock = |id, value| Some(Lock { id, value });
     for task in operation {
@@ -142,7 +171,8 @@ fn encode(p: &mut Program, operation: &Operation, buffers: [Buffer; 2]) {
             core::input_bytes(&task.command),
             "Input of {task:?}"
         );
-        for input in &task.inputs {
+        let command = commands.put(&task.command);
+        for input in std::iter::once(&command).chain(&task.inputs) {
             let end = match input.rows {
                 Some((row, stride)) => input.offset + (input.bytes / row - 1) * stride + row,
                 None => input.offset + input.bytes,
@@ -167,27 +197,27 @@ fn encode(p: &mut Program, operation: &Operation, buffers: [Buffer; 2]) {
         };
         p.buffer_descriptor(tile, 3, &y_bd);
         p.start_dma(tile, Direction::MM2S, 0, 3, 1, false);
-        p.block_write(tile, core::memory::COMMAND + 4, &task.command[1..]);
-        p.write(tile, core::memory::COMMAND, task.command[0]);
 
         // The shim: inputs up and outputs down, each a chain of descriptors.
         let shim = Tile::new(tile.column, 0);
         let channel = (task.core % 2) as u8;
-        let chain = |p: &mut Program, first: u8, parts: Vec<(u8, BufferDescriptor)>| {
-            assert!(parts.len() <= 4);
-            let count = parts.len();
-            for (i, (arg, mut bd)) in parts.into_iter().enumerate() {
-                bd.next = (i + 1 < count).then_some(first + i as u8 + 1);
-                let address = buffers[arg as usize].device_address() + bd.address as u64;
-                p.shim_buffer_descriptor_at(shim, first + i as u8, &bd, address);
-            }
-        };
+        // Descriptors from `first`, `room` of them at most.
+        let chain =
+            |p: &mut Program, [first, room]: [u8; 2], parts: Vec<(u8, BufferDescriptor)>| {
+                assert!(parts.len() <= room as usize, "Too many parts: {task:?}");
+                let count = parts.len();
+                for (i, (arg, mut bd)) in parts.into_iter().enumerate() {
+                    bd.next = (i + 1 < count).then_some(first + i as u8 + 1);
+                    let address = buffers[arg as usize].device_address() + bd.address as u64;
+                    p.shim_buffer_descriptor_at(shim, first + i as u8, &bd, address);
+                }
+            };
         let bd = |offset: usize, words: usize| BufferDescriptor {
             address: offset as u32,
             length: words as u32,
             ..Default::default()
         };
-        let inputs = (task.inputs.iter())
+        let inputs = (std::iter::once(&command).chain(&task.inputs))
             .map(|input| {
                 let mut bd = bd(input.offset, input.bytes / 4);
                 // Rows by groups of a chunk: wraps take 10 bits.
@@ -200,13 +230,20 @@ fn encode(p: &mut Program, operation: &Operation, buffers: [Buffer; 2]) {
                 (input.arg, bd)
             })
             .collect();
-        chain(p, 8 * channel, inputs);
+        chain(p, [8 * channel, INPUT_BDS], inputs);
         p.start_dma(shim, Direction::MM2S, channel, 8 * channel, 1, false);
         let outputs = (task.outputs.iter())
             .map(|&(offset, words)| (ARG_POOL, bd(offset, words)))
             .collect();
-        chain(p, 8 * channel + 4, outputs);
-        p.start_dma(shim, Direction::S2MM, channel, 8 * channel + 4, 1, true);
+        chain(p, [8 * channel + INPUT_BDS, 8 - INPUT_BDS], outputs);
+        p.start_dma(
+            shim,
+            Direction::S2MM,
+            channel,
+            8 * channel + INPUT_BDS,
+            1,
+            true,
+        );
     }
     for task in operation {
         let tile = core_tile(task.core);
@@ -385,6 +422,14 @@ impl Backend {
         let pool_size = lowerer.pool_size + core::CHUNK_BYTES;
         let pool = buffer("pool", pool_size, Memory::Shared);
         let weights = buffer("weights", weights_size, Memory::Shared);
+        let tasks: usize = (segments.iter().flatten())
+            .flat_map(|(_, _, operations)| operations)
+            .map(Vec::len)
+            .sum();
+        let mut commands = Commands {
+            buffer: buffer("commands", tasks * core::CHUNK_BYTES, Memory::Shared),
+            next: 0,
+        };
 
         let upload = |program: &Program| {
             let words = program.transaction(PARTITION);
@@ -397,9 +442,14 @@ impl Backend {
                 let mut p = Program::default();
                 let (mut touched, mut written, mut dynamic) = (Vec::new(), Vec::new(), Vec::new());
                 for &(id, depends, ref operations) in nodes {
-                    let start = p.commands.len();
+                    let (start, first) = (p.commands.len(), commands.next);
                     for operation in operations {
-                        encode(&mut p, operation, [pool, weights]);
+                        encode(
+                            &mut p,
+                            operation,
+                            [pool, weights, commands.buffer],
+                            &mut commands,
+                        );
                         for task in operation {
                             let inputs = task.inputs.iter().filter(|i| i.arg == ARG_POOL);
                             touched.extend(inputs.map(|i| (i.offset, i.bytes)));
@@ -408,7 +458,7 @@ impl Backend {
                         }
                     }
                     if depends {
-                        dynamic.push((id, p.word(start)..p.word(p.commands.len())));
+                        dynamic.push((id, p.word(start)..p.word(p.commands.len()), first));
                     }
                 }
                 let (instructions, words) = upload(&p);
@@ -422,6 +472,9 @@ impl Backend {
             })
             .collect();
 
+        let commands = commands.buffer;
+        let size = commands.size();
+        (context.sync_buffer(commands.into(), size, SyncDirection::ToDevice)).unwrap();
         let (instructions, words) = upload(&setup(&core.code));
         let mut backend = Self {
             context,
@@ -430,6 +483,7 @@ impl Backend {
             image,
             pool,
             weights,
+            commands,
             lowerer,
             segments,
         };
@@ -518,7 +572,8 @@ impl Backend {
 
     fn submit(&mut self, instructions: Buffer, words: u32) {
         self.encoder.start();
-        (self.encoder).transaction(instructions, words, &[self.pool, self.weights]);
+        let arguments = [self.pool, self.weights, self.commands];
+        (self.encoder).transaction(instructions, words, &arguments);
         let sync_point = self.context.submit(&mut self.encoder).unwrap();
         let done = self.context.wait_for(&sync_point, TIMEOUT_MS).unwrap();
         assert!(done, "NPU timed out");
@@ -541,13 +596,24 @@ impl Backend {
             self.flush(table.offset, table.dim * 4);
         }
         let segment = &self.segments[index];
-        for (id, words) in &segment.dynamic {
-            let Lowered::Npu(operations) = self.lowerer.lower(graph, offsets, *id, &pos) else {
+        for &(id, ref words, first) in &segment.dynamic {
+            let Lowered::Npu(operations) = self.lowerer.lower(graph, offsets, id, &pos) else {
                 unreachable!()
             };
             let mut p = Program::default();
-            let buffers = [self.pool, self.weights];
-            (operations.iter()).for_each(|operation| encode(&mut p, operation, buffers));
+            let buffers = [self.pool, self.weights, self.commands];
+            let mut commands = Commands {
+                buffer: self.commands,
+                next: first,
+            };
+            for operation in &operations {
+                encode(&mut p, operation, buffers, &mut commands);
+            }
+            let piece = self.commands.at(first as u64);
+            let size = (commands.next - first) as u64;
+            (self.context)
+                .sync_buffer(piece, size, SyncDirection::ToDevice)
+                .unwrap();
             let new = p.words();
             assert_eq!(new.len(), words.len(), "Operations changed shape");
             let target = segment.instructions.data() as *mut u32;
@@ -588,7 +654,7 @@ impl Drop for Backend {
         for segment in self.segments.drain(..) {
             self.context.destroy_buffer(segment.instructions);
         }
-        for buffer in [self.pool, self.weights, self.image] {
+        for buffer in [self.pool, self.weights, self.commands, self.image] {
             self.context.destroy_buffer(buffer);
         }
     }

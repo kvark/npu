@@ -1,9 +1,7 @@
-//! The program of every core: wait for a command, run its kernel, repeat.
+//! The program of every core: take a command, run its kernel, repeat.
 //!
-//! A command is written to core memory by the transaction, after the DMA
-//! setup that feeds the kernel; its first word, the kernel, goes last. Input
-//! streams into two buffers in turn, set up once for the session: every
-//! kernel takes an even number of chunks, so each starts at the first.
+//! Input streams into two buffers in turn, set up once for the session. A
+//! command comes first, in a chunk of its own, then the input of its kernel.
 //!
 //! Lane-wise operations share one kernel, which calls a routine per 16 lanes:
 //! the host passes the routine's address in the command.
@@ -102,8 +100,12 @@ pub const SCALED_BLOCKS: usize = CHUNK_BYTES / (4 * BLOCK);
 /// is stored as `q + 128`, and the high bytes add `128 + 16 * 128`.
 const INT8_OFFSET: f32 = 2304.0;
 
-/// Bytes of input a command takes: the streams of its task must add up to
-/// them, or the core waits forever, or leaves some for the next command.
+/// Words of a command, at most.
+pub const COMMAND_WORDS: usize = 16;
+
+/// Bytes of input a command takes past its own chunk: the streams of its
+/// task must add up to them, or the core waits forever, or leaves some for
+/// the next command.
 pub fn input_bytes(command: &[u32]) -> usize {
     let word = |i: usize| command[i] as usize;
     let chunks = match command[0] {
@@ -197,13 +199,17 @@ pub fn program() -> Core {
     a.emit(movxm(COMMAND_POINTER, local(memory::COMMAND)));
     a.emit(movxm(NEXT, local(memory::W[0])));
     a.emit(movxm(CONSTANTS, local(memory::CONSTANTS) + 1024));
-    // Wait for a kernel, and take it.
+    // Take a command, and its kernel.
     let top = a.label();
     a.bind(top);
     let (kernel, test) = (R(19), R(20));
+    each_chunk(&mut a, ONE, P(0), |a| {
+        for i in 0..2 {
+            a.emit(vlda(W(i), P(0), 32 * i as i32));
+            a.emit(vst(W(i), COMMAND_POINTER, 32 * i as i32));
+        }
+    });
     a.emit(lda(kernel, COMMAND_POINTER, 0));
-    a.emit(jz(kernel, top));
-    a.emit(st(ZERO, COMMAND_POINTER, 0));
     type Kernel = fn(&mut Assembler);
     let kernels: [(u32, Kernel); 5] = [
         (command::MATRIX_VECTOR, matrix_vector),
