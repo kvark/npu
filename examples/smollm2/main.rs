@@ -154,12 +154,10 @@ fn main() {
         true => Session::new_cpu(graph),
         false => Session::new(graph),
     };
-    let backend = if session.has_npu() {
-        "NPU and CPU"
-    } else {
-        "CPU"
-    };
-    eprintln!("Running on the {backend}");
+    match session.has_npu() {
+        true => eprintln!("Running on the NPU, {} ops on the CPU", session.cpu_nodes()),
+        false => eprintln!("Running on the CPU"),
+    }
     load_weights(&mut session, &dir.join("model.safetensors"));
 
     let prompt_ids = tokenizer.encode(&prompt);

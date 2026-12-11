@@ -36,10 +36,15 @@ cargo run --release --example smollm2 -- ~/models/SmolLM2-135M "The capital of F
 cargo run --release --example smollm2 -- --cpu ~/models/SmolLM2-135M "The capital of France is"
 ```
 
+On a Ryzen 7 7840HS, all of the model but the embedding lookup runs on the
+NPU, a submission per token, and generates the same text as the CPU: 53
+tokens/s at the start, 43 on average over 300 tokens (the CPU: 42 and 37).
+
 ## AMD XDNA
 
 The `amdxdna` driver (in Linux since 6.14) takes submissions directly: no XRT,
-no xclbin. A session takes four columns of the array: eight cores run one
+no xclbin. The code is for XDNA (AIE-ML) arrays; elsewhere, sessions run on the
+CPU. A session takes four columns of the array: eight cores run one
 program, generated from Rust with an instruction encoder and scheduler for
 AIE2 ([`aie2`](src/aie2)). Each core waits for a command, runs its kernel and
 streams the result back. A run of operations becomes one transaction that the
