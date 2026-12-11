@@ -190,6 +190,12 @@ fn x(reg: Reg) -> i64 {
         _ => panic!("{reg:?} is not a 512-bit vector register"),
     }
 }
+fn m(reg: Reg) -> i64 {
+    match reg {
+        M(n) => n as i64,
+        _ => panic!("{reg:?} is not a modifier register"),
+    }
+}
 fn am(reg: Reg) -> i64 {
     match reg {
         Am(n) => n as i64,
@@ -368,6 +374,14 @@ pub fn vldb_post(d: Reg, ptr: Reg, step: i32) -> Inst {
     let inst = Inst::new(Slot::Ldb, bits).def(d, 7).def(ptr, 1);
     inst.uses(&[ptr], 1).kind(Kind::Load(p(ptr) as u8))
 }
+/// `d` = the 64 nibbles at `[ptr]` as bytes, the low nibble of each byte
+/// first; `ptr += step`. In the load B slot.
+pub fn vldb_unpack(d: Reg, ptr: Reg, step: Reg) -> Inst {
+    let bits = field(p(ptr), 3, 13) | field(m(step), 3, 10) | 0b011 << 7;
+    let bits = bits | field(x(d), 4, 3);
+    let inst = Inst::new(Slot::Ldb, bits).def(d, 7).def(ptr, 1);
+    inst.uses(&[ptr, step], 1).kind(Kind::Load(p(ptr) as u8))
+}
 /// `[ptr + offset] = s`.
 pub fn vst(s: Reg, ptr: Reg, offset: i32) -> Inst {
     let bits = field(p(ptr), 3, 18) | field(scaled(offset, 32), 6, 12) | 0b1010 << 8;
@@ -489,6 +503,10 @@ pub fn vshift(d: Reg, a: Reg, b: Reg, shift: Reg) -> Inst {
 pub mod shuffle {
     /// The low 16 bits of every 32: even 16-bit lanes of `a`, then of `b`.
     pub const EVEN_16: i32 = 2;
+    /// 8-bit lanes of `a` and `b` in turn, from the first 32 of each.
+    pub const ZIP_8_LOW: i32 = 20;
+    /// 8-bit lanes of `a` and `b` in turn, from the last 32 of each.
+    pub const ZIP_8_HIGH: i32 = 21;
 }
 
 /// Between 256-bit registers.
@@ -652,11 +670,15 @@ mod tests {
     use super::*;
 
     fn bundle(insts: &[Inst]) -> Vec<u8> {
+        sized(insts, 16)
+    }
+
+    fn sized(insts: &[Inst], size: u8) -> Vec<u8> {
         let mut b = Bundle::default();
         for inst in insts {
             *b.slot(inst.slot).unwrap() = Some(inst.bits);
         }
-        b.encode(16)
+        b.encode(size)
     }
 
     /// Bundles as Peano encodes them.
@@ -673,6 +695,18 @@ mod tests {
             [
                 0xc0, 0x03, 0x00, 0x10, 0x00, 0x18, 0xf0, 0x01, 0, 0, 0, 0x48, 0xe0, 0xff, 0, 0
             ]
+        );
+        assert_eq!(
+            sized(&[vldb_unpack(X(2), P(0), M(0))], 4),
+            [0x19, 0x80, 0x0c, 0x38]
+        );
+        assert_eq!(
+            sized(&[vldb_unpack(X(11), P(7), M(7))], 4),
+            [0x19, 0xc0, 0xee, 0x3f]
+        );
+        assert_eq!(
+            sized(&[vshuffle(X(4), X(2), X(0), R(1))], 4),
+            [0x79, 0x90, 0x00, 0x1a]
         );
     }
 }
