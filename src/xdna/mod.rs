@@ -56,17 +56,17 @@ struct Segment {
     dynamic: Vec<Dynamic>,
 }
 
-/// A node lowered again for each run: its words, the sequence of its first
-/// operation in the transaction, and the transport of its operations.
+/// A node lowered again for each run: its words, where the transaction is
+/// before it, and the transport of its operations.
 struct Dynamic {
     node: NodeId,
     words: Words<usize>,
-    sequence: usize,
+    cursor: Cursor,
     planned: Vec<Planned>,
 }
 
 use lower::{Lowered, Lowerer, Operation};
-use transport::{Host, Planned};
+use transport::{Cursor, Host, Planned};
 
 pub(crate) struct Backend {
     context: Context,
@@ -379,11 +379,11 @@ impl Backend {
             .map(|nodes| {
                 let mut p = Program::default();
                 let (mut touched, mut written, mut dynamic) = (Vec::new(), Vec::new(), Vec::new());
-                let mut sequence = 0;
+                let mut cursor = Cursor::default();
                 for &(id, depends, ref operations) in nodes {
-                    let (start, first) = (p.commands.len(), sequence);
+                    let (start, first) = (p.commands.len(), cursor);
                     let planned: Vec<Planned> = planned.by_ref().take(operations.len()).collect();
-                    transport::encode_all(&mut p, operations, &planned, &mut sequence, host);
+                    transport::encode_all(&mut p, operations, &planned, &mut cursor, host);
                     for (operation, planned) in operations.iter().zip(&planned) {
                         let loads = planned.loads.iter().map(|(load, _)| load);
                         for task in loads.chain([operation]).flat_map(|o| &o.tasks) {
@@ -399,12 +399,12 @@ impl Backend {
                         dynamic.push(Dynamic {
                             node: id,
                             words: p.word(start)..p.word(p.commands.len()),
-                            sequence: first,
+                            cursor: first,
                             planned,
                         });
                     }
                 }
-                transport::finish(&mut p, sequence);
+                cursor.finish(&mut p);
                 let (instructions, words) = upload(&p);
                 Segment {
                     instructions,
@@ -548,8 +548,8 @@ impl Backend {
                 buffers: [self.pool, self.weights],
                 receipt: self.receipt,
             };
-            let mut sequence = dynamic.sequence;
-            transport::encode_all(&mut p, &operations, &dynamic.planned, &mut sequence, host);
+            let mut cursor = dynamic.cursor;
+            transport::encode_all(&mut p, &operations, &dynamic.planned, &mut cursor, host);
             let new = p.words();
             assert_eq!(new.len(), words.len(), "Operations changed shape");
             let target = segment.instructions.data() as *mut u32;

@@ -15,7 +15,8 @@
 //!
 //! [`DEPTH`] operations run at a time: each takes descriptors and commands
 //! of its own, which the operation that many later takes again, once the
-//! transaction has waited for its receipt.
+//! transaction has waited for its receipt. An operation that streams what
+//! another writes to host memory waits for its receipt too.
 
 use super::{
     ARG_POOL, CORES, Range,
@@ -82,6 +83,8 @@ pub(super) struct Transport {
     sources: Vec<Source>,
     /// Whether each part of the output, in order, goes to host memory.
     written: Vec<bool>,
+    /// How many operations before is the last that writes what it streams.
+    depends: Option<usize>,
 }
 
 /// An operation's transport, after the operations that load what it takes.
@@ -134,17 +137,27 @@ struct Entry {
     parts: Vec<Part>,
     words: [usize; 2],
     writers: [u8; 2],
+    /// What it streams from the pool.
+    streamed: Vec<Range>,
 }
 
 impl Entry {
     fn new(operation: &Operation, sources: Vec<(usize, usize, usize)>) -> Self {
         let (parts, words, writers) = parts(operation);
+        let inputs = operation.tasks.iter().flat_map(|t| &t.inputs);
+        let streamed = (inputs.filter(|i| i.arg == ARG_POOL))
+            .map(|i| match i.rows {
+                Some((row, stride)) => (i.offset, (i.bytes / row - 1) * stride + row),
+                None => (i.offset, i.bytes),
+            })
+            .collect();
         Self {
             load: None,
             sources,
             parts,
             words,
             writers,
+            streamed,
         }
     }
 }
@@ -239,17 +252,29 @@ pub(super) fn plan(operations: &[&Operation], host: &[Range], states: &[Range]) 
         slots.push(slot);
     }
 
-    // Transports, by operation.
+    // Transports, by operation. Rows of states count as the whole state.
+    let whole = |r: Range| {
+        states
+            .iter()
+            .find(|&&s| overlap(s, r))
+            .copied()
+            .unwrap_or(r)
+    };
     let mut planned = Vec::with_capacity(operations.len());
-    let mut loads = Vec::new();
+    let (mut loads, mut writes) = (Vec::new(), Vec::new());
     for (index, entry) in entries.into_iter().enumerate() {
-        let written = (entry.parts.iter())
+        let written: Vec<bool> = (entry.parts.iter())
             .map(|p| {
                 let range = (p.offset, p.words * 4);
                 let needed = |ranges: &[Range]| ranges.iter().any(|&r| overlap(r, range));
                 entry.load.is_none() && (needed(host) || needed(states) || needed(&loaded))
             })
             .collect();
+        let depends = (writes.iter().rev())
+            .find(|&&(_, w)| entry.streamed.iter().any(|&r| overlap(whole(r), w)))
+            .map(|&(j, _)| index - j);
+        let parts = entry.parts.iter().zip(&written).filter(|p| *p.1);
+        writes.extend(parts.map(|(p, _)| (index, whole((p.offset, p.words * 4)))));
         let sources = (entry.sources.iter())
             .map(|&(source, first, words)| Source {
                 slot: slots[source],
@@ -261,6 +286,7 @@ pub(super) fn plan(operations: &[&Operation], host: &[Range], states: &[Range]) 
             slot: slots[index],
             sources,
             written,
+            depends,
         };
         match entry.load {
             Some(load) => loads.push((load, transport)),
@@ -323,20 +349,34 @@ fn read(slot: Slot, half: usize, first: usize, words: usize) -> BufferDescriptor
     }
 }
 
-/// Waits for operations still running, of the `count` encoded.
-pub(super) fn finish(p: &mut Program, count: usize) {
-    for _ in 0..count.min(DEPTH) {
-        p.wait_dma(HALVES[0], Direction::S2MM, 0);
+/// Where a transaction is: operations encoded, and receipts waited for.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cursor {
+    encoded: usize,
+    waited: usize,
+}
+
+impl Cursor {
+    /// Waits for the receipts of the first `count` operations.
+    fn wait(&mut self, p: &mut Program, count: usize) {
+        while self.waited < count {
+            p.wait_dma(HALVES[0], Direction::S2MM, 0);
+            self.waited += 1;
+        }
+    }
+
+    /// Waits for all operations encoded.
+    pub fn finish(mut self, p: &mut Program) {
+        self.wait(p, self.encoded);
     }
 }
 
-/// Encodes operations of a transaction from `sequence` on, each after the
-/// loads it takes, advancing `sequence`.
+/// Encodes operations of a transaction, each after the loads it takes.
 pub(super) fn encode_all(
     p: &mut Program,
     operations: &[Operation],
     planned: &[Planned],
-    sequence: &mut usize,
+    cursor: &mut Cursor,
     host: Host,
 ) {
     assert_eq!(operations.len(), planned.len());
@@ -346,15 +386,20 @@ pub(super) fn encode_all(
             .iter()
             .map(|(load, transport)| (load, transport));
         for (operation, transport) in loads.chain([(operation, &planned.transport)]) {
-            encode(p, operation, transport, *sequence, host);
-            *sequence += 1;
+            let sequence = cursor.encoded;
+            let after = transport
+                .depends
+                .map_or(0, |d| (sequence + 1).saturating_sub(d));
+            cursor.wait(p, after.max((sequence + 1).saturating_sub(DEPTH)));
+            encode(p, operation, transport, sequence, host);
+            cursor.encoded += 1;
         }
     }
 }
 
 /// Writes the commands and DMA tasks of an operation, `sequence` of a
-/// transaction, once the one that took its place before is done. Transfers
-/// must stay inside their buffers.
+/// transaction, once the one that took its place before is done, and those
+/// that it depends on. Transfers must stay inside their buffers.
 fn encode(
     p: &mut Program,
     operation: &Operation,
@@ -370,12 +415,10 @@ fn encode(
         slot,
         ref sources,
         ref written,
+        ..
     } = *transport;
     let place = sequence % DEPTH;
     let sender = Tile::new(HALVES[0], 1);
-    if sequence >= DEPTH {
-        p.wait_dma(HALVES[0], Direction::S2MM, 0);
-    }
     for column in HALVES {
         p.set_lock(Tile::new(column, 1), slot.lock, 0);
     }
