@@ -227,6 +227,18 @@ impl Backend {
                 return None;
             }
         };
+        // The code is for AIE-ML, version 1.1 to the driver, with a row of
+        // shim tiles and a row of memory tiles under the cores.
+        let array = &context.capabilities().array;
+        let (shim, memory) = (array.shim, array.mem);
+        if array.version != [1, 1]
+            || array.rows != PARTITION.rows as u16
+            || array.columns < COLUMNS as u16
+            || (shim.start, shim.count, memory.start, memory.count) != (0, 1, 1, 1)
+        {
+            log::info!("No NPU this code is for: {array:?}");
+            return None;
+        }
         let buffer = |name, size: usize, memory| {
             context
                 .create_buffer(BufferDesc {
