@@ -135,6 +135,15 @@ pub enum Op {
 }
 
 impl Op {
+    /// Whether running the operation does anything, unlike storage and
+    /// reshapes.
+    pub fn computes(&self) -> bool {
+        !matches!(
+            *self,
+            Self::Input { .. } | Self::Parameter { .. } | Self::State { .. } | Self::Reshape
+        )
+    }
+
     /// The input whose storage this operation's result shares, if any.
     pub fn alias(&self) -> Option<usize> {
         match *self {

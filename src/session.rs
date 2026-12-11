@@ -91,7 +91,10 @@ impl Session {
         let _ = npu;
         let mut host = vec![[0; ALIGNMENT]; size / ALIGNMENT].into_boxed_slice();
         let base = host.as_mut_ptr() as *mut u8;
-        let plan = (0..graph.nodes().len() as NodeId).map(Step::Cpu).collect();
+        let plan = (0..graph.nodes().len() as NodeId)
+            .filter(|&id| graph.node(id).op.computes())
+            .map(Step::Cpu)
+            .collect();
         Self {
             graph,
             offsets,

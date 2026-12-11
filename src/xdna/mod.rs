@@ -104,7 +104,7 @@ fn setup() -> Program {
     let lock = |id, value| Some(Lock { id, value });
     let w_bd = |index: usize| BufferDescriptor {
         address: core::memory::W[index],
-        length: (core::BLOCK * core::CHUNK / 2) as u32,
+        length: (core::CHUNK_BYTES / 4) as u32,
         acquire: lock(core::lock::W_FREE, -1),
         release: lock(core::lock::W_FULL, 1),
         next: Some(2 - index as u8),
@@ -121,8 +121,10 @@ fn setup() -> Program {
         for (id, value) in core::lock::INITIAL {
             p.set_lock(tile, id, value);
         }
+        // Input forever, into each buffer in turn.
         p.buffer_descriptor(tile, 1, &w_bd(0));
         p.buffer_descriptor(tile, 2, &w_bd(1));
+        p.start_dma(tile, Direction::S2MM, 0, 1, 1, false);
         p.enable_core(tile);
     }
     for column in 0..COLUMNS {
@@ -158,6 +160,7 @@ impl MatrixVector {
         let (rows, columns) = (shape[0], shape[1]);
         let blocks = rows / core::BLOCK;
         let block_bytes = core::BLOCK * columns * 2;
+        let vector_pairs = core::vector_chunk_pairs(columns);
         let lock = |id, value| Some(Lock { id, value });
         let mut first_block = 0;
         let mut waits = Vec::new();
@@ -167,27 +170,6 @@ impl MatrixVector {
                 continue;
             }
             let tile = core_tile(index);
-            p.block_write(
-                tile,
-                core::memory::COMMAND,
-                &[
-                    core::command::MATRIX_VECTOR,
-                    (columns / 64) as u32,
-                    count as u32,
-                ],
-            );
-            // Restart the input chain: the vector, then weights forever.
-            p.reset_channel(tile, Direction::S2MM, 0);
-            p.set_lock(tile, core::lock::W_FREE, 2);
-            p.set_lock(tile, core::lock::W_FULL, 0);
-            let x_bd = BufferDescriptor {
-                address: core::memory::X,
-                length: columns as u32,
-                acquire: lock(core::lock::X_FREE, -1),
-                release: lock(core::lock::X_FULL, 1),
-                next: Some(1),
-                ..Default::default()
-            };
             let y_bd = BufferDescriptor {
                 address: core::memory::Y,
                 length: (count * core::BLOCK) as u32,
@@ -195,13 +177,14 @@ impl MatrixVector {
                 release: lock(core::lock::Y_FREE, 1),
                 ..Default::default()
             };
-            p.buffer_descriptor(tile, 0, &x_bd);
             p.buffer_descriptor(tile, 3, &y_bd);
-            p.start_dma(tile, Direction::S2MM, 0, 0, 1, false);
             p.start_dma(tile, Direction::MM2S, 0, 3, 1, false);
-            p.set_lock(tile, core::lock::COMMAND, 1);
+            let parameters = [(columns / 64) as u32, count as u32, vector_pairs as u32];
+            p.block_write(tile, core::memory::COMMAND + 4, &parameters);
+            p.write(tile, core::memory::COMMAND, core::command::MATRIX_VECTOR);
 
-            // The shim: the vector and this core's weights up, its rows down.
+            // The shim: the vector, in whole chunks, and this core's weights
+            // up, its rows down.
             let shim = Tile::new(tile.column, 0);
             let channel = (index % 2) as u8;
             let host = |address: usize, length: usize, next| BufferDescriptor {
@@ -212,7 +195,8 @@ impl MatrixVector {
             };
             let weights = weight_offsets[&self.weights] + first_block * block_bytes;
             let (x_id, w_id, y_id) = (2 * channel, 2 * channel + 1, 4 + channel);
-            p.shim_buffer_descriptor(shim, x_id, &host(self.x, columns, Some(w_id)), ARG_POOL);
+            let x_bd = host(self.x, vector_pairs * core::CHUNK_BYTES / 2, Some(w_id));
+            p.shim_buffer_descriptor(shim, x_id, &x_bd, ARG_POOL);
             let w_bd = host(weights, count * block_bytes / 4, None);
             p.shim_buffer_descriptor(shim, w_id, &w_bd, ARG_WEIGHTS);
             p.start_dma(shim, Direction::MM2S, channel, x_id, 1, false);
@@ -275,7 +259,8 @@ impl Backend {
                     }
                     segments.last_mut().unwrap().extend(ops);
                 }
-                None => plan.push(Step::Cpu(id)),
+                None if graph.node(id).op.computes() => plan.push(Step::Cpu(id)),
+                None => {}
             }
         }
 
@@ -305,7 +290,8 @@ impl Backend {
                 hw_context: hw,
             })
             .unwrap();
-        let pool = buffer("pool", pool_size, Memory::Shared);
+        // Vectors are read in whole chunks, past their end.
+        let pool = buffer("pool", pool_size + 2 * core::CHUNK_BYTES, Memory::Shared);
         let weights = buffer("weights", weights_size, Memory::Shared);
 
         let upload = |program: &Program| {

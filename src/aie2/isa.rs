@@ -500,6 +500,13 @@ pub fn jnz(cond: Reg, target: super::Label) -> Inst {
         .uses(&[cond], 1)
         .kind(Kind::Jump(target))
 }
+/// Jumps if `cond` is zero.
+pub fn jz(cond: Reg, target: super::Label) -> Inst {
+    let bits = field(r(cond), 5, 37) | 0b0110;
+    Inst::new(Slot::Lng, bits)
+        .uses(&[cond], 1)
+        .kind(Kind::Jump(target))
+}
 
 /// Puts a jump's target, a byte address, into its encoding.
 pub(super) fn set_target(bits: u64, address: usize) -> u64 {
