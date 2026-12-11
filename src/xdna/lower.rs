@@ -314,7 +314,7 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
     };
     groups
         .into_iter()
-        .map(|((x, _), mut products)| {
+        .flat_map(|((x, _), mut products)| {
             let norm = (takes_norm(graph, x).is_ok()
                 && !outputs.contains(&x)
                 && users[x as usize].iter().all(|u| products.contains(u)))
@@ -328,15 +328,25 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
                 }),
                 _ => None,
             };
-            let first = *products.iter().min().unwrap();
-            let end = end.unwrap_or(End::Plain);
-            let linear = Linear {
-                products,
-                norm,
-                end,
-                shares: Vec::new(),
+            // Results of plain products go down a run each, and one may
+            // split between halves: three at a time fit the four runs an
+            // operation writes.
+            let ends = match end {
+                Some(end) => vec![(products, end)],
+                None => (products.chunks(3))
+                    .map(|chunk| (chunk.to_vec(), End::Plain))
+                    .collect(),
             };
-            (first, linear)
+            ends.into_iter().map(move |(products, end)| {
+                let first = *products.iter().min().unwrap();
+                let linear = Linear {
+                    products,
+                    norm,
+                    end,
+                    shares: Vec::new(),
+                };
+                (first, linear)
+            })
         })
         .collect()
 }
