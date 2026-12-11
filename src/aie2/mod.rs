@@ -117,7 +117,28 @@ pub struct Program {
     pub commands: Vec<Command>,
 }
 
+impl Command {
+    /// Words of the command in a transaction.
+    fn size(&self) -> usize {
+        match self {
+            Command::Write { .. } => 6,
+            Command::MaskWrite { .. } => 7,
+            Command::BlockWrite { data, .. } => 4 + data.len(),
+            Command::Patch { .. } => 12,
+            Command::Sync { .. } => 4,
+        }
+    }
+}
+
 impl Program {
+    /// Where command `index` starts in the transaction, in words.
+    pub fn word(&self, index: usize) -> usize {
+        4 + self.commands[..index]
+            .iter()
+            .map(Command::size)
+            .sum::<usize>()
+    }
+
     pub fn write(&mut self, tile: Tile, offset: u32, value: u32) {
         let address = tile.address(offset);
         self.commands.push(Command::Write { address, value });
@@ -157,12 +178,25 @@ impl Program {
 
     /// Serializes the program in the firmware's transaction format.
     pub fn transaction(&self, partition: Partition) -> Vec<u32> {
+        let mut words = vec![0; 4];
+        words.extend(self.words());
+        const MINOR: u32 = 1;
+        const GENERATION: u32 = 3; // NPU1: Phoenix and Hawk Point
+        words[0] = (partition.rows as u32) << 24 | GENERATION << 16 | MINOR << 8;
+        words[1] = 1 << 8 | partition.columns as u32; // one row of memory tiles
+        words[2] = self.commands.len() as u32;
+        words[3] = words.len() as u32 * 4;
+        words
+    }
+
+    /// The commands, as they go in a transaction after its header.
+    pub fn words(&self) -> Vec<u32> {
         const WRITE: u32 = 0;
         const BLOCK_WRITE: u32 = 1;
         const MASK_WRITE: u32 = 3;
         const SYNC: u32 = 0x80;
         const PATCH: u32 = 0x81;
-        let mut words = vec![0; 4];
+        let mut words = Vec::new();
         for command in self.commands.iter() {
             match *command {
                 Command::Write { address, value } => {
@@ -211,12 +245,7 @@ impl Program {
                 }
             }
         }
-        const MINOR: u32 = 1;
-        const GENERATION: u32 = 3; // NPU1: Phoenix and Hawk Point
-        words[0] = (partition.rows as u32) << 24 | GENERATION << 16 | MINOR << 8;
-        words[1] = 1 << 8 | partition.columns as u32; // one row of memory tiles
-        words[2] = self.commands.len() as u32;
-        words[3] = words.len() as u32 * 4;
+        debug_assert_eq!(words.len() + 4, self.word(self.commands.len()));
         words
     }
 }
