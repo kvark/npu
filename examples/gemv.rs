@@ -93,7 +93,7 @@ fn core_code(columns: usize, blocks: usize) -> Vec<u8> {
     a.emit(release(lock(Y_FULL), one));
     a.emit(release(lock(X_FREE), one));
     a.emit(done());
-    a.finish()
+    a.finish().bytes
 }
 
 /// Buffer arguments of the run.

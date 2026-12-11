@@ -7,10 +7,11 @@
 
 mod asm;
 mod dma;
+mod format;
 pub mod isa;
 mod switch;
 
-pub use asm::{Assembler, Label};
+pub use asm::{Assembler, Code, Label};
 pub use dma::{BufferDescriptor, Lock};
 pub use switch::Port;
 

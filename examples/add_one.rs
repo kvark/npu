@@ -47,7 +47,7 @@ fn core_code() -> Vec<u8> {
     a.emit(add_imm(R(2), R(2), -1));
     a.emit(jnz(R(2), top));
     a.emit(done());
-    a.finish()
+    a.finish().bytes
 }
 
 fn program(code: &[u8]) -> Program {

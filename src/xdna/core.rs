@@ -164,9 +164,10 @@ pub fn program() -> Core {
     math::multiply(&mut a, ENV, D, A, B);
     a.emit(ret());
 
+    let code = a.finish();
     Core {
-        routines: routines.map(|label| a.address(label)),
-        code: a.finish(),
+        routines: routines.map(|label| code.address(label)),
+        code: code.bytes,
     }
 }
 
