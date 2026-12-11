@@ -152,69 +152,127 @@ fn norm_words(length: usize, eps: f32) -> [u32; 3] {
     ]
 }
 
-/// Whether the NPU takes a matrix product.
-fn takes_product(graph: &Graph, id: NodeId) -> bool {
-    let node = graph.node(id);
-    let Op::MatMul { transpose_b: true } = node.op else {
-        return false;
-    };
-    let (x, w) = (graph.node(node.inputs[0]), graph.node(node.inputs[1]));
-    let &[rows, columns] = &w.ty.shape[..] else {
-        return false;
-    };
-    matches!(w.op, Op::Parameter { .. })
-        && matches!(w.ty.dtype, DType::BF16 | DType::Q8)
-        && x.ty.dtype == DType::F32
-        && rows.is_multiple_of(core::BLOCK)
-        && columns.is_multiple_of(2 * core::CHUNK)
-        && columns <= core::MAX_COLUMNS.min(core::MAX_INPUT)
-        && rows.div_ceil(core::BLOCK * CORES) * core::BLOCK * 4
-            <= (memory::SCALES - memory::Y) as usize
+/// Why the NPU does not take something, unless `ok`.
+fn require(ok: bool, why: impl FnOnce() -> String) -> Result<(), String> {
+    if ok { Ok(()) } else { Err(why()) }
 }
 
-/// Whether the NPU takes an RMS norm.
-fn takes_norm(graph: &Graph, id: NodeId) -> bool {
+/// Whether the NPU takes a matrix product, or why not.
+fn takes_product(graph: &Graph, id: NodeId) -> Result<(), String> {
+    let node = graph.node(id);
+    let Op::MatMul { transpose_b } = node.op else {
+        return Err("not a product".into());
+    };
+    let (x, w) = (graph.node(node.inputs[0]), graph.node(node.inputs[1]));
+    require(transpose_b, || {
+        "a product by a matrix not transposed".into()
+    })?;
+    let weights = matches!(w.op, Op::Parameter { .. });
+    require(weights, || "a product of two activations".into())?;
+    let dtype = w.ty.dtype;
+    let quantized = matches!(dtype, DType::BF16 | DType::Q8);
+    require(quantized, || format!("weights in {dtype:?}"))?;
+    let dtype = x.ty.dtype;
+    require(dtype == DType::F32, || format!("an input in {dtype:?}"))?;
+    let &[rows, columns] = &w.ty.shape[..] else {
+        return Err(format!("weights of shape {:?}", w.ty.shape));
+    };
+    let block = core::BLOCK;
+    require(rows.is_multiple_of(block), || {
+        format!("{rows} rows, not a multiple of {block}")
+    })?;
+    let chunk = 2 * core::CHUNK;
+    require(columns.is_multiple_of(chunk), || {
+        format!("{columns} columns, not a multiple of {chunk}")
+    })?;
+    let most = core::MAX_COLUMNS.min(core::MAX_INPUT);
+    require(columns <= most, || {
+        format!("{columns} columns, over {most}")
+    })?;
+    let most = (memory::SCALES - memory::Y) as usize / (4 * block) * block * CORES;
+    require(rows <= most, || format!("{rows} rows, over {most}"))
+}
+
+/// Whether the NPU takes an RMS norm, or why not.
+fn takes_norm(graph: &Graph, id: NodeId) -> Result<(), String> {
     let node = graph.node(id);
     let Op::RmsNorm { .. } = node.op else {
-        return false;
+        return Err("not an RMS norm".into());
     };
     let (x, w) = (graph.node(node.inputs[0]), graph.node(node.inputs[1]));
+    let dtype = x.ty.dtype;
+    require(dtype == DType::F32, || format!("an input in {dtype:?}"))?;
+    let dtype = w.ty.dtype;
+    require(dtype == DType::BF16, || format!("weights in {dtype:?}"))?;
     let length = w.ty.num_elements();
-    x.ty.dtype == DType::F32
-        && w.ty.dtype == DType::BF16
-        && length.is_multiple_of(16)
-        && length <= core::MAX_INPUT
+    require(length.is_multiple_of(16), || {
+        format!("rows of {length}, not a multiple of 16")
+    })?;
+    let most = core::MAX_INPUT;
+    require(length <= most, || format!("rows of {length}, over {most}"))
 }
 
-/// Whether the NPU takes rope: of one token, from a table per position.
-fn takes_rope(graph: &Graph, id: NodeId) -> bool {
+/// Whether the NPU takes rope: of one token, from a table per position. Or
+/// why not.
+fn takes_rope(graph: &Graph, id: NodeId) -> Result<(), String> {
     let node = graph.node(id);
-    let (Op::Rope { .. }, &[1, heads, dim]) = (&node.op, &node.ty.shape[..]) else {
-        return false;
+    let Op::Rope { .. } = node.op else {
+        return Err("not rope".into());
     };
+    let &[tokens, heads, dim] = &node.ty.shape[..] else {
+        return Err(format!("values of shape {:?}", node.ty.shape));
+    };
+    require(tokens == 1, || format!("{tokens} tokens at a time"))?;
+    let dtype = node.ty.dtype;
+    require(dtype == DType::F32, || format!("values in {dtype:?}"))?;
+    require(dim.is_multiple_of(32), || {
+        format!("heads of {dim}, not a multiple of 32")
+    })?;
     let head = dim * 4;
-    node.ty.dtype == DType::F32
-        && dim.is_multiple_of(32)
-        && heads * dim <= core::MAX_INPUT
+    let fits = heads * dim <= core::MAX_INPUT
         && heads.div_ceil(CORES) * head <= (memory::END - memory::Y) as usize
-        && head <= (memory::W[0] - memory::X) as usize
+        && head <= (memory::W[0] - memory::X) as usize;
+    require(fits, || format!("{heads} heads of {dim}, too many"))
 }
 
 /// Whether the NPU takes attention, of one token, given the rows of `k` and
-/// `v`: the shapes of `q` and of the states.
-fn takes_attention(q: &[usize], state: &[usize]) -> bool {
-    let (&[1, hq, d], &[s, hkv, _]) = (q, state) else {
-        return false;
+/// `v`: the shapes of `q` and of the states. Or why not.
+fn takes_attention(q: &[usize], state: &[usize]) -> Result<(), String> {
+    let (&[tokens, hq, d], &[s, hkv, _]) = (q, state) else {
+        return Err(format!("queries of shape {q:?} over states of {state:?}"));
     };
+    require(tokens == 1, || format!("{tokens} queries at a time"))?;
+    require(hq.is_multiple_of(hkv), || {
+        format!("{hq} heads over {hkv} of keys")
+    })?;
+    require(
+        d.is_multiple_of(64) && core::CHUNK_BYTES.is_multiple_of(d * 4),
+        || format!("heads of {d}, not 64 or 128 or 256"),
+    )?;
     let group = hq / hkv;
-    let rows_per_chunk = core::CHUNK_BYTES / (d * 4);
-    hq.is_multiple_of(hkv)
-        && d.is_multiple_of(64)
-        && core::CHUNK_BYTES.is_multiple_of(d * 4)
-        && group * d <= core::MAX_QUERY
-        && hq * d <= core::MAX_INPUT
-        && s.is_multiple_of(rows_per_chunk)
-        && group * s.next_multiple_of(16) <= core::MAX_SCORES
+    let fits = group * d <= core::MAX_QUERY && hq * d <= core::MAX_INPUT;
+    require(fits, || format!("{hq} heads of {d}, too many"))?;
+    let rows = core::CHUNK_BYTES / (d * 4);
+    require(s.is_multiple_of(rows), || {
+        format!("{s} rows of keys, not a multiple of {rows}")
+    })?;
+    let (scores, most) = (group * s.next_multiple_of(16), core::MAX_SCORES);
+    require(scores <= most, || {
+        format!("{group} heads of {s} scores, over {most}")
+    })
+}
+
+/// Whether the NPU takes a lane-wise operation, or why not.
+fn takes_map(graph: &Graph, id: NodeId) -> Result<(), String> {
+    let node = graph.node(id);
+    for &input in &node.inputs {
+        let dtype = graph.node(input).ty.dtype;
+        require(dtype == DType::F32, || format!("an input in {dtype:?}"))?;
+    }
+    let count = node.ty.num_elements();
+    require(count.is_multiple_of(16), || {
+        format!("{count} values, not a multiple of 16")
+    })
 }
 
 /// Groups matrix products by their input and the type of their weights,
@@ -227,7 +285,7 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
     };
     let mut groups = BTreeMap::<(NodeId, bool), Vec<NodeId>>::new();
     for id in 0..graph.nodes().len() as NodeId {
-        if takes_product(graph, id) {
+        if takes_product(graph, id).is_ok() {
             let [x, w] = graph.node(id).inputs[..] else {
                 unreachable!()
             };
@@ -257,7 +315,7 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
     groups
         .into_iter()
         .map(|((x, _), mut products)| {
-            let norm = (takes_norm(graph, x)
+            let norm = (takes_norm(graph, x).is_ok()
                 && !outputs.contains(&x)
                 && users[x as usize].iter().all(|u| products.contains(u)))
             .then_some(x);
@@ -292,6 +350,8 @@ pub(super) struct Lowerer {
     /// Writes to states, by the node whose value they take.
     writes: HashMap<NodeId, NodeId>,
     attention: HashSet<NodeId>,
+    /// Why the NPU does not take attention, or the writes it reads.
+    refusals: HashMap<NodeId, String>,
     /// Offset of the table of each rope node.
     ropes: HashMap<NodeId, usize>,
     pub tables: Vec<Table>,
@@ -326,6 +386,7 @@ impl Lowerer {
             absorbed: HashSet::new(),
             writes: HashMap::new(),
             attention: HashSet::new(),
+            refusals: HashMap::new(),
             ropes: HashMap::new(),
             tables: Vec::new(),
             placements: HashMap::new(),
@@ -415,25 +476,42 @@ impl Lowerer {
             let Op::Attention = node.op else { continue };
             let writes = node.inputs[1..3].iter().map(|&write| {
                 let w = graph.node(write);
-                let Op::Write = w.op else { return None };
+                let Op::Write = w.op else {
+                    return Err("keys or values not written to a state".to_string());
+                };
                 let (state, value) = (w.inputs[0], source(graph, w.inputs[1]));
                 let mut chain = value;
                 while chain != write {
-                    chain = only_user(chain)?;
+                    chain = only_user(chain).ok_or("keys or values with other users")?;
                 }
-                let on_npu = plain.contains(&value) || takes_rope(graph, value);
+                let on_npu = plain.contains(&value) || takes_rope(graph, value).is_ok();
+                require(on_npu, || "keys or values made on the CPU".into())?;
                 let only = matches!(graph.node(state).op, Op::State { .. })
                     && users[state as usize] == [write]
                     && users[write as usize] == [id];
-                let fits = takes_attention(&graph.node(node.inputs[0]).ty.shape, &w.ty.shape);
-                (on_npu && only && fits && w.ty.dtype == DType::F32).then_some((value, write))
+                require(only, || "a state with other users".into())?;
+                let dtype = w.ty.dtype;
+                require(dtype == DType::F32, || format!("a state in {dtype:?}"))?;
+                takes_attention(&graph.node(node.inputs[0]).ty.shape, &w.ty.shape)?;
+                Ok((value, write))
             });
-            if let Some(writes) = writes.collect::<Option<Vec<_>>>() {
-                for (value, write) in writes {
-                    lowerer.writes.insert(value, write);
-                    lowerer.absorbed.insert(write);
+            match writes.collect::<Result<Vec<_>, _>>() {
+                Ok(writes) => {
+                    for (value, write) in writes {
+                        lowerer.writes.insert(value, write);
+                        lowerer.absorbed.insert(write);
+                    }
+                    lowerer.attention.insert(id);
                 }
-                lowerer.attention.insert(id);
+                Err(why) => {
+                    for &write in &node.inputs[1..3] {
+                        if let Op::Write = graph.node(write).op {
+                            let why = "the attention that reads it is on the CPU".into();
+                            lowerer.refusals.insert(write, why);
+                        }
+                    }
+                    lowerer.refusals.insert(id, why);
+                }
             }
         }
 
@@ -444,7 +522,7 @@ impl Lowerer {
             let Op::Rope { theta } = node.op else {
                 continue;
             };
-            if !takes_rope(graph, id) {
+            if takes_rope(graph, id).is_err() {
                 continue;
             }
             let (dim, pos) = (node.ty.shape[2], node.inputs[1]);
@@ -465,6 +543,21 @@ impl Lowerer {
         }
         lowerer.linears = linears;
         lowerer
+    }
+
+    /// Why the NPU does not take a node.
+    pub fn refusal(&self, graph: &Graph, id: NodeId) -> String {
+        if let Some(why) = self.refusals.get(&id) {
+            return why.clone();
+        }
+        let why = match graph.node(id).op {
+            Op::MatMul { .. } => takes_product(graph, id),
+            Op::RmsNorm { .. } => takes_norm(graph, id),
+            Op::Rope { .. } => takes_rope(graph, id),
+            Op::Add | Op::Mul | Op::Silu => takes_map(graph, id),
+            _ => Ok(()),
+        };
+        why.err().unwrap_or_else(|| "no NPU kernel".into())
     }
 
     /// Lowers a node, given the position each node of positions holds.
@@ -614,13 +707,8 @@ impl Context<'_> {
         let offset = |i: usize| self.offset(node.inputs[i]);
         let routines = &self.lowerer.routines;
         match node.op {
-            Op::Add | Op::Mul | Op::Silu => {
+            Op::Add | Op::Mul | Op::Silu if takes_map(graph, id).is_ok() => {
                 let count = node.ty.num_elements();
-                let supported = (node.inputs.iter()).all(|&i| graph.node(i).ty.dtype == DType::F32)
-                    && count.is_multiple_of(16);
-                if !supported {
-                    return None;
-                }
                 let routine = match node.op {
                     Op::Add => Routine::Add,
                     Op::Mul => Routine::Mul,
@@ -661,7 +749,7 @@ impl Context<'_> {
                         .collect(),
                 )
             }
-            Op::RmsNorm { eps } if takes_norm(graph, id) => {
+            Op::RmsNorm { eps } if takes_norm(graph, id).is_ok() => {
                 let length = graph.node(node.inputs[1]).ty.num_elements();
                 let (rows, bytes) = (node.ty.num_elements() / length, length * 4);
                 let task = |core: usize, row: usize| {
@@ -689,7 +777,7 @@ impl Context<'_> {
                 });
                 Some(operations.collect())
             }
-            Op::Rope { .. } if takes_rope(graph, id) => {
+            Op::Rope { .. } if takes_rope(graph, id).is_ok() => {
                 let dim = node.ty.shape[2];
                 let (table, head) = (self.lowerer.ropes[&id], dim * 4);
                 let y = self.destination(id);

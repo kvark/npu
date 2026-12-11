@@ -376,6 +376,22 @@ impl Backend {
         }
     }
 
+    /// Why the Neural Engine does not take a node.
+    pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
+        let why = match graph.node(id).op {
+            Op::MatMul { .. }
+            | Op::Add
+            | Op::Mul
+            | Op::Silu
+            | Op::RmsNorm { .. }
+            | Op::Rope { .. }
+            | Op::Attention => "shapes or types the Neural Engine does not take",
+            Op::Write => "a write no attention on the Neural Engine takes in",
+            _ => "no Neural Engine operation",
+        };
+        why.into()
+    }
+
     pub(crate) fn set_parameter(&mut self, _graph: &Graph, id: NodeId, _data: &[u8]) {
         if self.constants.contains(&id) {
             self.compiled.clear();

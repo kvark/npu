@@ -124,6 +124,24 @@ impl Session {
             .count()
     }
 
+    /// Operations that run on the CPU, each with why the NPU does not take
+    /// it.
+    pub fn cpu_operations(&self) -> Vec<(NodeId, String)> {
+        let ids = self.plan.iter().filter_map(|step| match *step {
+            Step::Cpu(id) => Some(id),
+            Step::Npu(_) => None,
+        });
+        ids.map(|id| {
+            let why = match self.pool {
+                Pool::Host { .. } => "no NPU".to_string(),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Pool::Npu(ref backend) => backend.refusal(&self.graph, id),
+            };
+            (id, why)
+        })
+        .collect()
+    }
+
     fn bytes_mut(&mut self, id: NodeId) -> &mut [u8] {
         let size = self.graph.node(id).ty.size();
         unsafe { std::slice::from_raw_parts_mut(self.base.add(self.offsets[id as usize]), size) }

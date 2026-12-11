@@ -103,6 +103,23 @@ fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
     }
 }
 
+/// Operations the NPU does not take say why.
+#[test]
+fn refusals() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 4096]));
+    let w = g.parameter("w", TensorType::new(&[64, 4096], DType::BF16));
+    let y = g.matmul_bt(x, w);
+    let z = g.silu(y);
+    g.set_outputs(&[z]);
+    let Some(session) = on_npu(g) else {
+        return;
+    };
+    let refusal = (y, "4096 columns, over 2048".to_string());
+    assert_eq!(session.cpu_operations(), [refusal]);
+}
+
 #[test]
 fn matrix_vector() {
     for dtype in [DType::BF16, DType::Q8] {

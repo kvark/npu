@@ -454,6 +454,11 @@ impl Backend {
     /// Updates the NPU's copies of a parameter: blocks of 16 rows,
     /// transposed. `int8` ones go as nibbles, see `core::int8_block`, with
     /// their scales.
+    /// Why the NPU does not take a node.
+    pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
+        self.lowerer.refusal(graph, id)
+    }
+
     pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
         let Some(placements) = self.lowerer.placements.get(&id) else {
             return;

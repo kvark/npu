@@ -9,7 +9,7 @@ machine code of the cores, the array setup and every data transfer are
 generated in Rust, when the session is made; on the Neural Engine, programs
 are generated in Apple's MIL and compiled by the system. There is nothing to
 build ahead for a device, and nothing to install but the kernel driver. The
-CPU runs what the device does not.
+CPU runs what the device does not, and `Session::cpu_operations` says why.
 
 ```rust
 let mut g = Graph::new();
