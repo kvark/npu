@@ -36,7 +36,6 @@ const PARTITION: Partition = Partition {
     rows: 6,
 };
 /// mlir-aie's DPU kernel opcode for "run a transaction instruction stream".
-const OPCODE_TRANSACTION: u64 = 3;
 /// Buffer arguments of every transaction.
 const ARG_POOL: u8 = 0;
 const ARG_WEIGHTS: u8 = 1;
@@ -372,15 +371,7 @@ impl Backend {
             })
             .unwrap();
         let pdi = crate::amdxdna::pdi::empty();
-        let image = buffer("pdi", pdi.len(), Memory::Device);
-        unsafe {
-            image
-                .data()
-                .copy_from_nonoverlapping(pdi.as_ptr(), pdi.len())
-        };
-        context
-            .sync_buffer(image.into(), image.size(), SyncDirection::ToDevice)
-            .unwrap();
+        let image = context.upload("pdi", Memory::Device, &pdi).unwrap();
         context
             .configure_hw_context(hw, &[ComputeUnitDesc { image, function: 0 }])
             .unwrap();
@@ -397,19 +388,8 @@ impl Backend {
 
         let upload = |program: &Program| {
             let words = program.transaction(PARTITION);
-            let instructions = buffer("instructions", words.len() * 4, Memory::Device);
-            unsafe {
-                (instructions.data() as *mut u32)
-                    .copy_from_nonoverlapping(words.as_ptr(), words.len())
-            };
-            context
-                .sync_buffer(
-                    instructions.into(),
-                    instructions.size(),
-                    SyncDirection::ToDevice,
-                )
-                .unwrap();
-            (instructions, words.len() as u32)
+            let instructions = context.upload("instructions", Memory::Device, &words);
+            (instructions.unwrap(), words.len() as u32)
         };
         let segments = segments
             .iter()
@@ -537,25 +517,8 @@ impl Backend {
     }
 
     fn submit(&mut self, instructions: Buffer, words: u32) {
-        // The "MLIR_AIE" kernel's registers: opcode, instructions, their
-        // count in words, five buffer arguments.
-        let split = |value: u64| [value as u32, (value >> 32) as u32];
-        let mut registers = Vec::with_capacity(15);
-        registers.extend(split(OPCODE_TRANSACTION));
-        registers.extend(split(instructions.device_address()));
-        registers.push(words);
-        for argument in [
-            self.pool.device_address(),
-            self.weights.device_address(),
-            0,
-            0,
-            0,
-        ] {
-            registers.extend(split(argument));
-        }
         self.encoder.start();
-        let buffers = [instructions, self.pool, self.weights];
-        self.encoder.dispatch(0, &registers, &buffers);
+        (self.encoder).transaction(instructions, words, &[self.pool, self.weights]);
         let sync_point = self.context.submit(&mut self.encoder).unwrap();
         let done = self.context.wait_for(&sync_point, TIMEOUT_MS).unwrap();
         assert!(done, "NPU timed out");
