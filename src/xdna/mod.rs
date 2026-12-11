@@ -515,10 +515,13 @@ impl Backend {
                         (values[(first + row) * columns + column] as i8 as i32 + 128) as u8
                     };
                     let weights = target(placement.offset, block);
-                    for (pair, bytes) in weights.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                    // Tiles of 8 columns by 4 rows, a column at a time.
+                    for (t, bytes) in weights.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                        let (group, tile) = (t / 4, t % 4);
                         bytes.fill(0);
                         for k in 0..64 {
-                            let (high, column, row) = (k / 32, 2 * pair + k / 16 % 2, k % 16);
+                            let (high, lane) = (k / 32, k % 32);
+                            let (column, row) = (8 * group + lane / 4, 4 * tile + lane % 4);
                             let nibble = stored(row, column) >> (4 * high) & 15;
                             bytes[k / 2] |= nibble << (4 * (k % 2));
                         }

@@ -482,14 +482,21 @@ pub fn vmax_bf16(d: Reg, mask: Reg, a: Reg, b: Reg) -> Inst {
         .port(port::RS_WM, 1, 1)
 }
 /// Rearranges the 1024 bits of `a` and `b` as the shuffle mode in `mode`
-/// says, see [`shuffle`].
+/// says, see [`shuffle`], into a vector or an accumulator.
 pub fn vshuffle(d: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
-    let bits = field(x(d) << 1, 5, 17) | field(r(mode), 5, 10);
+    let (dst, write) = match d {
+        X(n) => (n as i64 * 2, port::W_WM),
+        // `bml{n/2}` and `bmh{n/2}`
+        Bm(n) if n % 2 == 0 => (n as i64 + 1, port::CM_WM),
+        Bm(n) => (n as i64 + 16, port::CM_WM),
+        _ => panic!("{d:?} is not a 512-bit register"),
+    };
+    let bits = field(dst, 5, 17) | field(r(mode), 5, 10);
     let bits = bits | field(x(a), 4, 6) | field(x(b), 4, 2) | 0b11;
     Inst::new(Slot::Mv, bits)
         .def(d, 2)
         .uses(&[a, b, mode], 1)
-        .port(port::W_WM, 1, 1)
+        .port(write, 1, 1)
 }
 /// Bytes `shift..shift + 64` of `a` followed by `b`.
 pub fn vshift(d: Reg, a: Reg, b: Reg, shift: Reg) -> Inst {
@@ -509,6 +516,12 @@ pub mod shuffle {
     pub const ZIP_8_LOW: i32 = 20;
     /// 8-bit lanes of `a` and `b` in turn, from the last 32 of each.
     pub const ZIP_8_HIGH: i32 = 21;
+    /// 128-bit lanes of `a` and `b` in turn, from the first two of each.
+    pub const ZIP_128_LOW: i32 = 12;
+    /// The low half of `a`, then that of `b`.
+    pub const ZIP_256_LOW: i32 = 10;
+    /// The high half of `a`, then that of `b`.
+    pub const ZIP_256_HIGH: i32 = 11;
 }
 
 /// Between 256-bit registers.
@@ -710,5 +723,14 @@ mod tests {
             sized(&[vshuffle(X(4), X(2), X(0), R(1))], 4),
             [0x79, 0x90, 0x00, 0x1a]
         );
+        assert_eq!(
+            sized(&[vshuffle(Bm(2), X(0), X(0), R(0))], 4),
+            [0x79, 0x00, 0xc0, 0x18]
+        );
+        assert_eq!(
+            sized(&[vshuffle(Bm(1), X(0), X(0), R(0))], 4),
+            [0x79, 0x00, 0x40, 0x1c]
+        );
+        assert_eq!(sized(&[vmov_x(X(0), Bm(3))], 4), [0xd9, 0x86, 0x01, 0x18]);
     }
 }
