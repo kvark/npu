@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+# A new push to a pull request supersedes its running checks.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality:
+    name: Quality gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Documentation
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Runners have no NPU: sessions run on the CPU, and the tests that
+      # compare the NPU with the CPU pass vacuously.
+      - name: Tests
+        run: cargo test --lib --tests
+      # Most examples drive the NPU through the Linux driver.
+      - name: Examples
+        if: runner.os == 'Linux'
+        run: cargo check --examples
+      - name: Portable examples
+        if: runner.os != 'Linux'
+        run: cargo check --example smollm2 --example bench

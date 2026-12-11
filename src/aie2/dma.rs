@@ -59,7 +59,7 @@ fn layout(kind: TileKind) -> Layout {
 const CHANNEL_RESET: u32 = 1 << 1;
 /// Where host memory starts in the address space of shim DMAs: the firmware
 /// adds it in patches.
-pub const HOST_OFFSET: u64 = 0x8000_0000;
+const HOST_OFFSET: u64 = 0x8000_0000;
 /// Packet ID of task completion tokens, which the firmware listens for.
 const TOKEN_CONTROLLER: u32 = 0xF;
 
@@ -159,7 +159,7 @@ impl Program {
 
     /// Writes buffer descriptor `id` of a shim tile, addressing host memory
     /// at `address`, a device address: no patch for the firmware to apply.
-    /// Shims see host memory at [`HOST_OFFSET`].
+    /// Shims see host memory `HOST_OFFSET` higher.
     pub fn shim_buffer_descriptor_at(
         &mut self,
         tile: Tile,
