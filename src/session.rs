@@ -145,7 +145,8 @@ impl Session {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Pool::Npu(ref mut backend) = self.pool {
             backend.set_parameter(&self.graph, id, data);
-            if let Op::State { .. } = self.graph.node(id).op {
+            // Runs make inputs visible to the NPU.
+            if !matches!(self.graph.node(id).op, Op::Input { .. }) {
                 backend.flush(self.offsets[id as usize], data.len());
             }
         }
