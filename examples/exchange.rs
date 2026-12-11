@@ -6,7 +6,8 @@
 //! tiles 0 and 1 gather theirs in memory tile 1, and 2 and 3 in memory tile
 //! 2, neighbors writing each other's memory. Memory tile 1 then sends both
 //! halves up to every core, along the lower row of cores, and down to the
-//! host to check.
+//! host to check. Cores take vectors in two buffers in turn, by one
+//! descriptor of any length that ends with the packet.
 
 use npu::{
     CommandEncoderDesc, ComputeUnitDesc, ContextDesc, HwContextDesc, Memory, SyncDirection,
@@ -23,9 +24,9 @@ const PARTITION: Partition = Partition {
     columns: COLUMNS,
     rows: 6,
 };
-/// Core memory: the vector, then the core's slice.
-const VECTOR: u32 = 0x1000;
-const SLICE: u32 = 0x4000;
+/// Core memory: two buffers of vectors, then the core's slice.
+const VECTORS: [u32; 2] = [0x1000, 0x5000];
+const SLICE: u32 = 0x9000;
 /// Core locks.
 const X_FREE: u8 = 0;
 const X_FULL: u8 = 1;
@@ -52,24 +53,29 @@ fn core_code(index: usize, slice: usize, rounds: usize) -> Vec<u8> {
     a.emit(mova(R(1), 1));
     a.emit(mova(R(2), rounds as i32));
     a.emit(vbcst32(X(2), R(0)));
-    a.emit(movxm(P(0), CORE_LOCAL_MEMORY + VECTOR + next));
+    a.emit(movxm(P(0), CORE_LOCAL_MEMORY + VECTORS[0] + next));
+    a.emit(movxm(P(2), CORE_LOCAL_MEMORY + VECTORS[1] + next));
     a.emit(movxm(P(1), CORE_LOCAL_MEMORY + SLICE));
     a.emit(release(lock(Y_FULL), R(1)));
-    let top = a.label();
+    let (top, end) = (a.label(), a.label());
     a.bind(top);
-    a.emit(acquire(lock(X_FULL), R(0)));
-    a.emit(acquire(lock(Y_FREE), R(0)));
-    for offset in (0..slice as i32 * 4).step_by(64) {
-        a.emit(vlda(W(0), P(0), offset));
-        a.emit(vlda(W(1), P(0), offset + 32));
-        a.emit(vsub32(X(1), X(0), X(2)));
-        a.emit(vst(W(2), P(1), offset));
-        a.emit(vst(W(3), P(1), offset + 32));
+    for vector in [P(0), P(2)] {
+        a.emit(acquire(lock(X_FULL), R(0)));
+        a.emit(acquire(lock(Y_FREE), R(0)));
+        for offset in (0..slice as i32 * 4).step_by(64) {
+            a.emit(vlda(W(0), vector, offset));
+            a.emit(vlda(W(1), vector, offset + 32));
+            a.emit(vsub32(X(1), X(0), X(2)));
+            a.emit(vst(W(2), P(1), offset));
+            a.emit(vst(W(3), P(1), offset + 32));
+        }
+        a.emit(release(lock(X_FREE), R(1)));
+        a.emit(release(lock(Y_FULL), R(1)));
+        a.emit(add_imm(R(2), R(2), -1));
+        a.emit(jz(R(2), end));
     }
-    a.emit(release(lock(X_FREE), R(1)));
-    a.emit(release(lock(Y_FULL), R(1)));
-    a.emit(add_imm(R(2), R(2), -1));
-    a.emit(jnz(R(2), top));
+    a.emit(jump(top));
+    a.bind(end);
     a.emit(done());
     a.finish().bytes
 }
@@ -121,7 +127,7 @@ fn program(codes: &[Vec<u8>], slice: usize, rounds: usize, output: u64) -> Progr
         p.reset_channel(memory, Direction::MM2S, 0);
     }
     for index in 0..CORES {
-        for (id, value) in [(X_FREE, 1), (X_FULL, 0), (Y_FREE, 0), (Y_FULL, 0)] {
+        for (id, value) in [(X_FREE, 2), (X_FULL, 0), (Y_FREE, 0), (Y_FULL, 0)] {
             p.set_lock(core_tile(index), id, value);
         }
     }
@@ -157,30 +163,35 @@ fn program(codes: &[Vec<u8>], slice: usize, rounds: usize, output: u64) -> Progr
             p.start_dma(memory, Direction::S2MM, row as u8, id, 1, false);
         }
     }
+    // Both halves in one packet.
     let half = |side, next| BufferDescriptor {
         length: length(4 * slice),
         acquire: lock(HALF_FULL, -4),
         release: lock(HALF_FREE, 4),
         next: Some(next),
         side,
+        continues: side == Side::Own,
         ..Default::default()
     };
     let memory = Tile::new(1, 1);
     p.buffer_descriptor(memory, 1, &half(Side::Own, 2));
     p.buffer_descriptor(memory, 2, &half(Side::East, 1));
     p.start_dma(memory, Direction::MM2S, 0, 1, 1, false);
-    // Cores: the whole vector in, their slice out.
+    // Cores: every vector in, their slice out.
+    let room = VECTORS[1] - VECTORS[0];
+    assert!(room >= 4 * length(CORES * slice) && rounds < 255);
     for (index, code) in codes.iter().enumerate() {
         let tile = core_tile(index);
         p.load_core(tile, code);
         let first: Vec<u32> = (0..slice).map(|k| (index * slice + k) as u32).collect();
         p.block_write(tile, SLICE, &first);
+        p.finish_on_tlast(tile, 1);
         let x = BufferDescriptor {
-            address: VECTOR,
-            length: length(CORES * slice),
+            address: VECTORS[0],
+            length: room / 4,
             acquire: lock(X_FREE, -1),
             release: lock(X_FULL, 1),
-            next: Some(0),
+            iteration: Some((room / 4, 2)),
             ..Default::default()
         };
         let y = BufferDescriptor {
@@ -193,7 +204,7 @@ fn program(codes: &[Vec<u8>], slice: usize, rounds: usize, output: u64) -> Progr
         };
         p.buffer_descriptor(tile, 0, &x);
         p.buffer_descriptor(tile, 1, &y);
-        p.start_dma(tile, Direction::S2MM, 1, 0, 1, false);
+        p.start_dma(tile, Direction::S2MM, 1, 0, rounds as u8 + 1, false);
         p.start_dma(tile, Direction::MM2S, 0, 1, 1, false);
     }
     for index in 0..CORES {
