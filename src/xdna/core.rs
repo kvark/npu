@@ -2,6 +2,9 @@
 //!
 //! Input streams into two buffers in turn, set up once for the session. A
 //! command comes first, in a chunk of its own, then the input of its kernel.
+//! Values that every core takes come on their own: two packets for each
+//! command, one in each of [`memory::IN`], the second maybe empty. Kernels
+//! work on them in place. Commands give their addresses in core memory.
 //!
 //! Lane-wise operations share one kernel, which calls a routine per 16 lanes:
 //! the host passes the routine's address in the command.
@@ -16,25 +19,22 @@ pub mod memory {
     /// `x` of matrix products in `bf16` parts, see [`split`](super::split),
     /// and the tables and inputs of other kernels.
     pub const X: u32 = 0x0800;
-    /// Input buffers.
+    /// Buffers of streamed input.
     pub const W: [u32; 2] = [0x2800, 0x2C00];
-    /// The first operand of lane-wise kernels, and `x` of matrix products.
-    pub const SCRATCH: u32 = 0x3000;
-    /// What matrix products add to their results.
-    pub const RESIDUAL: u32 = 0x5000;
-    pub const Y: u32 = 0x6000;
+    /// Buffers of the values a command takes: `x` of matrix products is
+    /// normalized in place in the first.
+    pub const IN: [u32; 2] = [0x3000, 0x5000];
+    pub const Y: u32 = 0x7000;
     /// Scores of attention, whose output goes to `Y`.
-    pub const SCORES: u32 = 0x6800;
+    pub const SCORES: u32 = 0x7800;
     /// Scales of 16 blocks of rows of `int8` weights: a chunk.
     pub const SCALES: u32 = 0xFC00;
     pub const END: u32 = 0x1_0000;
 }
 /// Longest vector of a matrix product.
 pub const MAX_COLUMNS: usize = (memory::W[0] - memory::X) as usize / 4;
-/// Most rows of a matrix product per core, with a residual.
-pub const MAX_RESIDUAL: usize = (memory::Y - memory::RESIDUAL) as usize / 4;
-/// Most `f32` values a lane-wise kernel takes per core.
-pub const MAX_LANES: usize = (memory::Y - memory::SCRATCH) as usize / 4;
+/// Most `f32` values of an input buffer.
+pub const MAX_INPUT: usize = (memory::IN[1] - memory::IN[0]) as usize / 4;
 /// Most values of `q` and of the output of attention per core: heads times
 /// their length.
 pub const MAX_QUERY: usize = (memory::SCORES - memory::Y) as usize / 4;
@@ -49,7 +49,16 @@ pub mod lock {
     pub const W_FULL: u8 = 1;
     pub const Y_FREE: u8 = 2;
     pub const Y_FULL: u8 = 3;
-    pub const INITIAL: [(u8, u8); 4] = [(W_FREE, 2), (W_FULL, 0), (Y_FREE, 1), (Y_FULL, 0)];
+    pub const IN_FREE: u8 = 4;
+    pub const IN_FULL: u8 = 5;
+    pub const INITIAL: [(u8, u8); 6] = [
+        (W_FREE, 2),
+        (W_FULL, 0),
+        (Y_FREE, 1),
+        (Y_FULL, 0),
+        (IN_FREE, 2),
+        (IN_FULL, 0),
+    ];
 }
 
 /// Bytes of an input buffer.
@@ -59,39 +68,43 @@ pub const BLOCK: usize = 16;
 /// Columns of a block per buffer of weights.
 pub const CHUNK: usize = CHUNK_BYTES / (2 * BLOCK);
 
-/// Command words: the kernel, then its parameters. Inputs come in whole
-/// chunks, in the order of the parameters that count them.
+/// Command words: the kernel, then its parameters. Streamed inputs come in
+/// whole chunks, in the order of the parameters that count them.
 pub mod command {
-    /// Products of `x` with blocks of 16 rows of `W`, in units of one or two
-    /// blocks, each unit going through a [routine](super::Routine): `B` is
-    /// the last block, `A` the one before or a row of the residual. Words:
-    /// chunks of a block, columns / 16, chunks of `x`, chunks of the weight
-    /// of an [RMS norm](RMS_NORM) of `x` or 0, its scale (two words) and
-    /// `eps / 2`, the routine, chunks of the residual or 0, units, blocks per
-    /// unit, whether the weights are `int8`. The weights come last, in blocks
-    /// of rows, transposed. `int8` ones come as nibbles, a chunk of their
-    /// scales before every [`SCALED_BLOCKS`](super::SCALED_BLOCKS) blocks.
+    /// Takes the two packets, and nothing else.
+    pub const NOP: u32 = 0;
+    /// Products of `x`, the first input, with blocks of 16 rows of `W`, in
+    /// units of one or two blocks, each unit going through a
+    /// [routine](super::Routine): `B` is the last block, `A` the one before
+    /// or a row of the residual. Words: chunks of a block, columns / 16, 0,
+    /// chunks of the weight of an [RMS norm](RMS_NORM) of `x` or 0, its scale
+    /// (two words) and `eps / 2`, the routine, the address of the rows of the
+    /// residual or 0, units, blocks per unit, whether the weights are `int8`.
+    /// The weights come last, in blocks of rows, transposed. `int8` ones come
+    /// as nibbles, a chunk of their scales before every
+    /// [`SCALED_BLOCKS`](super::SCALED_BLOCKS) blocks.
     pub const MATRIX_VECTOR: u32 = 1;
-    /// `y = f(a)` or `f(a, b)` for a routine: its address, whether it takes
-    /// `b`, chunks of each input.
+    /// `y = f(b)` or `f(a, b)` for a routine: its address, the address of
+    /// `a`, vectors of 16 lanes, the address of `b`.
     pub const MAP: u32 = 2;
-    /// `y = x / sqrt(mean(x^2) + eps) * w` for `w` in `bf16`, into
-    /// `memory::SCRATCH`: chunks of `x`, chunks of `w`, length / 16, the
-    /// scale `1 / (2 length)` in three `bf16` parts (two words), bits of
-    /// `eps / 2`.
+    /// `y = x / sqrt(mean(x^2) + eps) * w` for `w` in `bf16`: the address of
+    /// `x`, chunks of `w`, length / 16, the scale `1 / (2 length)` in three
+    /// `bf16` parts (two words), bits of `eps / 2`.
     pub const RMS_NORM: u32 = 3;
     /// Rotary embedding of heads of `x`, by a table of the cosines of its
     /// angles followed by their sines: heads, vectors of 16 lanes per half a
-    /// head, chunks of `x`, chunks of the table, bytes of half a head.
+    /// head, the address of `x`, chunks of the table, bytes of half a head.
     pub const ROPE: u32 = 4;
     /// Attention of a group of heads of `q` to the rows of `k` and `v` they
-    /// share: heads, vectors of 64 lanes per head, chunks of `q`, chunks of
-    /// `k` and of `v`, rows per chunk, vectors of 16 scores per head, scores
-    /// past the last row, bytes of a head's scores, the scale (bits of an
-    /// `f32`), bytes of a row, vectors of 16 lanes of `q`. Rows of `k` and
-    /// `v` come in whole chunks: those past the last get a weight of about
-    /// zero.
+    /// share: heads, vectors of 64 lanes per head, the address of `q`,
+    /// chunks of `k` and of `v`, rows per chunk, vectors of 16 scores per
+    /// head, scores past the last row, bytes of a head's scores, the scale
+    /// (bits of an `f32`), bytes of a row, vectors of 16 lanes of `q`. Rows
+    /// of `k` and `v` come in whole chunks: those past the last get a weight
+    /// of about zero.
     pub const ATTENTION: u32 = 5;
+    /// Values from the stream as they are: chunks.
+    pub const LOAD: u32 = 6;
 }
 
 /// Blocks of `int8` rows whose scales fill a chunk.
@@ -109,15 +122,16 @@ pub const COMMAND_WORDS: usize = 16;
 pub fn input_bytes(command: &[u32]) -> usize {
     let word = |i: usize| command[i] as usize;
     let chunks = match command[0] {
+        command::NOP | command::MAP => 0,
         command::MATRIX_VECTOR => {
             let blocks = word(10) * word(11);
             let scales = word(12) * blocks.div_ceil(SCALED_BLOCKS);
-            word(3) + word(4) + word(9) + blocks * word(1) + scales
+            word(4) + blocks * word(1) + scales
         }
-        command::MAP => (word(2) + 1) * word(3),
-        command::RMS_NORM => word(1) + word(2),
-        command::ROPE => word(3) + word(4),
-        command::ATTENTION => word(3) + 2 * word(4),
+        command::RMS_NORM => word(2),
+        command::ROPE => word(4),
+        command::ATTENTION => 2 * word(4),
+        command::LOAD => word(1),
         other => panic!("No command {other}"),
     };
     chunks * CHUNK_BYTES
@@ -186,6 +200,13 @@ fn local(address: u32) -> u32 {
     CORE_LOCAL_MEMORY + address
 }
 
+/// The address in core memory of byte `offset` of input buffer `index`, for
+/// commands.
+pub fn input_address(index: usize, offset: usize) -> u32 {
+    assert!(offset < MAX_INPUT * 4);
+    local(memory::IN[index]) + offset as u32
+}
+
 pub fn program() -> Core {
     let mut a = Assembler::default();
     a.emit(mova(MINUS_ONE, -1));
@@ -210,25 +231,34 @@ pub fn program() -> Core {
         }
     });
     a.emit(lda(kernel, COMMAND_POINTER, 0));
+    for _ in memory::IN {
+        a.emit(acquire(lock(lock::IN_FULL), MINUS_ONE));
+    }
     type Kernel = fn(&mut Assembler);
-    let kernels: [(u32, Kernel); 5] = [
+    let kernels: [(u32, Kernel); 6] = [
         (command::MATRIX_VECTOR, matrix_vector),
         (command::MAP, map),
         (command::RMS_NORM, rms_norm),
         (command::ROPE, rope),
         (command::ATTENTION, attention),
+        (command::LOAD, load_values),
     ];
-    let labels: Vec<_> = kernels.iter().map(|_| a.label()).collect();
+    let (labels, finish): (Vec<_>, _) = (kernels.iter().map(|_| a.label()).collect(), a.label());
     for (&(id, _), &label) in kernels.iter().zip(&labels) {
         a.emit(add_imm(test, kernel, -(id as i32)));
         a.emit(jz(test, label));
     }
-    a.emit(jump(top));
+    a.emit(jump(finish));
     for (&(_, kernel), &label) in kernels.iter().zip(&labels) {
         a.bind(label);
         kernel(&mut a);
-        a.emit(jump(top));
+        a.emit(jump(finish));
     }
+    a.bind(finish);
+    for _ in memory::IN {
+        a.emit(release(lock(lock::IN_FREE), ONE));
+    }
+    a.emit(jump(top));
 
     let routines = [(); ROUTINES].map(|_| a.label());
     let label = |r: Routine| routines[r as usize];
@@ -357,54 +387,55 @@ fn param(a: &mut Assembler, d: Reg, index: i32) {
     a.emit(lda(d, COMMAND_POINTER, 4 * index));
 }
 
-/// `y = f(a, b)`, 16 lanes at a time: `a` from a copy, `b` as it comes.
+/// `y = f(a, b)`, 16 lanes at a time.
 fn map(a: &mut Assembler) {
-    let (chunks, binary, count) = (R(6), R(8), R(7));
-    let (routine, first, input, y) = (P(0), P(1), P(2), P(5));
-    a.emit(lda(binary, COMMAND_POINTER, 8));
-    a.emit(lda(chunks, COMMAND_POINTER, 12));
-    let unary = a.label();
-    a.emit(jz(binary, unary));
-    copy_input(a, chunks, memory::SCRATCH);
-    a.bind(unary);
+    let count = R(7);
+    let (routine, first, second, y) = (P(0), P(1), P(2), P(5));
     a.emit(lda(routine, COMMAND_POINTER, 4));
+    a.emit(lda(first, COMMAND_POINTER, 8));
+    a.emit(lda(second, COMMAND_POINTER, 16));
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
-    a.emit(movxm(first, local(memory::SCRATCH)));
     a.emit(movxm(y, local(memory::Y)));
-    each_chunk(a, chunks, input, |a| {
-        a.emit(mova(count, (CHUNK_BYTES / 64) as i32));
-        repeat(a, count, |a| {
-            load(a, A, first);
-            load(a, B, input);
-            a.emit(call(routine));
-            store(a, D, y);
-        });
+    param(a, count, 3);
+    repeat(a, count, |a| {
+        load(a, A, first);
+        load(a, B, second);
+        a.emit(call(routine));
+        store(a, D, y);
     });
     a.emit(release(lock(lock::Y_FULL), ONE));
 }
 
-/// `x / sqrt(mean(x^2) + eps) * w`, for one row, into `memory::SCRATCH`.
-fn rms_norm(a: &mut Assembler) {
-    let (chunks, weight_chunks, vectors) = (R(6), R(8), R(9));
-    a.emit(lda(chunks, COMMAND_POINTER, 4));
-    a.emit(lda(weight_chunks, COMMAND_POINTER, 8));
-    a.emit(lda(vectors, COMMAND_POINTER, 12));
+/// See [`command::LOAD`].
+fn load_values(a: &mut Assembler) {
+    let chunks = R(6);
+    param(a, chunks, 1);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
-    normalize(a, chunks, weight_chunks, vectors, 16);
+    copy_input(a, chunks, memory::Y);
     a.emit(release(lock(lock::Y_FULL), ONE));
 }
 
-/// Takes `x` from the input to `memory::SCRATCH`, divided by its root mean
-/// square and scaled by `w` from the input. The scale and `eps / 2` are the
-/// command words from byte `scale`.
-fn normalize(a: &mut Assembler, chunks: Reg, weight_chunks: Reg, vectors: Reg, scale: i32) {
+/// `x / sqrt(mean(x^2) + eps) * w`, for one row, into `memory::Y`.
+fn rms_norm(a: &mut Assembler) {
+    let (weight_chunks, vectors, x) = (R(8), R(9), R(6));
+    param(a, x, 1);
+    param(a, weight_chunks, 2);
+    param(a, vectors, 3);
+    a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
+    normalize(a, [x, weight_chunks, vectors], 16, memory::Y);
+    a.emit(release(lock(lock::Y_FULL), ONE));
+}
+
+/// `x` at the address in `x`, divided by its root mean square and scaled by
+/// `w` from the input, to `output`. The scale and `eps / 2` are the command
+/// words from byte `scale`.
+fn normalize(a: &mut Assembler, [at, weight_chunks, vectors]: [Reg; 3], scale: i32, output: u32) {
     let (scalar, odd, count) = (R(10), R(11), R(12));
     let (first, input, y) = (P(1), P(2), P(5));
-    copy_input(a, chunks, memory::SCRATCH);
     let (x, sum, t, u) = (Bm(0), Bm(1), Bm(2), Bm(3));
     let (left, right) = (Left([X(0), X(1), X(2)]), Right([X(3), X(4)]));
     a.emit(vmul(sum, ZEROS, ZEROS, MODE_BF16));
-    a.emit(movxm(first, local(memory::SCRATCH)));
+    a.emit(mov(first, at));
     repeat(a, vectors, |a| {
         load(a, x, first);
         math::square(a, ENV, sum, Some(sum), x);
@@ -427,10 +458,10 @@ fn normalize(a: &mut Assembler, chunks: Reg, weight_chunks: Reg, vectors: Reg, s
     math::product(a, ENV, sum, Some(u), left, right);
     math::reciprocal_sqrt(a, ENV, t, sum, [scalar, odd]);
     math::split_right(a, ENV, t, right);
-    // x / sqrt(..) * w, in place, the weights coming 32 vectors a chunk.
+    // x / sqrt(..) * w, the weights coming 32 vectors a chunk.
     let (pair, single) = (X(8), X(9));
-    a.emit(movxm(first, local(memory::SCRATCH)));
-    a.emit(movxm(y, local(memory::SCRATCH)));
+    a.emit(mov(first, at));
+    a.emit(movxm(y, local(output)));
     each_chunk(a, weight_chunks, input, |a| {
         a.emit(mova(count, (CHUNK_BYTES / 32) as i32));
         repeat(a, count, |a| {
@@ -450,23 +481,15 @@ fn normalize(a: &mut Assembler, chunks: Reg, weight_chunks: Reg, vectors: Reg, s
 
 /// See [`command::MATRIX_VECTOR`].
 fn matrix_vector(a: &mut Assembler) {
-    // `x`, normalized or not.
-    let (chunks, weight_chunks, vectors) = (R(6), R(8), R(9));
-    param(a, chunks, 3);
+    // `x`, normalized in place or not.
+    let (x, weight_chunks, vectors) = (R(6), R(8), R(9));
     param(a, weight_chunks, 4);
     param(a, vectors, 2);
-    let (plain, ready) = (a.label(), a.label());
-    a.emit(jz(weight_chunks, plain));
-    normalize(a, chunks, weight_chunks, vectors, 20);
-    a.emit(jump(ready));
-    a.bind(plain);
-    copy_input(a, chunks, memory::SCRATCH);
+    let ready = a.label();
+    a.emit(jz(weight_chunks, ready));
+    a.emit(movxm(x, local(memory::IN[0])));
+    normalize(a, [x, weight_chunks, vectors], 20, memory::IN[0]);
     a.bind(ready);
-    let residual = a.label();
-    param(a, chunks, 9);
-    a.emit(jz(chunks, residual));
-    copy_input(a, chunks, memory::RESIDUAL);
-    a.bind(residual);
 
     split(a);
 
@@ -477,7 +500,7 @@ fn matrix_vector(a: &mut Assembler) {
     let scales = [R(28), R(29)];
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     a.emit(movxm(y, local(memory::Y)));
-    a.emit(movxm(r, local(memory::RESIDUAL)));
+    a.emit(lda(r, COMMAND_POINTER, 36));
     a.emit(mova(scales[0], 0));
     param(a, units, 10);
     repeat(a, units, |a| {
@@ -509,12 +532,12 @@ fn matrix_vector(a: &mut Assembler) {
     a.emit(release(lock(lock::Y_FULL), ONE));
 }
 
-/// Splits `x` at `SCRATCH` into `bf16` parts at `X`, 8 columns at a time:
+/// Splits `x` at `IN[0]` into `bf16` parts at `X`, 8 columns at a time:
 /// their high parts, then their low ones. `OFFSET` = `INT8_OFFSET` times
 /// the sum of the parts.
 fn split(a: &mut Assembler) {
     let (x, parts, vectors, zip) = (P(1), P(2), R(9), R(10));
-    a.emit(movxm(x, local(memory::SCRATCH)));
+    a.emit(movxm(x, local(memory::IN[0])));
     a.emit(movxm(parts, local(memory::X)));
     a.emit(mova(zip, shuffle::ZIP_128_LOW));
     param(a, vectors, 2);
@@ -660,8 +683,6 @@ fn int8_block(a: &mut Assembler, chunks: Reg, [x, w]: [Reg; 2], scales: [Reg; 2]
 /// See [`command::ROPE`].
 fn rope(a: &mut Assembler) {
     let (chunks, half, scalar, heads, vectors) = (R(6), R(8), R(9), R(10), R(11));
-    param(a, chunks, 3);
-    copy_input(a, chunks, memory::SCRATCH);
     param(a, chunks, 4);
     copy_input(a, chunks, memory::X);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
@@ -673,7 +694,7 @@ fn rope(a: &mut Assembler) {
         a.emit(add(scalar, scalar, half));
         a.emit(mov(d, scalar));
     };
-    a.emit(movxm(x1, local(memory::SCRATCH)));
+    a.emit(lda(x1, COMMAND_POINTER, 12));
     a.emit(movxm(y1, local(memory::Y)));
     param(a, heads, 1);
     repeat(a, heads, |a| {
@@ -714,8 +735,6 @@ fn attention(a: &mut Assembler) {
     let (shift, scalar, blocks, mask, row_scores, temp, row_bytes) =
         (R(13), R(14), R(15), R(16), R(18), R(19), R(22));
     let (q, k, right, out) = (P(1), P(0), P(5), P(5));
-    param(a, chunks, 3);
-    copy_input(a, chunks, memory::SCRATCH);
     param(a, stride, 8);
     param(a, row_bytes, 10);
 
@@ -724,7 +743,7 @@ fn attention(a: &mut Assembler) {
     param(a, scalar, 9);
     a.emit(vbcst32(X(10), scalar));
     a.emit(vmov_x(scale, X(10)));
-    a.emit(movxm(q, local(memory::SCRATCH)));
+    a.emit(lda(q, COMMAND_POINTER, 12));
     a.emit(movxm(right, local(memory::X)));
     param(a, heads, 11);
     repeat(a, heads, |a| {
