@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
-use npu::{Bf16, DType, Graph, Session, TensorType};
+use npu::{Bf16, DType, Graph, Session, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -111,7 +111,7 @@ fn refusals() {
     let x = g.input("x", TensorType::f32(&[1, 4096]));
     let w = g.parameter("w", TensorType::new(&[64, 4096], DType::BF16));
     let y = g.matmul_bt(x, w);
-    let z = g.silu(y);
+    let z = g.unary(Unary::Silu, y);
     let x = g.input("tokens", TensorType::f32(&[5, 576]));
     let w = g.parameter("v", TensorType::new(&[64, 576], DType::BF16));
     let v = g.matmul_bt(x, w);
@@ -184,7 +184,7 @@ fn silu() {
     for count in [16, 1536] {
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[1, count]));
-        let y = g.silu(x);
+        let y = g.unary(Unary::Silu, x);
         g.set_outputs(&[y]);
         compare(g, 0, 1e-6);
     }
@@ -210,7 +210,7 @@ fn ranges() {
     let mut g = Graph::new();
     let x = g.input("x", TensorType::f32(&[1, count]));
     let w = g.parameter("w", TensorType::new(&[count], DType::BF16));
-    let silu = g.silu(x);
+    let silu = g.unary(Unary::Silu, x);
     let norm = g.rms_norm(x, w, 1e-5);
     g.set_outputs(&[silu, norm]);
     let Some(mut npu) = on_npu(g.clone()) else {
@@ -279,7 +279,7 @@ fn results_apart() {
 fn long_lived() {
     let mut g = Graph::new();
     let x = g.input("x", TensorType::f32(&[1, 64]));
-    let values: Vec<_> = (0..80).map(|_| g.silu(x)).collect();
+    let values: Vec<_> = (0..80).map(|_| g.unary(Unary::Silu, x)).collect();
     let sum = (values[1..].iter()).fold(values[0], |sum, &value| g.add(sum, value));
     g.set_outputs(&[sum]);
     compare(g, 0, 1e-4);
@@ -315,7 +315,7 @@ fn fused() {
         let [wg, wu] = ["gate", "up"].map(|n| matrix(&mut g, n, 1536, 576));
         let gate = g.matmul_bt(h, wg);
         let up = g.matmul_bt(h, wu);
-        let gate = g.silu(gate);
+        let gate = g.unary(Unary::Silu, gate);
         let m = g.mul(gate, up);
         let wd = matrix(&mut g, "down", 576, 1536);
         let down = g.matmul_bt(m, wd);
@@ -360,7 +360,7 @@ fn attention() {
     let caches = ["k_cache", "v_cache"].map(|name| g.state(name, TensorType::f32(&[64, 3, 64])));
     let k = g.write(caches[0], k, pos);
     let v = g.write(caches[1], v, pos);
-    let a = g.attention(q, k, v, pos);
+    let a = g.attention(q, k, v, Some(pos));
     let a = g.reshape(a, &[1, 576]);
     let wo = matrix(&mut g, "o", 576);
     let o = g.matmul_bt(a, wo);
@@ -382,7 +382,7 @@ fn attention_alone() {
         let cache = g.state(&format!("{name}_cache"), TensorType::f32(&[64, 3, 64]));
         g.write(cache, x, pos)
     });
-    let a = g.attention(q, k, v, pos);
+    let a = g.attention(q, k, v, Some(pos));
     g.set_outputs(&[a]);
     let positions: Vec<u32> = (0..20).chain([40, 63]).collect();
     compare_at(g, 0, 1e-6, &positions);

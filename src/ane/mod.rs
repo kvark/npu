@@ -25,7 +25,7 @@ use std::{
 
 use crate::{
     Bf16, Device, NotSupportedError,
-    ir::{DType, Graph, NodeId, Op},
+    ir::{DType, Graph, NodeId, Op, Unary},
     session::Step,
 };
 use lower::{MASKED, MAX_WIDTH, Segment, Source, root, split};
@@ -114,15 +114,18 @@ fn supported(graph: &Graph, id: NodeId, absorbed: &[bool]) -> bool {
     let node = graph.node(id);
     let i = &node.inputs;
     match node.op {
-        Op::MatMul { .. } => value(i[0]) && (parameter(i[1]) || value(i[1]) && fits(graph, id)),
+        Op::MatMul { .. } => {
+            let plain = shape(id).len() == 2;
+            plain && value(i[0]) && (parameter(i[1]) || value(i[1]) && fits(graph, id))
+        }
         Op::Add | Op::Mul => {
             let operand = |id| value(id) || parameter(id);
             operand(i[0]) && operand(i[1]) && (value(i[0]) || value(i[1]))
         }
-        Op::Silu => value(i[0]),
+        Op::Unary(Unary::Silu) => value(i[0]),
         Op::RmsNorm { .. } => value(i[0]) && parameter(i[1]),
         Op::Rope { .. } => value(i[0]) && shape(id)[2] % 2 == 0,
-        Op::Attention => {
+        Op::Attention { causal: true } => {
             let fresh = absorbed[i[1] as usize];
             let rows = shape(i[1])[0] + if fresh { shape(i[0])[0] } else { 0 };
             value(i[0])
@@ -167,7 +170,7 @@ fn plan(graph: &Graph) -> (Vec<Step>, Vec<Segment>) {
                 && users[id].iter().all(|&user| {
                     let attention = graph.node(user);
                     let i = &attention.inputs;
-                    attention.op == Op::Attention
+                    attention.op == (Op::Attention { causal: true })
                         && i[0] != id as NodeId
                         && (i[1] == id as NodeId || i[2] == id as NodeId)
                         && root(i[3]) == root(pos)
@@ -382,10 +385,10 @@ impl Backend {
             Op::MatMul { .. }
             | Op::Add
             | Op::Mul
-            | Op::Silu
+            | Op::Unary(Unary::Silu)
             | Op::RmsNorm { .. }
             | Op::Rope { .. }
-            | Op::Attention => "shapes or types the Neural Engine does not take",
+            | Op::Attention { causal: true } => "shapes or types the Neural Engine does not take",
             Op::Write => "a write no attention on the Neural Engine takes in",
             _ => "no Neural Engine operation",
         };

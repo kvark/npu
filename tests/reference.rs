@@ -1,6 +1,6 @@
 //! Semantics of the IR operations, as computed by the CPU reference.
 
-use npu::{Bf16, DType, Graph, Session, TensorType};
+use npu::{Bf16, DType, Graph, Reduce, Session, TensorType, Unary};
 
 #[test]
 fn matmul_bf16_weights() {
@@ -42,7 +42,7 @@ fn attention_over_state() {
     let cache = g.write(cache, x, pos);
     // Equal keys give a plain average of the values seen so far.
     let zero = g.input("zero", TensorType::f32(&[1, 1, 2]));
-    let y = g.attention(zero, cache, cache, pos);
+    let y = g.attention(zero, cache, cache, Some(pos));
     g.set_outputs(&[y]);
     let mut s = Session::new_cpu(g);
     s.set("zero", &[0.0f32; 2]);
@@ -75,4 +75,104 @@ fn constant_broadcast_permute() {
         .flat_map(|a| (0..2).flat_map(move |b| (0..3).map(move |c| (b * 12 + c * 4 + a) as f32)))
         .collect();
     assert_eq!(s.output::<f32>(1), want);
+}
+
+/// Functions of each value, and of each row.
+#[test]
+fn functions_and_rows() {
+    let mut g = Graph::new();
+    let x = g.constant(&[2, 3], &[-1.0f32, 0.0, 2.0, 3.0, -4.0, 0.5]);
+    let relu = g.unary(Unary::Relu, x);
+    let affine = g.affine(x, 2.0, 1.0);
+    let sum = g.reduce(Reduce::Sum, x);
+    let max = g.reduce(Reduce::Max, x);
+    let (ones, zeros) = (
+        g.constant(&[3], &[1.0f32; 3]),
+        g.constant(&[3], &[0.0f32; 3]),
+    );
+    let norm = g.layer_norm(x, ones, zeros, 0.0);
+    let y = g.constant(&[5], &[0.1f32, 0.5, 1.0, -2.0, 1.0]);
+    let erf = g.unary(Unary::Erf, y);
+    let gelu = g.unary(Unary::Gelu, y);
+    g.set_outputs(&[relu, affine, sum, max, norm, erf, gelu]);
+    let mut s = Session::new_cpu(g);
+    s.run();
+    assert_eq!(s.output::<f32>(0), [0.0, 0.0, 2.0, 3.0, 0.0, 0.5]);
+    assert_eq!(s.output::<f32>(1), [-1.0, 1.0, 5.0, 7.0, -7.0, 2.0]);
+    assert_eq!(s.output::<f32>(2), [1.0, -0.5]);
+    assert_eq!(s.output::<f32>(3), [2.0, 3.0]);
+    // Rows of mean 0 and variance 1.
+    for row in s.output::<f32>(4).chunks(3) {
+        let mean = row.iter().sum::<f32>() / 3.0;
+        let variance = row.iter().map(|v| v * v).sum::<f32>() / 3.0;
+        assert!(
+            mean.abs() < 1e-6 && (variance - 1.0).abs() < 1e-6,
+            "{row:?}"
+        );
+    }
+    // Erf of the first four, GELU of the last.
+    let want = [
+        0.112462916,
+        0.520499878,
+        0.842700793,
+        -0.995322265,
+        0.841344746,
+    ];
+    let got = s.output::<f32>(5)[..4]
+        .iter()
+        .chain(&s.output::<f32>(6)[4..]);
+    for (&got, want) in got.zip(want) {
+        let error = (got as f64 - want).abs();
+        assert!(error <= 3e-7 * want.abs(), "{got} for {want}");
+    }
+}
+
+/// Windows of convolutions and pooling, with padding and groups.
+#[test]
+fn convolution_and_pooling() {
+    let mut g = Graph::new();
+    // A channel of 0..9, and one of ones.
+    let values: Vec<f32> = (0..9).map(|v| v as f32).chain([1.0; 9]).collect();
+    let x = g.constant(&[1, 2, 3, 3], &values);
+    let w = g.constant(&[1, 2, 2, 2], &[1.0f32; 8]);
+    let sums = g.conv(x, w, [1, 1], [0, 0], 1);
+    let w = g.constant(&[2, 1, 1, 1], &[2.0f32, 3.0]);
+    let centers = g.conv(x, w, [2, 2], [1, 1], 2);
+    let max = g.max_pool(x, [2, 2], [2, 2], [1, 1]);
+    g.set_outputs(&[sums, centers, max]);
+    let mut s = Session::new_cpu(g);
+    s.run();
+    assert_eq!(s.output::<f32>(0), [12.0, 16.0, 24.0, 28.0]);
+    let center = |v| [0.0, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, 0.0];
+    assert_eq!(s.output::<f32>(1), [center(8.0), center(3.0)].concat());
+    assert_eq!(s.output::<f32>(2), [0.0, 2.0, 6.0, 8.0, 1.0, 1.0, 1.0, 1.0]);
+}
+
+/// Joins, parts, products in batches, and attention to every row.
+#[test]
+fn concat_slice_batches_attention() {
+    let mut g = Graph::new();
+    let a = g.constant(&[2, 1, 2], &[1.0f32, 2.0, 3.0, 4.0]);
+    let values: Vec<f32> = (5..13).map(|v| v as f32).collect();
+    let b = g.constant(&[2, 2, 2], &values);
+    let joined = g.concat(&[a, b], 1);
+    let part = g.slice(joined, 1, 1, 2);
+    let products = g.matmul_bt(a, b);
+    // Equal keys give a plain average of the values each query sees.
+    let q = g.constant(&[2, 1, 2], &[0.0f32; 4]);
+    let kv = g.constant(&[3, 1, 2], &[1.0f32, 2.0, 3.0, 6.0, 5.0, 10.0]);
+    let full = g.attention(q, kv, kv, None);
+    let pos = g.constant(&[1], &[0u32]);
+    let causal = g.attention(q, kv, kv, Some(pos));
+    g.set_outputs(&[joined, part, products, full, causal]);
+    let mut s = Session::new_cpu(g);
+    s.run();
+    let want = [
+        1.0, 2.0, 5.0, 6.0, 7.0, 8.0, 3.0, 4.0, 9.0, 10.0, 11.0, 12.0,
+    ];
+    assert_eq!(s.output::<f32>(0), want);
+    assert_eq!(s.output::<f32>(1), values);
+    assert_eq!(s.output::<f32>(2), [17.0, 23.0, 67.0, 81.0]);
+    assert_eq!(s.output::<f32>(3), [3.0, 6.0, 3.0, 6.0]);
+    assert_eq!(s.output::<f32>(4), [1.0, 2.0, 2.0, 4.0]);
 }

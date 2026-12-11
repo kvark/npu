@@ -3,7 +3,10 @@
 Runs neural networks on NPUs: AMD XDNA (Ryzen AI) without a vendor runtime or
 compiler, and the Apple Neural Engine without Core ML.
 
-Models are graphs of tensor operations in a small public [IR](src/ir.rs). A
+Models are graphs of tensor operations in a small public [IR](src/ir.rs):
+products and convolutions, norms, rope and attention, functions of each value,
+reductions of rows, and moves of data. Each is an operation of OpenVINO and of
+Apple's MIL, or a few of them, and the CPU defines what it computes. A
 `Session` lowers a graph for the device it finds at run time. On XDNA, the
 machine code of the cores, the array setup and every data transfer are
 generated in Rust, when the session is made; on the Neural Engine, programs
@@ -16,7 +19,7 @@ let mut g = Graph::new();
 let x = g.input("x", TensorType::f32(&[1, 576]));
 let w = g.parameter("w", TensorType::new(&[1536, 576], DType::BF16));
 let y = g.matmul_bt(x, w);
-let y = g.silu(y);
+let y = g.unary(Unary::Silu, y);
 g.set_outputs(&[y]);
 
 let mut session = Session::new(g); // on the NPU if there is one

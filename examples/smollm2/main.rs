@@ -11,7 +11,7 @@ mod tokenizer;
 
 use std::{io::Write as _, path::Path, time::Instant};
 
-use npu::{Bf16, DType, Graph, Op, Session, TensorType};
+use npu::{Bf16, DType, Graph, Op, Session, TensorType, Unary};
 use serde_json::Value;
 
 /// Longest sequence the KV cache holds.
@@ -85,7 +85,7 @@ fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
         let v_cache = g.state(&format!("{p}v_cache"), cache_ty);
         let k = g.write(k_cache, k, pos);
         let v = g.write(v_cache, v, pos);
-        let a = g.attention(q, k, v, pos);
+        let a = g.attention(q, k, v, Some(pos));
         let a = g.reshape(a, &[tokens, c.hidden]);
         let o = linear(&mut g, a, "self_attn.o_proj", c.hidden, c.hidden);
         x = g.add(x, o);
@@ -98,7 +98,7 @@ fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
         let h = g.rms_norm(x, norm_weight, c.eps);
         let gate = linear(&mut g, h, "mlp.gate_proj", c.intermediate, c.hidden);
         let up = linear(&mut g, h, "mlp.up_proj", c.intermediate, c.hidden);
-        let gate = g.silu(gate);
+        let gate = g.unary(Unary::Silu, gate);
         let h = g.mul(gate, up);
         let down = linear(&mut g, h, "mlp.down_proj", c.hidden, c.intermediate);
         x = g.add(x, down);

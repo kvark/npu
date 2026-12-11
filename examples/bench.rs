@@ -6,7 +6,7 @@
 use npu::{
     Bf16,
     DType::{self, BF16, Q8},
-    Graph, NodeId, Session, TensorType,
+    Graph, NodeId, Session, TensorType, Unary,
 };
 
 const CHAIN: usize = 21;
@@ -60,7 +60,11 @@ fn main() {
     let filter = std::env::args().nth(1).unwrap_or_default();
     let cases: [(&str, usize, Build); 8] = [
         ("add 576", 576, Box::new(|g, y, _| g.add(y, y))),
-        ("silu 1536", 1536, Box::new(|g, y, _| g.silu(y))),
+        (
+            "silu 1536",
+            1536,
+            Box::new(|g, y, _| g.unary(Unary::Silu, y)),
+        ),
         ("mul 1536", 1536, Box::new(|g, y, _| g.mul(y, y))),
         (
             "rms norm 576",

@@ -5,7 +5,7 @@
 
 #![cfg(target_os = "macos")]
 
-use npu::{Bf16, DType, Graph, Session, TensorType};
+use npu::{Bf16, DType, Graph, Session, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -189,7 +189,7 @@ fn silu() {
     for count in [16, 1536] {
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[1, count]));
-        let y = g.silu(x);
+        let y = g.unary(Unary::Silu, x);
         g.set_outputs(&[y]);
         compare(g, 0, 2e-3);
     }
@@ -201,7 +201,7 @@ fn silu_ranges() {
     let count = 4096;
     let mut g = Graph::new();
     let x = g.input("x", TensorType::f32(&[1, count]));
-    let y = g.silu(x);
+    let y = g.unary(Unary::Silu, x);
     g.set_outputs(&[y]);
     let Some(mut npu) = on_npu(g.clone()) else {
         return;
@@ -303,7 +303,7 @@ fn fused() {
         let [wg, wu] = ["gate", "up"].map(|n| matrix(&mut g, n, 1536, 576));
         let gate = g.matmul_bt(h, wg);
         let up = g.matmul_bt(h, wu);
-        let gate = g.silu(gate);
+        let gate = g.unary(Unary::Silu, gate);
         let m = g.mul(gate, up);
         let wd = matrix(&mut g, "down", 576, 1536);
         let down = g.matmul_bt(m, wd);
@@ -349,7 +349,7 @@ fn attention() {
             ["k_cache", "v_cache"].map(|name| g.state(name, TensorType::f32(&[64, 3, 64])));
         let k = g.write(caches[0], k, pos);
         let v = g.write(caches[1], v, pos);
-        let a = g.attention(q, k, v, pos);
+        let a = g.attention(q, k, v, Some(pos));
         let a = g.reshape(a, &[tokens, 576]);
         let wo = matrix(&mut g, "o", 576);
         let o = g.matmul_bt(a, wo);
@@ -372,7 +372,7 @@ fn attention_alone() {
         let cache = g.state(&format!("{name}_cache"), TensorType::f32(&[64, 3, 64]));
         g.write(cache, x, pos)
     });
-    let a = g.attention(q, k, v, pos);
+    let a = g.attention(q, k, v, Some(pos));
     g.set_outputs(&[a]);
     let positions: Vec<u32> = (0..20).chain([40, 63]).collect();
     compare_at(g, 0, 5e-3, &positions);
@@ -390,7 +390,7 @@ fn attention_over_written_state() {
         let cache = g.state(&format!("{name}_cache"), TensorType::f32(&[16, 3, 64]));
         g.write(cache, x, pos)
     });
-    let a = g.attention(q, k, v, pos);
+    let a = g.attention(q, k, v, Some(pos));
     g.set_outputs(&[a, k]);
     let positions: Vec<u32> = (0..6).collect();
     compare_at(g, 2, 5e-3, &positions);
@@ -407,7 +407,7 @@ fn states() {
         let cache = g.state(&format!("{name}_cache"), TensorType::f32(&[8, 1, 64]));
         g.write(cache, x, pos)
     });
-    let a = g.attention(q, k, v, pos);
+    let a = g.attention(q, k, v, Some(pos));
     g.set_outputs(&[a]);
     let Some(mut npu) = on_npu(g.clone()) else {
         return;
