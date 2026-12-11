@@ -194,12 +194,17 @@ impl Assembler {
             }
             Kind::Done => self.floor = cycle + 1,
             Kind::Jump(label) => {
-                self.jumps.push((cycle, label));
+                self.jumps.extend(label.map(|label| (cycle, label)));
                 self.bundles
                     .resize(cycle + 1 + DELAY_SLOTS, Bundle::default());
                 self.floor = self.bundles.len();
             }
         }
+    }
+
+    /// The byte address of a bound label.
+    pub fn address(&self, label: Label) -> u32 {
+        self.labels[label.0].expect("Unbound label") as u32 * 16
     }
 
     /// Machine code, for program memory at address 0.
@@ -209,7 +214,8 @@ impl Assembler {
             let lng = self.bundles[cycle].lng.as_mut().unwrap();
             *lng = set_target(*lng, target);
         }
-        assert!(self.bundles.len() <= MAX_BUNDLES, "Code is too big");
+        let size = self.bundles.len();
+        assert!(size <= MAX_BUNDLES, "Code is too big: {size} bundles");
         self.bundles.iter().flat_map(Bundle::encode).collect()
     }
 }

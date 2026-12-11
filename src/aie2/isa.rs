@@ -80,8 +80,8 @@ pub enum Kind {
     Lock,
     /// Halts the core.
     Done,
-    /// Jumps to a label, after five delay slots.
-    Jump(super::Label),
+    /// Jumps after five delay slots: to a label, or where a register says.
+    Jump(Option<super::Label>),
 }
 
 /// Register file ports that instructions of different slots compete for.
@@ -404,6 +404,80 @@ pub fn vbcst16(d: Reg, s: Reg) -> Inst {
         .uses(&[s], 1)
         .port(port::W_WM, 1, 1)
 }
+/// 16 lanes of a 32-bit scalar.
+pub fn vbcst32(d: Reg, s: Reg) -> Inst {
+    let bits = field(x(d), 4, 18) | 0b100 << 15 | field(r(s), 5, 10) | 0b0000111101;
+    Inst::new(Slot::Mv, bits)
+        .def(d, 2)
+        .uses(&[s], 1)
+        .port(port::W_WM, 1, 1)
+}
+/// Between 512-bit registers, vector or accumulator, bit for bit.
+pub fn vmov_x(d: Reg, s: Reg) -> Inst {
+    let (dst, write) = match d {
+        Bm(n) => ((n as i64) << 1 | 1, port::CM_WM),
+        X(n) => ((n as i64) << 2, port::W_WM),
+        _ => panic!("{d:?} is not a 512-bit register"),
+    };
+    let src = match s {
+        Bm(n) => (n as i64) << 4,
+        X(n) => 0b11000 << 4 | n as i64,
+        _ => panic!("{s:?} is not a 512-bit register"),
+    };
+    let bits = field(dst, 6, 16) | field(src, 9, 6) | 0b110110;
+    let inst = Inst::new(Slot::Mv, bits).def(d, 2).uses(&[s], 1);
+    match s {
+        Bm(_) => inst.port(port::CM_RM, 0, 1).port(write, 1, 1),
+        _ => inst.port(write, 1, 1),
+    }
+}
+
+/// An operation on 16 lanes of 32 bits, in the move slot.
+fn lanes32(op: u64, d: Reg, a: Reg, b: Reg) -> Inst {
+    let bits = field(x(d), 4, 18) | op << 10 | field(x(a), 4, 6) | field(x(b), 4, 2) | 0b10;
+    Inst::new(Slot::Mv, bits)
+        .def(d, 2)
+        .uses(&[a, b], 1)
+        .port(port::W_WM, 1, 1)
+}
+/// `d = a - b`, as integers.
+pub fn vsub32(d: Reg, a: Reg, b: Reg) -> Inst {
+    lanes32(0b00000010, d, a, b)
+}
+/// `d = min(a, b)`, as signed integers or, unless `signed`, unsigned ones.
+/// `mask` gets a bit per lane: whether `a >= b`. It must be `R(16..24)`.
+pub fn vmin(d: Reg, mask: Reg, a: Reg, b: Reg, signed: bool) -> Inst {
+    let code = r(mask) - 16;
+    assert!((0..8).contains(&code), "{mask:?} cannot take a mask");
+    let op = field(code, 3, 5) | 0b10000 | signed as u64;
+    lanes32(op, d, a, b).def(mask, 2).port(port::RS_WM, 1, 1)
+}
+/// Rearranges the 1024 bits of `a` and `b` as the shuffle mode in `mode`
+/// says, see [`shuffle`].
+pub fn vshuffle(d: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
+    let bits = field(x(d) << 1, 5, 17) | field(r(mode), 5, 10);
+    let bits = bits | field(x(a), 4, 6) | field(x(b), 4, 2) | 0b11;
+    Inst::new(Slot::Mv, bits)
+        .def(d, 2)
+        .uses(&[a, b, mode], 1)
+        .port(port::W_WM, 1, 1)
+}
+/// Bytes `shift..shift + 64` of `a` followed by `b`.
+pub fn vshift(d: Reg, a: Reg, b: Reg, shift: Reg) -> Inst {
+    let bits = field(x(d), 4, 18) | 0b010 << 15 | field(r(shift), 5, 10);
+    let bits = bits | field(x(a), 4, 6) | field(x(b), 4, 2) | 0b11;
+    Inst::new(Slot::Mv, bits)
+        .def(d, 2)
+        .uses(&[a, b, shift], 1)
+        .port(port::W_WM, 1, 1)
+}
+
+/// Shuffle modes.
+pub mod shuffle {
+    /// The low 16 bits of every 32: even 16-bit lanes of `a`, then of `b`.
+    pub const EVEN_16: i32 = 2;
+}
+
 /// Between 256-bit registers.
 pub fn vmov(d: Reg, s: Reg) -> Inst {
     let ((dg, dn), (sg, sn)) = (half_group(d), half_group(s));
@@ -446,6 +520,12 @@ pub fn vmac(d: Reg, acc: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
     inst.uses(&[acc], 3)
         .port(port::R_RV, 0, 1)
         .port(port::CM_WA, 5, 1)
+}
+/// `d = acc - a * b`.
+pub fn vmsc(d: Reg, acc: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
+    let mut inst = vmac(d, acc, a, b, mode);
+    inst.bits ^= 0b100;
+    inst
 }
 /// `d = a * b`.
 pub fn vmul(d: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
@@ -491,21 +571,33 @@ pub fn done() -> Inst {
     Inst::new(Slot::Alu, 0b10000).kind(Kind::Done)
 }
 pub fn jump(target: super::Label) -> Inst {
-    Inst::new(Slot::Lng, 0b10).kind(Kind::Jump(target))
+    Inst::new(Slot::Lng, 0b10).kind(Kind::Jump(Some(target)))
+}
+/// Calls the routine at the address in `target`, which [`ret`] leaves.
+/// Calls don't nest.
+pub fn call(target: Reg) -> Inst {
+    let bits = field(p(target), 3, 7) | 0b010_1000;
+    Inst::new(Slot::Alu, bits)
+        .uses(&[target], 1)
+        .kind(Kind::Jump(None))
+}
+/// Returns from a routine.
+pub fn ret() -> Inst {
+    Inst::new(Slot::Alu, 0b11_0000).kind(Kind::Jump(None))
 }
 /// Jumps if `cond` is not zero.
 pub fn jnz(cond: Reg, target: super::Label) -> Inst {
     let bits = field(r(cond), 5, 37) | 0b1_0000_0000_0000_0110;
     Inst::new(Slot::Lng, bits)
         .uses(&[cond], 1)
-        .kind(Kind::Jump(target))
+        .kind(Kind::Jump(Some(target)))
 }
 /// Jumps if `cond` is zero.
 pub fn jz(cond: Reg, target: super::Label) -> Inst {
     let bits = field(r(cond), 5, 37) | 0b0110;
     Inst::new(Slot::Lng, bits)
         .uses(&[cond], 1)
-        .kind(Kind::Jump(target))
+        .kind(Kind::Jump(Some(target)))
 }
 
 /// Puts a jump's target, a byte address, into its encoding.
