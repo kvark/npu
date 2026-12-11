@@ -1,10 +1,11 @@
 //! The program of every core: take a command, run its kernel, repeat.
 //!
-//! Input streams into two buffers in turn, set up once for the session. A
-//! command comes first, in a chunk of its own, then the input of its kernel.
-//! Values that every core takes come on their own: two packets for each
-//! command, one in each of [`memory::IN`], the second maybe empty. Kernels
-//! work on them in place. Commands give their addresses in core memory.
+//! Every core takes three packets for each command, into buffers in turn:
+//! the commands of all cores, in [`memory::COMMANDS`], then the values
+//! that kernels take, in each of [`memory::IN`], maybe a word only. Kernels
+//! work on them in place: commands give their addresses in core memory. The
+//! rest of their input streams into two buffers in turn. Buffers are set up
+//! once for the session.
 //!
 //! Lane-wise operations share one kernel, which calls a routine per 16 lanes:
 //! the host passes the routine's address in the command.
@@ -14,23 +15,28 @@ use crate::aie2::{Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, isa::Reg::*, i
 
 /// Core memory.
 pub mod memory {
-    pub const COMMAND: u32 = 0x0000;
+    /// The address of the core's own command.
+    pub const OWN: u32 = 0x0000;
+    /// See [`math::table`](super::math::table).
     pub const CONSTANTS: u32 = 0x0100;
     /// `x` of matrix products in `bf16` parts, see [`split`](super::split),
     /// and the tables and inputs of other kernels.
     pub const X: u32 = 0x0800;
     /// Buffers of streamed input.
     pub const W: [u32; 2] = [0x2800, 0x2C00];
+    /// Commands of all cores, [`COMMAND_WORDS`](super::COMMAND_WORDS) each.
+    pub const COMMANDS: u32 = 0x3000;
     /// Buffers of the values a command takes: `x` of matrix products is
     /// normalized in place in the first.
-    pub const IN: [u32; 2] = [0x3000, 0x5000];
-    pub const Y: u32 = 0x7000;
+    pub const IN: [u32; 2] = [0x3200, 0x5200];
+    pub const Y: u32 = 0x7200;
     /// Scores of attention, whose output goes to `Y`.
-    pub const SCORES: u32 = 0x7800;
+    pub const SCORES: u32 = 0x7A00;
     /// Scales of 16 blocks of rows of `int8` weights: a chunk.
     pub const SCALES: u32 = 0xFC00;
     pub const END: u32 = 0x1_0000;
 }
+const _: () = assert!(memory::CONSTANTS + math::TABLE_BYTES <= memory::X);
 /// Longest vector of a matrix product.
 pub const MAX_COLUMNS: usize = (memory::W[0] - memory::X) as usize / 4;
 /// Most `f32` values of an input buffer.
@@ -43,7 +49,7 @@ pub const MAX_SCORES: usize = (memory::END - memory::SCORES) as usize / 4;
 /// Score of rows past the last, whose weight comes out about zero.
 const PAST_THE_END: f32 = -1e30;
 
-/// Locks, with their initial values.
+/// Locks, with their initial values: each `FULL` lock follows its `FREE` one.
 pub mod lock {
     pub const W_FREE: u8 = 0;
     pub const W_FULL: u8 = 1;
@@ -56,7 +62,7 @@ pub mod lock {
         (W_FULL, 0),
         (Y_FREE, 1),
         (Y_FULL, 0),
-        (IN_FREE, 2),
+        (IN_FREE, 3),
         (IN_FULL, 0),
     ];
 }
@@ -115,10 +121,16 @@ const INT8_OFFSET: f32 = 2304.0;
 
 /// Words of a command, at most.
 pub const COMMAND_WORDS: usize = 16;
+/// Packets for each command: the commands, then the values kernels take.
+pub const PACKETS: usize = 3;
 
-/// Bytes of input a command takes past its own chunk: the streams of its
-/// task must add up to them, or the core waits forever, or leaves some for
-/// the next command.
+/// The address of the command of core `index`, for it to find.
+pub fn own_command(index: usize) -> u32 {
+    local(memory::COMMANDS) + (index * COMMAND_WORDS * 4) as u32
+}
+
+/// Bytes of input a command streams: the streams of its task must add up to
+/// them, or the core waits forever, or leaves some for the next command.
 pub fn input_bytes(command: &[u32]) -> usize {
     let word = |i: usize| command[i] as usize;
     let chunks = match command[0] {
@@ -217,23 +229,18 @@ pub fn program() -> Core {
     a.emit(mova(MODE_ACC, MODE_F32));
     a.emit(mova(EVEN, shuffle::EVEN_16));
     a.emit(vbcst16(ZEROS, ZERO));
-    a.emit(movxm(COMMAND_POINTER, local(memory::COMMAND)));
+    a.emit(movxm(P(0), local(memory::OWN)));
+    a.emit(lda(COMMAND_POINTER, P(0), 0));
     a.emit(movxm(NEXT, local(memory::W[0])));
     a.emit(movxm(CONSTANTS, local(memory::CONSTANTS) + 1024));
-    // Take a command, and its kernel.
+    // Take a command, with what it takes, and its kernel.
     let top = a.label();
     a.bind(top);
     let (kernel, test) = (R(19), R(20));
-    each_chunk(&mut a, ONE, P(0), |a| {
-        for i in 0..2 {
-            a.emit(vlda(W(i), P(0), 32 * i as i32));
-            a.emit(vst(W(i), COMMAND_POINTER, 32 * i as i32));
-        }
-    });
-    a.emit(lda(kernel, COMMAND_POINTER, 0));
-    for _ in memory::IN {
+    for _ in 0..PACKETS {
         a.emit(acquire(lock(lock::IN_FULL), MINUS_ONE));
     }
+    a.emit(lda(kernel, COMMAND_POINTER, 0));
     type Kernel = fn(&mut Assembler);
     let kernels: [(u32, Kernel); 6] = [
         (command::MATRIX_VECTOR, matrix_vector),
@@ -255,7 +262,7 @@ pub fn program() -> Core {
         a.emit(jump(finish));
     }
     a.bind(finish);
-    for _ in memory::IN {
+    for _ in 0..PACKETS {
         a.emit(release(lock(lock::IN_FREE), ONE));
     }
     a.emit(jump(top));
