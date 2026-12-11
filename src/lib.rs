@@ -9,8 +9,9 @@
 //! they are plain `Copy` handles, created and destroyed explicitly through
 //! the [`Context`].
 
+pub mod aie2;
 #[cfg(target_os = "linux")]
-mod amdxdna;
+pub mod amdxdna;
 mod cpu;
 pub mod ir;
 mod session;
