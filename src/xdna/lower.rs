@@ -46,12 +46,13 @@ pub(super) struct Task {
 /// Tasks on distinct cores, done together.
 pub(super) type Operation = Vec<Task>;
 
-/// Block `i` of 16 rows of a matrix goes to byte `offset + i * stride` of
-/// the weights, transposed.
+/// Where a block of 16 rows of a matrix goes in the weights, transposed: its
+/// index, its offset, and for `int8` weights that of its scales.
 #[derive(Clone, Copy)]
 pub(super) struct Placement {
+    pub block: usize,
     pub offset: usize,
-    pub stride: usize,
+    pub scales: usize,
 }
 
 pub(super) enum Lowered {
@@ -76,8 +77,8 @@ struct Linear {
     /// An RMS norm that the input comes from.
     norm: Option<NodeId>,
     end: End,
-    /// Offset of the weights.
-    base: usize,
+    /// Offset and bytes of the weights of each core's share.
+    shares: Vec<(usize, usize)>,
 }
 
 enum End {
@@ -135,13 +136,13 @@ fn takes_product(graph: &Graph, id: NodeId) -> bool {
         return false;
     };
     matches!(w.op, Op::Parameter { .. })
-        && w.ty.dtype == DType::BF16
+        && matches!(w.ty.dtype, DType::BF16 | DType::Q8)
         && x.ty.dtype == DType::F32
         && rows.is_multiple_of(core::BLOCK)
         && columns.is_multiple_of(2 * core::CHUNK)
         && columns <= core::MAX_COLUMNS
         && rows.div_ceil(core::BLOCK * CORES) * core::BLOCK * 4
-            <= (memory::END - memory::Y) as usize
+            <= (memory::SCALES - memory::Y) as usize
 }
 
 /// Whether the NPU takes an RMS norm.
@@ -187,18 +188,22 @@ fn takes_attention(q: &[usize], state: &[usize]) -> bool {
         && group * s.next_multiple_of(16) <= core::MAX_SCORES
 }
 
-/// Groups matrix products by their input, with what goes around them, by
-/// their first product.
+/// Groups matrix products by their input and the type of their weights,
+/// with what goes around them, by their first product.
 fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
     let outputs: HashSet<NodeId> = graph.outputs().iter().copied().collect();
     let only_user = |id: NodeId| match users[id as usize][..] {
         [user] if !outputs.contains(&id) => Some(user),
         _ => None,
     };
-    let mut groups = BTreeMap::<NodeId, Vec<NodeId>>::new();
+    let mut groups = BTreeMap::<(NodeId, bool), Vec<NodeId>>::new();
     for id in 0..graph.nodes().len() as NodeId {
         if takes_product(graph, id) {
-            groups.entry(graph.node(id).inputs[0]).or_default().push(id);
+            let [x, w] = graph.node(id).inputs[..] else {
+                unreachable!()
+            };
+            let quantized = graph.node(w).ty.dtype == DType::Q8;
+            groups.entry((x, quantized)).or_default().push(id);
         }
     }
     let swiglu = |gate: NodeId, up: NodeId| {
@@ -223,7 +228,7 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
     };
     groups
         .into_iter()
-        .map(|(x, mut products)| {
+        .map(|((x, _), mut products)| {
             let norm = (takes_norm(graph, x)
                 && !outputs.contains(&x)
                 && users[x as usize].iter().all(|u| products.contains(u)))
@@ -243,7 +248,7 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
                 products,
                 norm,
                 end,
-                base: 0,
+                shares: Vec::new(),
             };
             (first, linear)
         })
@@ -300,32 +305,57 @@ impl Lowerer {
             pool_size,
         };
 
-        // Weights, interleaved for the two products of `silu(gate) * up`.
+        // Weights by shares of the cores, in units of the operation: blocks
+        // in turn of the two products of `silu(gate) * up`. `int8` ones take
+        // a chunk of scales before every few blocks.
         for linear in linears.values_mut() {
             let matrices: Vec<_> = (linear.products.iter())
                 .map(|&p| graph.node(p).inputs[1])
                 .collect();
-            let columns = graph.node(matrices[0]).ty.shape[1];
-            let block_bytes = core::BLOCK * columns * 2;
-            let paired = matches!(linear.end, End::SwiGlu(_));
-            linear.base = lowerer.weights_size;
-            for (i, &matrix) in matrices.iter().enumerate() {
-                let placement = match paired {
-                    true => Placement {
-                        offset: linear.base + i * block_bytes,
-                        stride: 2 * block_bytes,
-                    },
-                    false => Placement {
-                        offset: lowerer.weights_size,
-                        stride: block_bytes,
-                    },
-                };
-                lowerer
-                    .placements
-                    .entry(matrix)
-                    .or_default()
-                    .push(placement);
-                lowerer.weights_size += graph.node(matrix).ty.size();
+            let ty = &graph.node(matrices[0]).ty;
+            let block_bytes = core::BLOCK * ty.shape[1] * ty.dtype.size();
+            let quantized = ty.dtype == DType::Q8;
+            let blocks_of = |m: NodeId| graph.node(m).ty.shape[0] / core::BLOCK;
+            let (blocks, per_unit): (Vec<(NodeId, usize)>, usize) = match linear.end {
+                End::SwiGlu(_) => {
+                    let pairs = (0..blocks_of(matrices[0]))
+                        .flat_map(|i| matrices.iter().map(move |&m| (m, i)));
+                    (pairs.collect(), 2)
+                }
+                _ => {
+                    let all = matrices
+                        .iter()
+                        .flat_map(|&m| (0..blocks_of(m)).map(move |i| (m, i)));
+                    (all.collect(), 1)
+                }
+            };
+            let size = &mut lowerer.weights_size;
+            for (_, first, units) in shares(blocks.len() / per_unit) {
+                let start = *size;
+                let mut scales = 0;
+                for (k, &(matrix, block)) in blocks[first * per_unit..][..units * per_unit]
+                    .iter()
+                    .enumerate()
+                {
+                    if quantized && k.is_multiple_of(core::SCALED_BLOCKS) {
+                        scales = *size;
+                        *size += core::CHUNK_BYTES;
+                    }
+                    let offset = *size;
+                    *size += block_bytes;
+                    let scales = scales + k % core::SCALED_BLOCKS * core::BLOCK * 4;
+                    let placement = Placement {
+                        block,
+                        offset,
+                        scales,
+                    };
+                    lowerer
+                        .placements
+                        .entry(matrix)
+                        .or_default()
+                        .push(placement);
+                }
+                linear.shares.push((start, *size - start));
             }
             let absorbed = &mut lowerer.absorbed;
             absorbed.extend(&linear.products[1..]);
@@ -464,7 +494,8 @@ impl Context<'_> {
         let columns = graph.node(matrices[0]).ty.shape[1];
         let rows = |i: usize| graph.node(matrices[i]).ty.shape[0];
         let tokens = graph.node(x).ty.num_elements() / columns;
-        let block_bytes = core::BLOCK * columns * 2;
+        let dtype = graph.node(matrices[0]).ty.dtype;
+        let block_bytes = core::BLOCK * columns * dtype.size();
 
         // Rows of the result, per token: the first, count and node of each
         // part.
@@ -489,7 +520,6 @@ impl Context<'_> {
         } else {
             1
         };
-        let unit_bytes = blocks * block_bytes;
         let norm = linear.norm.map(|norm| {
             let Op::RmsNorm { eps } = graph.node(norm).op else {
                 unreachable!()
@@ -529,9 +559,9 @@ impl Context<'_> {
                     }
                     None => command.push(0),
                 }
-                command.extend([units as u32, blocks as u32]);
-                let weights = linear.base + first * unit_bytes;
-                inputs.push(input(ARG_WEIGHTS, weights, units * unit_bytes));
+                command.extend([units as u32, blocks as u32, (dtype == DType::Q8) as u32]);
+                let (weights, bytes) = linear.shares[core];
+                inputs.push(input(ARG_WEIGHTS, weights, bytes));
                 let outputs = (parts.iter())
                     .filter_map(|&(row, count, node)| {
                         let (a, b) = (start.max(row), end.min(row + count));

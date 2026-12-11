@@ -333,7 +333,10 @@ const LOWEST: i32 = 19 * 64;
 const LN2: [i32; 3] = [20 * 64, 21 * 64, 22 * 64];
 /// A right split, two entries.
 const LOG2E: i32 = 23 * 64;
-pub const TABLE_BYTES: u32 = 25 * 64;
+/// High bytes that make bytes below 16 into `bf16` numbers: `128 + n` for
+/// the first 32 lanes, `16 (128 + n)` for the last 32.
+pub const NIBBLES: i32 = 25 * 64;
+pub const TABLE_BYTES: u32 = 26 * 64;
 
 /// The constant table, as words.
 pub fn table() -> Vec<u32> {
@@ -377,6 +380,7 @@ pub fn table() -> Vec<u32> {
     words.extend(bf16s(h, 0.0).chain(bf16s(m, l)).chain(bf16s(k, 0.0)));
     let [h, m, l, _] = parts(std::f64::consts::LOG2_E);
     words.extend(bf16s(h, m).chain(bf16s(l, h)));
+    words.extend([0x4343_4343; 8].into_iter().chain([0x4545_4545; 8]));
     assert_eq!(words.len() * 4, TABLE_BYTES as usize);
     words
 }
