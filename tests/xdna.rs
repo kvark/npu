@@ -248,6 +248,37 @@ fn chained() {
     }
 }
 
+/// Products of one input that go to host memory in four runs: their results
+/// are apart in the pool, and one of them splits between the halves of the
+/// output.
+#[test]
+fn results_apart() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 64]));
+    let products: Vec<_> = [96, 64, 64]
+        .into_iter()
+        .enumerate()
+        .map(|(i, rows)| {
+            let w = g.parameter(&format!("w{i}"), TensorType::new(&[rows, 64], DType::BF16));
+            g.matmul_bt(x, w)
+        })
+        .collect();
+    g.set_outputs(&products);
+    compare(g, 0, 1e-4);
+}
+
+/// More values on chip at once than memory tiles have slots for: those
+/// taken long after they are made come back from host memory.
+#[test]
+fn long_lived() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 64]));
+    let values: Vec<_> = (0..80).map(|_| g.silu(x)).collect();
+    let sum = (values[1..].iter()).fold(values[0], |sum, &value| g.add(sum, value));
+    g.set_outputs(&[sum]);
+    compare(g, 0, 1e-4);
+}
+
 /// A transformer layer without attention: products fused with the norms
 /// before them, and with residuals and `silu(gate) * up` after them.
 #[test]
