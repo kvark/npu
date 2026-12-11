@@ -2,11 +2,14 @@
 //!
 //! The array is set up once per session: eight cores (two rows of four
 //! columns) run the same [program](core::program), each fed by a shim DMA
-//! channel of its own. A run of consecutive operations the NPU supports
-//! becomes one transaction: for each operation it writes commands and DMA
-//! tasks, then waits for the results to land in host memory.
+//! channel of its own. An operation splits into tasks for the cores: rows of
+//! a matrix product, slices of a lane-wise one. A run of consecutive
+//! operations the NPU supports becomes one transaction: for each operation
+//! it writes commands and DMA tasks, then waits for the results to land in
+//! host memory.
 
 mod core;
+mod math;
 
 use std::collections::HashMap;
 
@@ -40,17 +43,25 @@ type Range = (usize, usize);
 struct Segment {
     instructions: Buffer,
     words: u32,
-    /// Ranges the NPU reads, then writes.
-    inputs: Vec<Range>,
-    outputs: Vec<Range>,
+    /// Ranges of the pool the NPU reads or writes, then those it writes.
+    touched: Vec<Range>,
+    written: Vec<Range>,
 }
 
-/// `y = W x` for one row of `x`.
-struct MatrixVector {
-    weights: NodeId,
-    x: usize,
-    y: usize,
+/// A core's share of an operation: its command, its input streamed from host
+/// memory, and where its output goes.
+struct Task {
+    core: usize,
+    command: Vec<u32>,
+    /// Buffer argument, byte offset and length of each input, in whole pairs
+    /// of chunks.
+    inputs: Vec<(u8, usize, usize)>,
+    /// Byte offset in the pool and length in words of the output.
+    output: (usize, usize),
 }
+
+/// An operation: tasks on distinct cores, done together.
+type Operation = Vec<Task>;
 
 pub(crate) struct Backend {
     context: Context,
@@ -64,33 +75,163 @@ pub(crate) struct Backend {
     segments: Vec<Segment>,
 }
 
-/// Whether the NPU runs a node, and how.
-fn lower(graph: &Graph, id: NodeId, offsets: &[usize]) -> Option<Vec<MatrixVector>> {
-    let node = graph.node(id);
-    let Op::MatMul { transpose_b: true } = node.op else {
-        return None;
-    };
-    let (x, w) = (graph.node(node.inputs[0]), graph.node(node.inputs[1]));
-    let &[rows, columns] = &w.ty.shape[..] else {
-        return None;
-    };
-    let supported = matches!(w.op, Op::Parameter { .. })
-        && w.ty.dtype == DType::BF16
-        && x.ty.dtype == DType::F32
-        && rows.is_multiple_of(core::BLOCK)
-        && columns.is_multiple_of(2 * core::CHUNK)
-        && columns <= core::MAX_COLUMNS
-        && rows / core::BLOCK <= CORES * ((core::memory::END - core::memory::Y) as usize / 64);
-    let count = x.ty.num_elements() / columns;
-    supported.then(|| {
-        (0..count)
-            .map(|t| MatrixVector {
-                weights: node.inputs[1],
-                x: offsets[node.inputs[0] as usize] + t * columns * 4,
-                y: offsets[id as usize] + t * rows * 4,
-            })
-            .collect()
+/// Input of `bytes` from `offset` of buffer `arg`, read in pairs of chunks.
+fn input(arg: u8, offset: usize, bytes: usize) -> (u8, usize, usize) {
+    (
+        arg,
+        offset,
+        core::chunk_pairs(bytes) * 2 * core::CHUNK_BYTES,
+    )
+}
+
+/// `count` items over the cores: the first index and count of each share.
+fn shares(count: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let cores = count.min(CORES);
+    (0..cores).scan(0, move |first, core| {
+        let share = count / cores + (core < count % cores) as usize;
+        *first += share;
+        Some((core, *first - share, share))
     })
+}
+
+/// How the NPU runs a node, if it does. `weights` gives the offset of the
+/// NPU layout of a matrix, allocating it on first use.
+fn lower(
+    graph: &Graph,
+    id: NodeId,
+    offsets: &[usize],
+    routines: &[u32],
+    weights: &mut impl FnMut(NodeId) -> usize,
+) -> Option<Vec<Operation>> {
+    let node = graph.node(id);
+    let value = |i: usize| graph.node(node.inputs[i]);
+    let offset = |i: usize| offsets[node.inputs[i] as usize];
+    let y = offsets[id as usize];
+    if !node
+        .inputs
+        .iter()
+        .all(|&i| graph.node(i).ty.dtype == DType::F32)
+        && !matches!(node.op, Op::MatMul { .. } | Op::RmsNorm { .. })
+    {
+        return None;
+    }
+    match node.op {
+        Op::MatMul { transpose_b: true } => {
+            let (x, w) = (value(0), value(1));
+            let &[rows, columns] = &w.ty.shape[..] else {
+                return None;
+            };
+            let supported = matches!(w.op, Op::Parameter { .. })
+                && w.ty.dtype == DType::BF16
+                && x.ty.dtype == DType::F32
+                && rows.is_multiple_of(core::BLOCK)
+                && columns.is_multiple_of(2 * core::CHUNK)
+                && columns <= core::MAX_COLUMNS
+                && rows / core::BLOCK
+                    <= CORES * ((core::memory::END - core::memory::Y) as usize / 64);
+            if !supported {
+                return None;
+            }
+            let matrix = weights(node.inputs[1]);
+            let block_bytes = core::BLOCK * columns * 2;
+            let tokens = x.ty.num_elements() / columns;
+            let operation = |t: usize| {
+                let x = offset(0) + t * columns * 4;
+                shares(rows / core::BLOCK).map(move |(core, first, blocks)| Task {
+                    core,
+                    command: vec![
+                        core::command::MATRIX_VECTOR,
+                        (columns / 64) as u32,
+                        blocks as u32,
+                        core::chunk_pairs(columns * 4) as u32,
+                    ],
+                    inputs: vec![
+                        input(ARG_POOL, x, columns * 4),
+                        (
+                            ARG_WEIGHTS,
+                            matrix + first * block_bytes,
+                            blocks * block_bytes,
+                        ),
+                    ],
+                    output: (
+                        y + (t * rows + first * core::BLOCK) * 4,
+                        blocks * core::BLOCK,
+                    ),
+                })
+            };
+            Some((0..tokens).map(|t| operation(t).collect()).collect())
+        }
+        Op::Add | Op::Mul | Op::Silu => {
+            let count = node.ty.num_elements();
+            let supported = count.is_multiple_of(16) && count <= CORES * core::MAX_LANES;
+            if !supported {
+                return None;
+            }
+            let routine = match node.op {
+                Op::Add => core::Routine::Add,
+                Op::Mul => core::Routine::Mul,
+                _ => core::Routine::Silu,
+            };
+            let operation = shares(count / 16).map(|(core, first, vectors)| {
+                let (start, bytes) = (first * 64, vectors * 64);
+                Task {
+                    core,
+                    command: vec![
+                        core::command::MAP,
+                        routines[routine as usize],
+                        (node.inputs.len() == 2) as u32,
+                        core::chunk_pairs(bytes) as u32,
+                    ],
+                    inputs: (0..node.inputs.len())
+                        .map(|i| input(ARG_POOL, offset(i) + start, bytes))
+                        .collect(),
+                    output: (y + start, vectors * 16),
+                }
+            });
+            Some(vec![operation.collect()])
+        }
+        Op::RmsNorm { eps } => {
+            let (x, w) = (value(0), value(1));
+            let length = w.ty.num_elements();
+            let supported = x.ty.dtype == DType::F32
+                && w.ty.dtype == DType::BF16
+                && length.is_multiple_of(16)
+                && length <= core::MAX_LANES;
+            if !supported {
+                return None;
+            }
+            let rows = x.ty.num_elements() / length;
+            // 1 / (2 length) in three parts.
+            let scale = 0.5 / length as f32;
+            let h = Bf16::from_f32(scale);
+            let m = Bf16::from_f32(scale - h.to_f32());
+            let l = Bf16::from_f32(scale - h.to_f32() - m.to_f32());
+            let task = |row: usize| Task {
+                core: row % CORES,
+                command: vec![
+                    core::command::RMS_NORM,
+                    core::chunk_pairs(length * 4) as u32,
+                    core::chunk_pairs(length * 2) as u32,
+                    (length / 16) as u32,
+                    h.0 as u32 | (m.0 as u32) << 16,
+                    l.0 as u32,
+                    (eps / 2.0).to_bits(),
+                ],
+                inputs: vec![
+                    input(ARG_POOL, offset(0) + row * length * 4, length * 4),
+                    input(ARG_POOL, offset(1), length * 2),
+                ],
+                output: (y + row * length * 4, length),
+            };
+            let rows: Vec<_> = (0..rows).collect();
+            Some(
+                rows.chunks(CORES)
+                    .map(|rows| rows.iter().map(|&r| task(r)).collect())
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
 }
 
 fn core_tile(index: usize) -> Tile {
@@ -98,9 +239,9 @@ fn core_tile(index: usize) -> Tile {
 }
 
 /// Everything that stays for the session: core code, routes, locks.
-fn setup() -> Program {
+fn setup(code: &[u8]) -> Program {
     let mut p = Program::default();
-    let code = core::program();
+    let constants = math::table();
     let lock = |id, value| Some(Lock { id, value });
     let w_bd = |index: usize| BufferDescriptor {
         address: core::memory::W[index],
@@ -112,7 +253,8 @@ fn setup() -> Program {
     };
     for index in 0..CORES {
         let tile = core_tile(index);
-        p.load_core(tile, &code);
+        p.load_core(tile, code);
+        p.block_write(tile, core::memory::CONSTANTS, &constants);
         p.reset_channel(tile, Direction::S2MM, 0);
         p.reset_channel(tile, Direction::MM2S, 0);
         for id in 0..16 {
@@ -154,62 +296,50 @@ fn setup() -> Program {
     p
 }
 
-impl MatrixVector {
-    fn encode(&self, p: &mut Program, graph: &Graph, weight_offsets: &HashMap<NodeId, usize>) {
-        let shape = &graph.node(self.weights).ty.shape;
-        let (rows, columns) = (shape[0], shape[1]);
-        let blocks = rows / core::BLOCK;
-        let block_bytes = core::BLOCK * columns * 2;
-        let vector_pairs = core::vector_chunk_pairs(columns);
-        let lock = |id, value| Some(Lock { id, value });
-        let mut first_block = 0;
-        let mut waits = Vec::new();
-        for index in 0..CORES {
-            let count = blocks / CORES + (index < blocks % CORES) as usize;
-            if count == 0 {
-                continue;
-            }
-            let tile = core_tile(index);
-            let y_bd = BufferDescriptor {
-                address: core::memory::Y,
-                length: (count * core::BLOCK) as u32,
-                acquire: lock(core::lock::Y_FULL, -1),
-                release: lock(core::lock::Y_FREE, 1),
-                ..Default::default()
-            };
-            p.buffer_descriptor(tile, 3, &y_bd);
-            p.start_dma(tile, Direction::MM2S, 0, 3, 1, false);
-            let parameters = [(columns / 64) as u32, count as u32, vector_pairs as u32];
-            p.block_write(tile, core::memory::COMMAND + 4, &parameters);
-            p.write(tile, core::memory::COMMAND, core::command::MATRIX_VECTOR);
+/// Writes the commands and DMA tasks of an operation, then waits for it.
+fn encode(p: &mut Program, operation: &Operation) {
+    let lock = |id, value| Some(Lock { id, value });
+    for task in operation {
+        let tile = core_tile(task.core);
+        let y_bd = BufferDescriptor {
+            address: core::memory::Y,
+            length: task.output.1 as u32,
+            acquire: lock(core::lock::Y_FULL, -1),
+            release: lock(core::lock::Y_FREE, 1),
+            ..Default::default()
+        };
+        p.buffer_descriptor(tile, 3, &y_bd);
+        p.start_dma(tile, Direction::MM2S, 0, 3, 1, false);
+        p.block_write(tile, core::memory::COMMAND + 4, &task.command[1..]);
+        p.write(tile, core::memory::COMMAND, task.command[0]);
 
-            // The shim: the vector, in whole chunks, and this core's weights
-            // up, its rows down.
-            let shim = Tile::new(tile.column, 0);
-            let channel = (index % 2) as u8;
-            let host = |address: usize, length: usize, next| BufferDescriptor {
-                address: address as u32,
-                length: length as u32,
-                next,
+        // The shim: inputs up, chained, and the output down.
+        let shim = Tile::new(tile.column, 0);
+        let channel = (task.core % 2) as u8;
+        let ids = [2 * channel, 2 * channel + 1];
+        assert!(task.inputs.len() <= ids.len());
+        for (i, &(arg, offset, bytes)) in task.inputs.iter().enumerate() {
+            let bd = BufferDescriptor {
+                address: offset as u32,
+                length: (bytes / 4) as u32,
+                next: (i + 1 < task.inputs.len()).then(|| ids[i + 1]),
                 ..Default::default()
             };
-            let weights = weight_offsets[&self.weights] + first_block * block_bytes;
-            let (x_id, w_id, y_id) = (2 * channel, 2 * channel + 1, 4 + channel);
-            let x_bd = host(self.x, vector_pairs * core::CHUNK_BYTES / 2, Some(w_id));
-            p.shim_buffer_descriptor(shim, x_id, &x_bd, ARG_POOL);
-            let w_bd = host(weights, count * block_bytes / 4, None);
-            p.shim_buffer_descriptor(shim, w_id, &w_bd, ARG_WEIGHTS);
-            p.start_dma(shim, Direction::MM2S, channel, x_id, 1, false);
-            let y = self.y + first_block * core::BLOCK * 4;
-            let y_bd = host(y, count * core::BLOCK, None);
-            p.shim_buffer_descriptor(shim, y_id, &y_bd, ARG_POOL);
-            p.start_dma(shim, Direction::S2MM, channel, y_id, 1, true);
-            waits.push((tile.column, channel));
-            first_block += count;
+            p.shim_buffer_descriptor(shim, ids[i], &bd, arg);
         }
-        for (column, channel) in waits {
-            p.wait_dma(column, Direction::S2MM, channel);
-        }
+        p.start_dma(shim, Direction::MM2S, channel, ids[0], 1, false);
+        let (offset, words) = task.output;
+        let bd = BufferDescriptor {
+            address: offset as u32,
+            length: words as u32,
+            ..Default::default()
+        };
+        p.shim_buffer_descriptor(shim, 4 + channel, &bd, ARG_POOL);
+        p.start_dma(shim, Direction::S2MM, channel, 4 + channel, 1, true);
+    }
+    for task in operation {
+        let tile = core_tile(task.core);
+        p.wait_dma(tile.column, Direction::S2MM, (task.core % 2) as u8);
     }
 }
 
@@ -238,21 +368,22 @@ impl Backend {
                 .unwrap()
         };
 
+        let core = core::program();
         // Plan: NPU segments and CPU nodes in turn.
         let mut plan = Vec::new();
-        let mut segments: Vec<Vec<MatrixVector>> = Vec::new();
+        let mut segments: Vec<Vec<Operation>> = Vec::new();
         let mut weight_offsets = HashMap::new();
         let mut weights_size = 0;
+        let mut weights = |id: NodeId| {
+            *weight_offsets.entry(id).or_insert_with(|| {
+                let offset = weights_size;
+                weights_size += graph.node(id).ty.size();
+                offset
+            })
+        };
         for id in 0..graph.nodes().len() as NodeId {
-            match lower(graph, id, offsets) {
+            match lower(graph, id, offsets, &core.routines, &mut weights) {
                 Some(ops) => {
-                    for op in ops.iter() {
-                        weight_offsets.entry(op.weights).or_insert_with(|| {
-                            let offset = weights_size;
-                            weights_size += graph.node(op.weights).ty.size();
-                            offset
-                        });
-                    }
                     if !matches!(plan.last(), Some(Step::Npu(_))) {
                         plan.push(Step::Npu(segments.len()));
                         segments.push(Vec::new());
@@ -312,26 +443,29 @@ impl Backend {
         };
         let segments = segments
             .iter()
-            .map(|ops| {
+            .map(|operations| {
                 let mut p = Program::default();
-                let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
-                for op in ops {
-                    op.encode(&mut p, graph, &weight_offsets);
-                    let shape = &graph.node(op.weights).ty.shape;
-                    inputs.push((op.x, shape[1] * 4));
-                    outputs.push((op.y, shape[0] * 4));
+                let (mut touched, mut written) = (Vec::new(), Vec::new());
+                for operation in operations {
+                    encode(&mut p, operation);
+                    for task in operation {
+                        let inputs = task.inputs.iter().filter(|i| i.0 == ARG_POOL);
+                        touched.extend(inputs.map(|&(_, offset, bytes)| (offset, bytes)));
+                        written.push((task.output.0, task.output.1 * 4));
+                    }
                 }
+                touched.extend_from_slice(&written);
                 let (instructions, words) = upload(&p);
                 Segment {
                     instructions,
                     words,
-                    inputs,
-                    outputs,
+                    touched,
+                    written,
                 }
             })
             .collect();
 
-        let (instructions, words) = upload(&setup());
+        let (instructions, words) = upload(&setup(&core.code));
         let mut backend = Self {
             context,
             hw,
@@ -421,7 +555,7 @@ impl Backend {
                 .sync_buffer(piece, size as u64, SyncDirection::ToDevice)
                 .unwrap();
         };
-        segment.inputs.iter().chain(&segment.outputs).for_each(sync);
+        segment.touched.iter().for_each(sync);
         let (instructions, words) = (segment.instructions, segment.words);
         self.submit(instructions, words);
         let segment = &self.segments[index];
@@ -431,7 +565,7 @@ impl Backend {
                 .sync_buffer(piece, size as u64, SyncDirection::FromDevice)
                 .unwrap();
         };
-        segment.outputs.iter().for_each(sync);
+        segment.written.iter().for_each(sync);
     }
 }
 

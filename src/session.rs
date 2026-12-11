@@ -114,6 +114,14 @@ impl Session {
         !matches!(self.pool, Pool::Host { .. })
     }
 
+    /// How many operations run on the CPU.
+    pub fn cpu_nodes(&self) -> usize {
+        self.plan
+            .iter()
+            .filter(|s| matches!(s, Step::Cpu(_)))
+            .count()
+    }
+
     fn bytes_mut(&mut self, id: NodeId) -> &mut [u8] {
         let size = self.graph.node(id).ty.size();
         unsafe { std::slice::from_raw_parts_mut(self.base.add(self.offsets[id as usize]), size) }

@@ -19,10 +19,13 @@ static NPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Runs a graph on the NPU and the CPU, with random inputs and parameters,
 /// and compares outputs relative to their largest value.
-fn compare(g: Graph, tolerance: f32) {
+/// Runs `g` on the NPU and the CPU, where `cpu_nodes` operations stay on the
+/// CPU either way, and compares the outputs relative to their scale.
+fn compare(g: Graph, cpu_nodes: usize, tolerance: f32) {
     let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
     let mut npu = Session::new(g.clone());
     assert!(npu.has_npu(), "No NPU");
+    assert_eq!(npu.cpu_nodes(), cpu_nodes, "Operations on the CPU");
     let mut cpu = Session::new_cpu(g);
     for (seed, node) in cpu.graph().clone().nodes().iter().enumerate() {
         let (npu::Op::Input { name } | npu::Op::Parameter { name }) = &node.op else {
@@ -39,7 +42,11 @@ fn compare(g: Graph, tolerance: f32) {
                 npu.set(name, &values);
                 cpu.set(name, &values);
             }
-            DType::U32 => unimplemented!(),
+            DType::U32 => {
+                let zeros = vec![0u32; node.ty.num_elements()];
+                npu.set(name, &zeros);
+                cpu.set(name, &zeros);
+            }
         }
     }
     for _ in 0..2 {
@@ -48,13 +55,16 @@ fn compare(g: Graph, tolerance: f32) {
         for index in 0..cpu.graph().outputs().len() {
             let (a, b) = (npu.output::<f32>(index), cpu.output::<f32>(index));
             let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let worst = a
-                .iter()
-                .zip(b)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0, f32::max)
-                / scale;
-            assert!(worst <= tolerance, "Output {index} is off by {worst}");
+            let errors = a.iter().zip(b).map(|(a, b)| (a - b).abs() / scale);
+            let (at, worst) = errors
+                .enumerate()
+                .fold((0, 0.0), |m, (i, e)| if e > m.1 { (i, e) } else { m });
+            assert!(
+                worst <= tolerance,
+                "Output {index} is off by {worst} at {at}: {} instead of {}",
+                a[at],
+                b[at]
+            );
         }
     }
 }
@@ -67,7 +77,7 @@ fn matrix_vector() {
         let w = g.parameter("w", TensorType::new(&[rows, columns], DType::BF16));
         let y = g.matmul_bt(x, w);
         g.set_outputs(&[y]);
-        compare(g, 1e-4);
+        compare(g, 0, 1e-4);
     }
 }
 
@@ -76,13 +86,102 @@ fn segments() {
     // NPU, CPU, NPU, with two products in one segment.
     let mut g = Graph::new();
     let x = g.input("x", TensorType::f32(&[1, 576]));
+    let pos = g.input("pos", TensorType::new(&[1], DType::U32));
     let w1 = g.parameter("w1", TensorType::new(&[192, 576], DType::BF16));
     let w2 = g.parameter("w2", TensorType::new(&[576, 576], DType::BF16));
     let w3 = g.parameter("w3", TensorType::new(&[64, 576], DType::BF16));
     let a = g.matmul_bt(x, w1);
     let b = g.matmul_bt(x, w2);
-    let c = g.silu(b);
+    let heads = g.reshape(b, &[1, 9, 64]);
+    let c = g.rope(heads, pos, 10000.0);
+    let c = g.reshape(c, &[1, 576]);
     let d = g.matmul_bt(c, w3);
     g.set_outputs(&[a, d]);
-    compare(g, 1e-4);
+    compare(g, 1, 1e-4);
+}
+
+#[test]
+fn lane_wise() {
+    for count in [16, 576, 1536, 4096] {
+        let mut g = Graph::new();
+        let a = g.input("a", TensorType::f32(&[1, count]));
+        let b = g.input("b", TensorType::f32(&[1, count]));
+        let sum = g.add(a, b);
+        let product = g.mul(a, b);
+        g.set_outputs(&[sum, product]);
+        compare(g, 0, 1e-6);
+    }
+}
+
+#[test]
+fn silu() {
+    for count in [16, 1536] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[1, count]));
+        let y = g.silu(x);
+        g.set_outputs(&[y]);
+        compare(g, 0, 1e-6);
+    }
+}
+
+#[test]
+fn rms_norm() {
+    for (rows, length) in [(1, 64), (1, 576), (3, 1536)] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[rows, length]));
+        let w = g.parameter("w", TensorType::new(&[length], DType::BF16));
+        let y = g.rms_norm(x, w, 1e-5);
+        g.set_outputs(&[y]);
+        compare(g, 0, 1e-6);
+    }
+}
+
+/// Lane-wise functions over a wide range, value by value.
+#[test]
+fn ranges() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let count = 4096;
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, count]));
+    let w = g.parameter("w", TensorType::new(&[count], DType::BF16));
+    let silu = g.silu(x);
+    let norm = g.rms_norm(x, w, 1e-5);
+    g.set_outputs(&[silu, norm]);
+    let mut npu = Session::new(g.clone());
+    let mut cpu = Session::new_cpu(g);
+    let ones = vec![Bf16::from_f32(1.0); count];
+    for amplitude in [1e-3, 1.0, 30.0, 80.0, 200.0] {
+        let x: Vec<f32> = (0..count)
+            .map(|i| amplitude * (2.0 * i as f32 / count as f32 - 1.0))
+            .collect();
+        for session in [&mut npu, &mut cpu] {
+            session.set("x", &x);
+            session.set("w", &ones);
+            session.run();
+        }
+        for index in 0..2 {
+            let (a, b) = (npu.output::<f32>(index), cpu.output::<f32>(index));
+            for (i, (a, b)) in a.iter().zip(b).enumerate() {
+                // Past `exp(80)`, values that should vanish are tiny.
+                assert!(
+                    (a - b).abs() <= 1e-6 * b.abs() + 1e-30,
+                    "Output {index} at {}: {a} instead of {b}",
+                    x[i]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn chained() {
+    for tokens in [1, 5] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[tokens, 576]));
+        let w = g.parameter("w", TensorType::new(&[576, 576], DType::BF16));
+        let y = g.matmul_bt(x, w);
+        let z = g.add(x, y);
+        g.set_outputs(&[y, z]);
+        compare(g, 0, 1e-4);
+    }
 }
