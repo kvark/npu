@@ -153,6 +153,17 @@ fn norm_words(length: usize, eps: f32) -> [u32; 3] {
 }
 
 /// Why the NPU does not take something, unless `ok`.
+/// Operations a node takes at most. Each takes the weights or vectors it
+/// needs again, and instructions of its own: past four, the CPU is faster.
+const MAX_OPERATIONS: usize = 4;
+
+/// A node that takes `count` operations, or why it may not.
+fn operations(count: usize, what: impl FnOnce() -> String) -> Result<(), String> {
+    require(count <= MAX_OPERATIONS, || {
+        format!("{}, over {MAX_OPERATIONS} operations", what())
+    })
+}
+
 fn require(ok: bool, why: impl FnOnce() -> String) -> Result<(), String> {
     if ok { Ok(()) } else { Err(why()) }
 }
@@ -190,7 +201,10 @@ fn takes_product(graph: &Graph, id: NodeId) -> Result<(), String> {
         format!("{columns} columns, over {most}")
     })?;
     let most = (memory::SCALES - memory::Y) as usize / (4 * block) * block * CORES;
-    require(rows <= most, || format!("{rows} rows, over {most}"))
+    require(rows <= most, || format!("{rows} rows, over {most}"))?;
+    // An operation a token.
+    let tokens = x.ty.num_elements() / columns;
+    operations(tokens, || format!("{tokens} tokens"))
 }
 
 /// Whether the NPU takes an RMS norm, or why not.
@@ -209,7 +223,11 @@ fn takes_norm(graph: &Graph, id: NodeId) -> Result<(), String> {
         format!("rows of {length}, not a multiple of 16")
     })?;
     let most = core::MAX_INPUT;
-    require(length <= most, || format!("rows of {length}, over {most}"))
+    require(length <= most, || format!("rows of {length}, over {most}"))?;
+    // Rows of a core each, as many as an input buffer holds.
+    let rows = x.ty.num_elements() / length;
+    let each = CORES.min(core::MAX_INPUT / length);
+    operations(rows.div_ceil(each), || format!("{rows} rows"))
 }
 
 /// Whether the NPU takes rope: of one token, from a table per position. Or
@@ -272,6 +290,10 @@ fn takes_map(graph: &Graph, id: NodeId) -> Result<(), String> {
     let count = node.ty.num_elements();
     require(count.is_multiple_of(16), || {
         format!("{count} values, not a multiple of 16")
+    })?;
+    // As many as an input buffer holds at a time.
+    operations(count.div_ceil(core::MAX_INPUT), || {
+        format!("{count} values")
     })
 }
 
