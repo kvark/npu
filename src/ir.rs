@@ -1,0 +1,327 @@
+//! Operation-based IR: a model is a graph of tensor operations.
+//!
+//! Shapes are static. Activations are `f32`; parameters keep the type they
+//! are stored in, so that a backend can consume `bf16` weights directly.
+//! Values that outlive a run, like a KV cache, are [`Op::State`] nodes,
+//! updated through [`Op::Write`].
+
+use std::fmt;
+
+pub type NodeId = u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DType {
+    F32,
+    BF16,
+    U32,
+}
+
+impl DType {
+    pub fn size(self) -> usize {
+        match self {
+            Self::F32 | Self::U32 => 4,
+            Self::BF16 => 2,
+        }
+    }
+}
+
+/// A `bfloat16`: the upper half of an `f32`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(transparent)]
+pub struct Bf16(pub u16);
+
+impl Bf16 {
+    /// Rounds to nearest even.
+    pub fn from_f32(value: f32) -> Self {
+        let bits = value.to_bits();
+        let round = 0x7FFF + ((bits >> 16) & 1);
+        Self((bits.wrapping_add(round) >> 16) as u16)
+    }
+
+    pub fn to_f32(self) -> f32 {
+        f32::from_bits((self.0 as u32) << 16)
+    }
+}
+
+/// A Rust type that tensor data can be read and written as.
+pub trait Element: Copy + 'static {
+    const DTYPE: DType;
+}
+
+impl Element for f32 {
+    const DTYPE: DType = DType::F32;
+}
+impl Element for Bf16 {
+    const DTYPE: DType = DType::BF16;
+}
+impl Element for u32 {
+    const DTYPE: DType = DType::U32;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TensorType {
+    pub shape: Vec<usize>,
+    pub dtype: DType,
+}
+
+impl TensorType {
+    pub fn new(shape: &[usize], dtype: DType) -> Self {
+        Self {
+            shape: shape.to_vec(),
+            dtype,
+        }
+    }
+
+    pub fn f32(shape: &[usize]) -> Self {
+        Self::new(shape, DType::F32)
+    }
+
+    pub fn num_elements(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    pub fn size(&self) -> usize {
+        self.num_elements() * self.dtype.size()
+    }
+}
+
+impl fmt::Display for TensorType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}{:?}", self.dtype, self.shape)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    /// Data provided for every run.
+    Input {
+        name: String,
+    },
+    /// Weights, bound once.
+    Parameter {
+        name: String,
+    },
+    /// Persistent, zero-initialized tensor that keeps its value between runs.
+    State {
+        name: String,
+    },
+    /// Same data, different shape.
+    Reshape,
+    /// Rows of `table [V, D]` at `ids [N]`, giving `[N, D]`.
+    Gather,
+    /// `a [M, K]` times `b [K, N]`, or `b [N, K]` transposed.
+    MatMul {
+        transpose_b: bool,
+    },
+    Add,
+    Mul,
+    /// `x * sigmoid(x)`.
+    Silu,
+    /// `x [.., D]` normalized by its root mean square, scaled by `weight [D]`.
+    RmsNorm {
+        eps: f32,
+    },
+    /// Rotary position embedding of `x [T, H, D]` in the "rotate half" form,
+    /// for positions `pos[0] + t`.
+    Rope {
+        theta: f32,
+    },
+    /// Stores `value [T, ..]` into rows `pos[0]..` of `state [S, ..]`.
+    /// The result is the updated state.
+    Write,
+    /// Causal attention of `q [T, Hq, D]` over `k, v [S, Hkv, D]`: query `t`
+    /// sees rows `0..=pos[0] + t`. Heads are grouped when `Hkv < Hq`.
+    Attention,
+}
+
+impl Op {
+    /// The input whose storage this operation's result shares, if any.
+    pub fn alias(&self) -> Option<usize> {
+        match *self {
+            Self::Reshape | Self::Write => Some(0),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub op: Op,
+    pub inputs: Vec<NodeId>,
+    pub ty: TensorType,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Graph {
+    nodes: Vec<Node>,
+    outputs: Vec<NodeId>,
+}
+
+impl Graph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id as usize]
+    }
+
+    pub fn outputs(&self) -> &[NodeId] {
+        &self.outputs
+    }
+
+    pub fn set_outputs(&mut self, outputs: &[NodeId]) {
+        self.outputs = outputs.to_vec();
+    }
+
+    fn ty(&self, id: NodeId) -> &TensorType {
+        &self.node(id).ty
+    }
+
+    fn shape(&self, id: NodeId) -> &[usize] {
+        &self.node(id).ty.shape
+    }
+
+    pub fn add_node(&mut self, op: Op, inputs: &[NodeId], ty: TensorType) -> NodeId {
+        let id = self.nodes.len() as NodeId;
+        self.nodes.push(Node {
+            op,
+            inputs: inputs.to_vec(),
+            ty,
+        });
+        id
+    }
+
+    pub fn input(&mut self, name: &str, ty: TensorType) -> NodeId {
+        let op = Op::Input {
+            name: name.to_string(),
+        };
+        self.add_node(op, &[], ty)
+    }
+
+    pub fn parameter(&mut self, name: &str, ty: TensorType) -> NodeId {
+        let op = Op::Parameter {
+            name: name.to_string(),
+        };
+        self.add_node(op, &[], ty)
+    }
+
+    pub fn state(&mut self, name: &str, ty: TensorType) -> NodeId {
+        let op = Op::State {
+            name: name.to_string(),
+        };
+        self.add_node(op, &[], ty)
+    }
+
+    #[track_caller]
+    pub fn reshape(&mut self, x: NodeId, shape: &[usize]) -> NodeId {
+        let ty = TensorType::new(shape, self.ty(x).dtype);
+        assert_eq!(ty.num_elements(), self.ty(x).num_elements());
+        self.add_node(Op::Reshape, &[x], ty)
+    }
+
+    #[track_caller]
+    pub fn gather(&mut self, table: NodeId, ids: NodeId) -> NodeId {
+        let &[_, d] = self.shape(table) else {
+            panic!("gather table must be 2D")
+        };
+        let &[n] = self.shape(ids) else {
+            panic!("gather ids must be 1D")
+        };
+        assert_eq!(self.ty(ids).dtype, DType::U32);
+        self.add_node(Op::Gather, &[table, ids], TensorType::f32(&[n, d]))
+    }
+
+    #[track_caller]
+    fn matmul_impl(&mut self, a: NodeId, b: NodeId, transpose_b: bool) -> NodeId {
+        let (&[m, k], &[b0, b1]) = (self.shape(a), self.shape(b)) else {
+            panic!("matmul operands must be 2D")
+        };
+        let (bk, n) = if transpose_b { (b1, b0) } else { (b0, b1) };
+        assert_eq!(k, bk, "matmul inner dimensions differ");
+        let op = Op::MatMul { transpose_b };
+        self.add_node(op, &[a, b], TensorType::f32(&[m, n]))
+    }
+
+    /// `a [M, K] x b [K, N]`.
+    #[track_caller]
+    pub fn matmul(&mut self, a: NodeId, b: NodeId) -> NodeId {
+        self.matmul_impl(a, b, false)
+    }
+
+    /// `a [M, K] x b [N, K]^T`, the layout of linear layer weights.
+    #[track_caller]
+    pub fn matmul_bt(&mut self, a: NodeId, b: NodeId) -> NodeId {
+        self.matmul_impl(a, b, true)
+    }
+
+    #[track_caller]
+    fn binary(&mut self, op: Op, a: NodeId, b: NodeId) -> NodeId {
+        assert_eq!(self.shape(a), self.shape(b), "{op:?} shapes differ");
+        let ty = TensorType::f32(self.shape(a));
+        self.add_node(op, &[a, b], ty)
+    }
+
+    pub fn add(&mut self, a: NodeId, b: NodeId) -> NodeId {
+        self.binary(Op::Add, a, b)
+    }
+
+    pub fn mul(&mut self, a: NodeId, b: NodeId) -> NodeId {
+        self.binary(Op::Mul, a, b)
+    }
+
+    pub fn silu(&mut self, x: NodeId) -> NodeId {
+        let ty = TensorType::f32(self.shape(x));
+        self.add_node(Op::Silu, &[x], ty)
+    }
+
+    #[track_caller]
+    pub fn rms_norm(&mut self, x: NodeId, weight: NodeId, eps: f32) -> NodeId {
+        assert_eq!(self.shape(x).last(), self.shape(weight).last());
+        let ty = TensorType::f32(self.shape(x));
+        self.add_node(Op::RmsNorm { eps }, &[x, weight], ty)
+    }
+
+    #[track_caller]
+    pub fn rope(&mut self, x: NodeId, pos: NodeId, theta: f32) -> NodeId {
+        assert_eq!(self.shape(x).len(), 3, "rope input must be [T, H, D]");
+        let ty = TensorType::f32(self.shape(x));
+        self.add_node(Op::Rope { theta }, &[x, pos], ty)
+    }
+
+    #[track_caller]
+    pub fn write(&mut self, state: NodeId, value: NodeId, pos: NodeId) -> NodeId {
+        assert!(matches!(self.node(state).op, Op::State { .. } | Op::Write));
+        assert_eq!(self.shape(state)[1..], self.shape(value)[1..]);
+        let ty = self.ty(state).clone();
+        self.add_node(Op::Write, &[state, value, pos], ty)
+    }
+
+    #[track_caller]
+    pub fn attention(&mut self, q: NodeId, k: NodeId, v: NodeId, pos: NodeId) -> NodeId {
+        let (&[_, hq, d], &[_, hkv, dk]) = (self.shape(q), self.shape(k)) else {
+            panic!("attention q must be [T, Hq, D] and k [S, Hkv, D]")
+        };
+        assert_eq!(self.shape(k), self.shape(v));
+        assert!(d == dk && hq % hkv == 0, "attention head shapes mismatch");
+        let ty = TensorType::f32(self.shape(q));
+        self.add_node(Op::Attention, &[q, k, v, pos], ty)
+    }
+}
+
+impl fmt::Display for Graph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (id, node) in self.nodes.iter().enumerate() {
+            write!(f, "%{id} = {:?}", node.op)?;
+            for input in node.inputs.iter() {
+                write!(f, " %{input}")?;
+            }
+            writeln!(f, " : {}", node.ty)?;
+        }
+        write!(f, "outputs {:?}", self.outputs)
+    }
+}

@@ -1,19 +1,26 @@
 //! NPU abstraction.
 //!
-//! Talks to neural processing units through their kernel drivers directly,
-//! without a vendor runtime. Supported today: AMD XDNA (`amdxdna` on Linux).
+//! Models are expressed in an operation-based [IR](ir) and run by a
+//! [`Session`]. Neural processing units are driven through their kernel
+//! drivers directly, without a vendor runtime: AMD XDNA (`amdxdna` on Linux)
+//! for now. The host CPU runs whatever a device cannot.
 //!
 //! Resources follow the [blade](https://github.com/kvark/blade) conventions:
 //! they are plain `Copy` handles, created and destroyed explicitly through
 //! the [`Context`].
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("npu currently supports only Linux (amdxdna)");
-
+#[cfg(target_os = "linux")]
 mod amdxdna;
+mod cpu;
+pub mod ir;
+mod session;
+
 use std::fmt;
 
+#[cfg(target_os = "linux")]
 pub use amdxdna::{Buffer, CommandEncoder, Context, HwContext, SyncPoint};
+pub use ir::{Bf16, DType, Element, Graph, NodeId, Op, TensorType};
+pub use session::Session;
 
 /// Error from the underlying platform during initialization.
 #[derive(Debug)]
