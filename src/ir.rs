@@ -1,7 +1,8 @@
 //! Operation-based IR: a model is a graph of tensor operations.
 //!
 //! Shapes are static. Activations are `f32`; parameters keep the type they
-//! are stored in, so that a backend can consume `bf16` weights directly.
+//! are stored in, so that a backend can consume `bf16` or quantized weights
+//! directly.
 //! Values that outlive a run, like a KV cache, are [`Op::State`] nodes,
 //! updated through [`Op::Write`].
 
@@ -13,16 +14,35 @@ pub type NodeId = u32;
 pub enum DType {
     F32,
     BF16,
+    /// 8-bit integers, times an `f32` scale per row: the scales, then the
+    /// integers row by row. See [`quantize_q8`].
+    Q8,
     U32,
 }
 
 impl DType {
+    /// Bytes of an element, scales aside.
     pub fn size(self) -> usize {
         match self {
             Self::F32 | Self::U32 => 4,
             Self::BF16 => 2,
+            Self::Q8 => 1,
         }
     }
+}
+
+/// Rows of `columns` values as [`DType::Q8`], each scaled to the range of
+/// `i8` by its largest magnitude.
+pub fn quantize_q8(values: &[f32], columns: usize) -> Vec<u8> {
+    let rows = values.chunks_exact(columns);
+    let largest = |row: &[f32]| row.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let scales: Vec<f32> = rows.clone().map(|row| largest(row) / 127.0).collect();
+    let mut bytes: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    for (row, &scale) in rows.zip(&scales) {
+        let inverse = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        bytes.extend(row.iter().map(|v| (v * inverse).round() as i8 as u8));
+    }
+    bytes
 }
 
 /// A `bfloat16`: the upper half of an `f32`.
@@ -80,8 +100,13 @@ impl TensorType {
         self.shape.iter().product()
     }
 
+    /// Bytes of the tensor, scales included.
     pub fn size(&self) -> usize {
-        self.num_elements() * self.dtype.size()
+        let scales = match self.dtype {
+            DType::Q8 => self.num_elements() / self.shape.last().unwrap_or(&1) * 4,
+            _ => 0,
+        };
+        self.num_elements() * self.dtype.size() + scales
     }
 }
 
@@ -332,5 +357,19 @@ impl fmt::Display for Graph {
             writeln!(f, " : {}", node.ty)?;
         }
         write!(f, "outputs {:?}", self.outputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quantizes_rows() {
+        let values = [0.5, -1.27, 0.25, 0.0, 0.0, 0.0];
+        let bytes = super::quantize_q8(&values, 3);
+        let scale = f32::from_le_bytes(bytes[..4].try_into().unwrap());
+        assert_eq!(scale, 0.01);
+        assert_eq!(&bytes[4..8], 0f32.to_le_bytes());
+        let integers: Vec<i8> = bytes[8..].iter().map(|&b| b as i8).collect();
+        assert_eq!(integers, [50, -127, 25, 0, 0, 0]);
     }
 }
