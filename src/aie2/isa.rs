@@ -97,7 +97,8 @@ pub(super) mod port {
     pub const W_RS: u16 = 1 << 8;
     pub const CM_WA: u16 = 1 << 9;
     pub const CM_RM: u16 = 1 << 10;
-    pub const SEMAPHORE: u16 = 1 << 11;
+    pub const CM_WM: u16 = 1 << 11;
+    pub const SEMAPHORE: u16 = 1 << 12;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,7 +110,7 @@ pub struct Inst {
     /// Registers read, with the stage they are read in.
     pub uses: [Option<(Reg, u8)>; 4],
     /// Ports taken: mask, first cycle after issue, number of cycles.
-    pub ports: [(u16, u8, u8); 2],
+    pub ports: [(u16, u8, u8); 3],
     pub kind: Kind,
 }
 
@@ -120,7 +121,7 @@ impl Inst {
             bits,
             defs: [None; 2],
             uses: [None; 4],
-            ports: [(0, 0, 0); 2],
+            ports: [(0, 0, 0); 3],
             kind: Kind::Plain,
         }
     }
@@ -376,6 +377,13 @@ pub fn vst(s: Reg, ptr: Reg, offset: i32) -> Inst {
         .port(port::W_RS, 0, 1);
     inst.kind(Kind::Store(p(ptr) as u8))
 }
+/// `d = [ptr + offset]`, for an accumulator: eight `f32` lanes.
+pub fn vlda_acc(d: Reg, ptr: Reg, offset: i32) -> Inst {
+    let bits = field(p(ptr), 3, 18) | field(scaled(offset, 32), 6, 12) | 0b1010 << 8;
+    let bits = bits | field(am(d), 6, 2) | 0b10;
+    let inst = Inst::new(Slot::Lda, bits).def(d, 7).uses(&[ptr], 1);
+    inst.port(port::CM_WM, 6, 1).kind(Kind::Load(p(ptr) as u8))
+}
 /// `[ptr + offset] = s`, for an accumulator: eight `f32` lanes.
 pub fn vst_acc(s: Reg, ptr: Reg, offset: i32) -> Inst {
     let bits = field(p(ptr), 3, 18) | field(scaled(offset, 32), 6, 12) | 0b1010 << 8;
@@ -406,11 +414,29 @@ pub fn vmov(d: Reg, s: Reg) -> Inst {
         .port(port::W_WM, 1, 1)
 }
 
+/// 16 lanes of `f32` to `bf16`, rounding as the control register says.
+pub fn vconv_bf16(d: Reg, s: Reg) -> Inst {
+    let bits = field(w(d), 5, 16) | field(bm(s), 5, 3) | 0b111;
+    let inst = Inst::new(Slot::St, bits).def(d, 2).uses(&[s], 1);
+    inst.port(port::CM_RM, 0, 1).port(port::W_WA, 1, 1)
+}
+/// 16 lanes of `bf16` to `f32`.
+pub fn vconv_f32(d: Reg, s: Reg) -> Inst {
+    let (group, n) = half_group(s);
+    let bits = field(bm(d), 5, 17) | field(group << 3 | n, 5, 6) | 0b111110;
+    Inst::new(Slot::Mv, bits)
+        .def(d, 2)
+        .uses(&[s], 1)
+        .port(port::CM_WM, 1, 1)
+}
+
 // Vector math, in `f32` accumulators. `mode` holds the multiplier
 // configuration, see [`MODE_BF16_ELEMENTWISE`].
 
 /// Lanes `i` of the product accumulate `a[i] * b[i] + a[i + 16] * b[i + 16]`.
 pub const MODE_BF16_ELEMENTWISE: i32 = 0x3C;
+/// Plain `f32` lanes, for adding and subtracting accumulators.
+pub const MODE_F32: i32 = 0x1C;
 
 /// `d = acc + a * b`.
 pub fn vmac(d: Reg, acc: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
@@ -427,6 +453,23 @@ pub fn vmul(d: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
     let bits = bits | field(x(b), 4, 8) | field(bm(d), 5, 3) | 0b001;
     let inst = Inst::new(Slot::Vec, bits).def(d, 6).uses(&[a, b, mode], 1);
     inst.port(port::R_RV, 0, 1).port(port::CM_WA, 5, 1)
+}
+
+fn vacc(op: u64, d: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
+    let bits = field(r(mode), 5, 21) | field(bm(a), 5, 16) | field(bm(b), 5, 8);
+    let inst = Inst::new(Slot::Vec, bits | field(bm(d), 5, 3) | op);
+    let inst = inst.def(d, 6).uses(&[a, b], 3).uses(&[mode], 1);
+    inst.port(port::R_RV, 0, 1)
+        .port(port::CM_RM, 2, 1)
+        .port(port::CM_WA, 5, 1)
+}
+/// `d = a + b`.
+pub fn vadd(d: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
+    vacc(0b010, d, a, b, mode)
+}
+/// `d = a - b`.
+pub fn vsub(d: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
+    vacc(0b110, d, a, b, mode)
 }
 
 // Synchronization and control.

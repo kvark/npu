@@ -174,6 +174,7 @@ fn program(code: &[u8], columns: usize, blocks: usize) -> Program {
     p.shim_buffer_descriptor(shim, 1, &host(blocks * BLOCK * columns / 2), ARG_WEIGHTS);
     p.start_dma(shim, Direction::MM2S, 1, 1, 1, false);
     p.shim_buffer_descriptor(shim, 2, &host(blocks * BLOCK), ARG_Y);
+    p.enable_tokens(shim, Direction::S2MM, 0);
     p.start_dma(shim, Direction::S2MM, 0, 2, 1, true);
     p.wait_dma(0, Direction::S2MM, 0);
     p
