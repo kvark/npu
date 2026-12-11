@@ -7,12 +7,15 @@
 //! attention on the NPU reads: values go straight to their rows. Lowering
 //! those, and attention, takes the position of the run, so they are lowered
 //! again for every run.
+//!
+//! Every core of an operation takes the same values, those in its
+//! `broadcasts`, and streams the rest of its input.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    ARG_POOL, ARG_WEIGHTS, CORES,
-    core::{self, Routine, command, memory},
+    ARG_POOL, ARG_WEIGHTS, CORES, Range,
+    core::{self, Routine, command, input_address, memory},
 };
 use crate::{
     Bf16, DType,
@@ -43,8 +46,13 @@ pub(super) struct Task {
     pub outputs: Vec<(usize, usize)>,
 }
 
-/// Tasks on distinct cores, done together.
-pub(super) type Operation = Vec<Task>;
+/// Tasks on distinct cores in order, done together.
+#[derive(Debug)]
+pub(super) struct Operation {
+    pub tasks: Vec<Task>,
+    /// Values of the pool that every core takes, in `memory::IN`.
+    pub broadcasts: Vec<Range>,
+}
 
 /// Where a block of 16 rows of a matrix goes in the weights, transposed: its
 /// index, its offset, and for `int8` weights that of its scales.
@@ -100,6 +108,25 @@ fn input(arg: u8, offset: usize, bytes: usize) -> Input {
     }
 }
 
+/// Loads values of the pool on chip, as they are.
+pub(super) fn load((offset, bytes): Range) -> Operation {
+    let task = |(core, first, chunks): (usize, usize, usize)| {
+        let start = first * core::CHUNK_BYTES;
+        let words = (chunks * core::CHUNK_BYTES).min(bytes - start) / 4;
+        Task {
+            core,
+            command: vec![command::LOAD, chunks as u32],
+            inputs: vec![input(ARG_POOL, offset + start, words * 4)],
+            local: memory::Y,
+            outputs: vec![(offset + start, words)],
+        }
+    };
+    Operation {
+        tasks: shares(core::chunks(bytes)).map(task).collect(),
+        broadcasts: Vec::new(),
+    }
+}
+
 /// `count` items over the cores: the core, first index and count of each
 /// share.
 fn shares(count: usize) -> impl Iterator<Item = (usize, usize, usize)> {
@@ -140,7 +167,7 @@ fn takes_product(graph: &Graph, id: NodeId) -> bool {
         && x.ty.dtype == DType::F32
         && rows.is_multiple_of(core::BLOCK)
         && columns.is_multiple_of(2 * core::CHUNK)
-        && columns <= core::MAX_COLUMNS
+        && columns <= core::MAX_COLUMNS.min(core::MAX_INPUT)
         && rows.div_ceil(core::BLOCK * CORES) * core::BLOCK * 4
             <= (memory::SCALES - memory::Y) as usize
 }
@@ -156,7 +183,7 @@ fn takes_norm(graph: &Graph, id: NodeId) -> bool {
     x.ty.dtype == DType::F32
         && w.ty.dtype == DType::BF16
         && length.is_multiple_of(16)
-        && length <= core::MAX_LANES
+        && length <= core::MAX_INPUT
 }
 
 /// Whether the NPU takes rope: of one token, from a table per position.
@@ -168,7 +195,8 @@ fn takes_rope(graph: &Graph, id: NodeId) -> bool {
     let head = dim * 4;
     node.ty.dtype == DType::F32
         && dim.is_multiple_of(32)
-        && heads.div_ceil(CORES) * head <= (memory::RESIDUAL - memory::SCRATCH) as usize
+        && heads * dim <= core::MAX_INPUT
+        && heads.div_ceil(CORES) * head <= (memory::END - memory::Y) as usize
         && head <= (memory::W[0] - memory::X) as usize
 }
 
@@ -184,6 +212,7 @@ fn takes_attention(q: &[usize], state: &[usize]) -> bool {
         && d.is_multiple_of(64)
         && core::CHUNK_BYTES.is_multiple_of(d * 4)
         && group * d <= core::MAX_QUERY
+        && hq * d <= core::MAX_INPUT
         && s.is_multiple_of(rows_per_chunk)
         && group * s.next_multiple_of(16) <= core::MAX_SCORES
 }
@@ -220,8 +249,7 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
             return None;
         };
         let residual = if a == product { b } else { a };
-        let rows = graph.node(product).ty.shape.last().copied()?;
-        let fits = rows.div_ceil(core::BLOCK * CORES) * core::BLOCK <= core::MAX_RESIDUAL;
+        let fits = graph.node(product).ty.shape.last().copied()? <= core::MAX_INPUT;
         let same = graph.node(residual).ty == graph.node(product).ty;
         (matches!(node.op, Op::Add) && same && fits && residual < product)
             .then_some(End::Residual { add, residual })
@@ -529,16 +557,12 @@ impl Context<'_> {
 
         let operation = |t: usize| {
             let task = |(core, first, units): (usize, usize, usize)| {
-                let mut inputs = vec![input(
-                    ARG_POOL,
-                    self.offset(source) + t * columns * 4,
-                    columns * 4,
-                )];
+                let mut inputs = Vec::new();
                 let mut command = vec![
                     command::MATRIX_VECTOR,
                     (block_bytes / core::CHUNK_BYTES) as u32,
                     (columns / 16) as u32,
-                    core::chunks(columns * 4) as u32,
+                    0,
                 ];
                 match norm {
                     Some((weight, words)) => {
@@ -550,15 +574,10 @@ impl Context<'_> {
                 }
                 command.push(self.lowerer.routines[routine as usize]);
                 let (start, end) = (first * core::BLOCK, (first + units) * core::BLOCK);
-                match residual {
-                    Some(r) => {
-                        let bytes = (end - start) * 4;
-                        let offset = self.offset(r) + (t * total + start) * 4;
-                        inputs.push(input(ARG_POOL, offset, bytes));
-                        command.push(core::chunks(bytes) as u32);
-                    }
-                    None => command.push(0),
-                }
+                command.push(match residual {
+                    Some(_) => input_address(1, start * 4),
+                    None => 0,
+                });
                 command.extend([units as u32, blocks as u32, (dtype == DType::Q8) as u32]);
                 let (weights, bytes) = linear.shares[core];
                 inputs.push(input(ARG_WEIGHTS, weights, bytes));
@@ -577,7 +596,12 @@ impl Context<'_> {
                     outputs,
                 }
             };
-            shares(total / core::BLOCK).map(task).collect()
+            let mut broadcasts = vec![(self.offset(source) + t * columns * 4, columns * 4)];
+            broadcasts.extend(residual.map(|r| (self.offset(r) + t * total * 4, total * 4)));
+            Operation {
+                tasks: shares(total / core::BLOCK).map(task).collect(),
+                broadcasts,
+            }
         };
         (0..tokens).map(operation).collect()
     }
@@ -593,8 +617,7 @@ impl Context<'_> {
             Op::Add | Op::Mul | Op::Silu => {
                 let count = node.ty.num_elements();
                 let supported = (node.inputs.iter()).all(|&i| graph.node(i).ty.dtype == DType::F32)
-                    && count.is_multiple_of(16)
-                    && count <= CORES * core::MAX_LANES;
+                    && count.is_multiple_of(16);
                 if !supported {
                     return None;
                 }
@@ -603,50 +626,68 @@ impl Context<'_> {
                     Op::Mul => Routine::Mul,
                     _ => Routine::Silu,
                 };
-                let task = |(core, first, vectors): (usize, usize, usize)| {
-                    let (start, bytes) = (first * 64, vectors * 64);
-                    Task {
-                        core,
-                        command: vec![
-                            command::MAP,
-                            routines[routine as usize],
-                            (node.inputs.len() == 2) as u32,
-                            core::chunks(bytes) as u32,
-                        ],
-                        inputs: (0..node.inputs.len())
-                            .map(|i| input(ARG_POOL, offset(i) + start, bytes))
+                // `f(b)` takes the only input. Pieces of what input buffers
+                // hold, from byte `piece`.
+                let b = node.inputs.len() - 1;
+                let operation = |piece: usize| {
+                    let task = |(core, first, vectors): (usize, usize, usize)| {
+                        let start = first * 64;
+                        Task {
+                            core,
+                            command: vec![
+                                command::MAP,
+                                routines[routine as usize],
+                                input_address(0, start),
+                                vectors as u32,
+                                input_address(b, start),
+                            ],
+                            inputs: Vec::new(),
+                            local: memory::Y,
+                            outputs: vec![(y + piece + start, vectors * 16)],
+                        }
+                    };
+                    let bytes = (count * 4 - piece).min(core::MAX_INPUT * 4);
+                    Operation {
+                        tasks: shares(bytes / 64).map(task).collect(),
+                        broadcasts: (0..node.inputs.len())
+                            .map(|i| (offset(i) + piece, bytes))
                             .collect(),
-                        local: memory::Y,
-                        outputs: vec![(y + start, vectors * 16)],
                     }
                 };
-                Some(vec![shares(count / 16).map(task).collect()])
+                Some(
+                    (0..count * 4)
+                        .step_by(core::MAX_INPUT * 4)
+                        .map(operation)
+                        .collect(),
+                )
             }
             Op::RmsNorm { eps } if takes_norm(graph, id) => {
                 let length = graph.node(node.inputs[1]).ty.num_elements();
-                let rows = node.ty.num_elements() / length;
-                let task = |row: usize| {
+                let (rows, bytes) = (node.ty.num_elements() / length, length * 4);
+                let task = |core: usize, row: usize| {
                     let mut command = vec![
                         command::RMS_NORM,
-                        core::chunks(length * 4) as u32,
+                        input_address(0, core * bytes),
                         core::chunks(length * 2) as u32,
                         (length / 16) as u32,
                     ];
                     command.extend(norm_words(length, eps));
                     Task {
-                        core: row % CORES,
+                        core,
                         command,
-                        inputs: vec![
-                            input(ARG_POOL, offset(0) + row * length * 4, length * 4),
-                            input(ARG_POOL, offset(1), length * 2),
-                        ],
-                        local: memory::SCRATCH,
-                        outputs: vec![(y + row * length * 4, length)],
+                        inputs: vec![input(ARG_POOL, offset(1), length * 2)],
+                        local: memory::Y,
+                        outputs: vec![(y + row * bytes, length)],
                     }
                 };
+                // Rows of a few at a time, a core each.
                 let rows: Vec<_> = (0..rows).collect();
-                let operations = rows.chunks(CORES).map(|rows| rows.iter().map(|&r| task(r)));
-                Some(operations.map(Iterator::collect).collect())
+                let each = CORES.min(core::MAX_INPUT / length);
+                let operations = rows.chunks(each).map(|rows| Operation {
+                    tasks: rows.iter().enumerate().map(|(c, &r)| task(c, r)).collect(),
+                    broadcasts: vec![(offset(0) + rows[0] * bytes, rows.len() * bytes)],
+                });
+                Some(operations.collect())
             }
             Op::Rope { .. } if takes_rope(graph, id) => {
                 let dim = node.ty.shape[2];
@@ -658,18 +699,19 @@ impl Context<'_> {
                         command::ROPE,
                         heads as u32,
                         (dim / 32) as u32,
-                        core::chunks(heads * head) as u32,
+                        input_address(0, first * head),
                         core::chunks(head) as u32,
                         (head / 2) as u32,
                     ],
-                    inputs: vec![
-                        input(ARG_POOL, offset(0) + first * head, heads * head),
-                        input(ARG_POOL, table, head),
-                    ],
+                    inputs: vec![input(ARG_POOL, table, head)],
                     local: memory::Y,
                     outputs: vec![(y + first * head, heads * dim)],
                 };
-                Some(vec![shares(node.ty.shape[1]).map(task).collect()])
+                let heads = node.ty.shape[1];
+                Some(vec![Operation {
+                    tasks: shares(heads).map(task).collect(),
+                    broadcasts: vec![(offset(0), heads * head)],
+                }])
             }
             Op::Attention if self.lowerer.attention.contains(&id) => Some(self.attention(id)),
             _ => None,
@@ -707,7 +749,7 @@ impl Context<'_> {
                     command::ATTENTION,
                     group as u32,
                     (d / 64) as u32,
-                    core::chunks(group * row) as u32,
+                    input_address(0, head * group * row),
                     core::chunks(rows * row) as u32,
                     (core::CHUNK_BYTES / row) as u32,
                     vectors as u32,
@@ -717,11 +759,7 @@ impl Context<'_> {
                     row as u32,
                     (group * d / 16) as u32,
                 ],
-                inputs: vec![
-                    input(ARG_POOL, self.offset(q) + head * group * row, group * row),
-                    rows_of(k),
-                    rows_of(v),
-                ],
+                inputs: vec![rows_of(k), rows_of(v)],
                 local: memory::Y,
                 outputs: vec![(self.offset(id) + head * group * row, group * d)],
             }
@@ -729,7 +767,10 @@ impl Context<'_> {
         let heads: Vec<_> = (0..hkv).collect();
         let operations = heads.chunks(CORES).map(|heads| {
             let tasks = heads.iter().enumerate();
-            tasks.map(|(core, &head)| task(core, head)).collect()
+            Operation {
+                tasks: tasks.map(|(core, &head)| task(core, head)).collect(),
+                broadcasts: vec![(self.offset(q), hq * row)],
+            }
         });
         operations.collect()
     }
@@ -818,7 +859,7 @@ mod tests {
                 else {
                     continue;
                 };
-                for task in operations.iter().flatten() {
+                for task in operations.iter().flat_map(|o| &o.tasks) {
                     let streamed: usize = task.inputs.iter().map(|i| i.bytes).sum();
                     assert_eq!(streamed, core::input_bytes(&task.command), "{task:?}");
                 }
@@ -833,9 +874,9 @@ mod tests {
         let row = 3 * 64 * 4;
         let cache = |state: NodeId| offsets[state as usize] + 5 * row;
         let rope = lowered(rope_k);
-        assert_eq!(rope[0][0].outputs, [(cache(k_cache), 64)]);
+        assert_eq!(rope[0].tasks[0].outputs, [(cache(k_cache), 64)]);
         let qkv = lowered(qkv);
-        let last = qkv[0].last().unwrap();
+        let last = qkv[0].tasks.last().unwrap();
         // The last of 60 blocks over 8 cores: 7 blocks, of the rows of v.
         assert_eq!(
             last.outputs.last(),
