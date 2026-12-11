@@ -19,8 +19,8 @@ mod math;
 use std::{cell::Cell, ops::Range as Words};
 
 use crate::{
-    Bf16, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, HwContextDesc, Memory,
-    SyncDirection,
+    ArrayInfo, Bf16, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, Device,
+    HwContextDesc, Memory, NotSupportedError, SyncDirection,
     aie2::{BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
     amdxdna::{Buffer, CommandEncoder, Context, HwContext},
     ir::{Graph, NodeId, Op},
@@ -212,6 +212,72 @@ fn encode(p: &mut Program, operation: &Operation, sizes: [usize; 2]) {
     }
 }
 
+/// Whether the code is for an array: AIE-ML, version 1.1 to the driver,
+/// with a row of shim tiles and a row of memory tiles under the cores.
+fn supports(array: &ArrayInfo) -> bool {
+    let (shim, memory) = (array.shim, array.mem);
+    array.version == [1, 1]
+        && array.rows == PARTITION.rows as u16
+        && array.columns >= COLUMNS as u16
+        && (shim.start, shim.count, memory.start, memory.count) == (0, 1, 1, 1)
+}
+
+/// The NPU that sessions run on.
+pub(crate) fn device() -> Result<Device, NotSupportedError> {
+    let context = Context::init(ContextDesc::default())?;
+    let capabilities = context.capabilities();
+    let array = &capabilities.array;
+    if !supports(array) {
+        return Err(NotSupportedError::NoSupportedDeviceFound);
+    }
+    let info = context.device_information();
+    let [vendor, id, revision] = info.pci_id;
+    let mut details = vec![
+        ("node".to_string(), info.path.display().to_string()),
+        (
+            "PCI".to_string(),
+            format!("{vendor:04x}:{id:04x} rev {revision:02x}"),
+        ),
+    ];
+    if let Some([major, minor, patch, build]) = capabilities.firmware_version {
+        let version = format!("{major}.{minor}.{patch}.{build}");
+        details.push(("firmware".to_string(), version));
+    }
+    let [major, minor] = array.version;
+    details.push((
+        "array".to_string(),
+        format!(
+            "AIE {major}.{minor}, {} columns x {} rows",
+            array.columns, array.rows
+        ),
+    ));
+    for (kind, rows) in [
+        ("shim", array.shim),
+        ("mem", array.mem),
+        ("core", array.core),
+    ] {
+        details.push((
+            format!("{kind} rows"),
+            format!(
+                "{}..{}: {} DMA channels, {} locks",
+                rows.start,
+                rows.start + rows.count,
+                rows.dma_channels,
+                rows.locks
+            ),
+        ));
+    }
+    for clock in &capabilities.clocks {
+        let frequency = format!("{} MHz", clock.frequency_mhz);
+        details.push((format!("{} clock", clock.name), frequency));
+    }
+    Ok(Device {
+        name: info.device_name.clone(),
+        driver: format!("{} {}", info.driver_name, info.driver_info),
+        details,
+    })
+}
+
 impl Backend {
     /// Sets up the NPU for a graph whose values are at `offsets` in a pool
     /// of `pool_size` bytes, or `None` if there is no NPU.
@@ -227,15 +293,8 @@ impl Backend {
                 return None;
             }
         };
-        // The code is for AIE-ML, version 1.1 to the driver, with a row of
-        // shim tiles and a row of memory tiles under the cores.
         let array = &context.capabilities().array;
-        let (shim, memory) = (array.shim, array.mem);
-        if array.version != [1, 1]
-            || array.rows != PARTITION.rows as u16
-            || array.columns < COLUMNS as u16
-            || (shim.start, shim.count, memory.start, memory.count) != (0, 1, 1, 1)
-        {
+        if !supports(array) {
             log::info!("No NPU this code is for: {array:?}");
             return None;
         }

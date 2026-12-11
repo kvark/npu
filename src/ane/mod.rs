@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::{
-    Bf16,
+    Bf16, Device, NotSupportedError,
     ir::{DType, Graph, NodeId, Op},
     session::Step,
 };
@@ -64,6 +64,24 @@ pub(crate) struct Backend {
     constants: HashSet<NodeId>,
     /// Programs of the segments, if compiled with the current parameters.
     compiled: Vec<Compiled>,
+}
+
+/// The Neural Engine that sessions run on.
+pub(crate) fn device() -> Result<Device, NotSupportedError> {
+    let info = sys::info().ok_or(NotSupportedError::NoSupportedDeviceFound)?;
+    let name = match info.chip.is_empty() {
+        true => "Apple Neural Engine".to_string(),
+        false => format!("{} Neural Engine", info.chip),
+    };
+    Ok(Device {
+        name,
+        driver: "aned, through AppleNeuralEngine.framework".to_string(),
+        details: vec![
+            ("architecture".to_string(), info.architecture),
+            ("cores".to_string(), info.cores.to_string()),
+            ("macOS build".to_string(), info.build),
+        ],
+    })
 }
 
 /// Whether a tensor of the shape of a node can be an input or output.

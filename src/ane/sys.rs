@@ -75,6 +75,49 @@ pub(super) fn available() -> bool {
     })
 }
 
+/// What the framework tells of the Neural Engine.
+pub(super) struct Info {
+    /// The architecture, like `h15g`.
+    pub architecture: String,
+    pub cores: u32,
+    /// The build of the system, whose compiler the programs go through.
+    pub build: String,
+    /// The chip, like `Apple M3`.
+    pub chip: String,
+}
+
+pub(super) fn info() -> Option<Info> {
+    if !available() {
+        return None;
+    }
+    let mut chip = [0u8; 128];
+    let mut size = chip.len();
+    let name = c"machdep.cpu.brand_string";
+    let found = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            chip.as_mut_ptr() as *mut c_void,
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    } == 0;
+    let chip = match found {
+        true => CStr::from_bytes_until_nul(&chip[..size])
+            .map_or(String::new(), |c| c.to_string_lossy().into_owned()),
+        false => String::new(),
+    };
+    pooled(|| unsafe {
+        let class = class(c"_ANEDeviceInfo");
+        Some(Info {
+            architecture: describe(send!(Id; class, "aneArchitectureType")),
+            cores: send!(u32; class, "numANECores"),
+            build: describe(send!(Id; class, "buildVersion")),
+            chip,
+        })
+    })
+}
+
 /// Runs `f` in an autorelease pool.
 fn pooled<T>(f: impl FnOnce() -> T) -> T {
     let pool = unsafe { objc_autoreleasePoolPush() };
