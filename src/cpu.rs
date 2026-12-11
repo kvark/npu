@@ -1,0 +1,272 @@
+//! Reference implementation of every operation on the host CPU.
+//!
+//! It defines what the operations compute, runs whatever a device cannot,
+//! and is what device results are checked against.
+
+use crate::ir::{Bf16, DType, Node, Op, TensorType};
+
+/// A value as stored in memory, readable as `f32`.
+pub trait Scalar: Copy + Send + Sync {
+    fn to_f32(self) -> f32;
+}
+
+impl Scalar for f32 {
+    fn to_f32(self) -> f32 {
+        self
+    }
+}
+
+impl Scalar for Bf16 {
+    fn to_f32(self) -> f32 {
+        f32::from_bits((self.0 as u32) << 16)
+    }
+}
+
+/// Storage of one tensor.
+#[derive(Clone, Copy)]
+pub(crate) struct Tensor<'a> {
+    pub data: *mut u8,
+    pub ty: &'a TensorType,
+}
+
+impl Tensor<'_> {
+    /// # Safety
+    /// The storage holds `ty` and nothing else accesses it mutably.
+    unsafe fn slice<T>(&self) -> &[T] {
+        let len = self.ty.size() / size_of::<T>();
+        unsafe { std::slice::from_raw_parts(self.data as *const T, len) }
+    }
+
+    /// # Safety
+    /// The storage holds `ty` and nothing else accesses it.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn slice_mut<T>(&self) -> &mut [T] {
+        let len = self.ty.size() / size_of::<T>();
+        unsafe { std::slice::from_raw_parts_mut(self.data as *mut T, len) }
+    }
+}
+
+/// Computes `node` from its `inputs` into `output`. Nodes whose result
+/// aliases an input are updated in place, with `output` pointing there.
+///
+/// # Safety
+/// Tensors must match the node's types, and `output` must not overlap the
+/// inputs other than through [`Op::alias`].
+pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
+    let dtype = |i: usize| inputs[i].ty.dtype;
+    let shape = |i: usize| &inputs[i].ty.shape[..];
+    if node.inputs.is_empty() || node.op == Op::Reshape {
+        return;
+    }
+    unsafe {
+        let out = output.slice_mut::<f32>();
+        match node.op {
+            Op::Input { .. } | Op::Parameter { .. } | Op::State { .. } | Op::Reshape => {
+                unreachable!()
+            }
+            Op::Gather => {
+                let ids = inputs[1].slice::<u32>();
+                match dtype(0) {
+                    DType::F32 => gather(inputs[0].slice::<f32>(), ids, out),
+                    DType::BF16 => gather(inputs[0].slice::<Bf16>(), ids, out),
+                    DType::U32 => unreachable!(),
+                }
+            }
+            Op::MatMul { transpose_b } => {
+                let &[m, k] = shape(0) else { unreachable!() };
+                let a = inputs[0].slice::<f32>();
+                let dims = [m, k, out.len() / m];
+                match dtype(1) {
+                    DType::F32 => matmul(a, inputs[1].slice::<f32>(), out, dims, transpose_b),
+                    DType::BF16 => matmul(a, inputs[1].slice::<Bf16>(), out, dims, transpose_b),
+                    DType::U32 => unreachable!(),
+                }
+            }
+            Op::Add | Op::Mul => {
+                let (a, b) = (inputs[0].slice::<f32>(), inputs[1].slice::<f32>());
+                let f = if node.op == Op::Add {
+                    |x: f32, y: f32| x + y
+                } else {
+                    |x: f32, y: f32| x * y
+                };
+                for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                    *o = f(x, y);
+                }
+            }
+            Op::Silu => {
+                for (o, &x) in out.iter_mut().zip(inputs[0].slice::<f32>()) {
+                    *o = x / (1.0 + (-x).exp());
+                }
+            }
+            Op::RmsNorm { eps } => {
+                let x = inputs[0].slice::<f32>();
+                match dtype(1) {
+                    DType::F32 => rms_norm(x, inputs[1].slice::<f32>(), eps, out),
+                    DType::BF16 => rms_norm(x, inputs[1].slice::<Bf16>(), eps, out),
+                    DType::U32 => unreachable!(),
+                }
+            }
+            Op::Rope { theta } => {
+                let &[_, heads, dim] = shape(0) else {
+                    unreachable!()
+                };
+                let pos = inputs[1].slice::<u32>()[0];
+                rope(inputs[0].slice::<f32>(), pos, theta, [heads, dim], out);
+            }
+            Op::Write => {
+                let value = inputs[1].slice::<f32>();
+                let start = inputs[2].slice::<u32>()[0] as usize * (value.len() / shape(1)[0]);
+                out[start..start + value.len()].copy_from_slice(value);
+            }
+            Op::Attention => {
+                let (&[_, hq, d], &[s, hkv, _]) = (shape(0), shape(1)) else {
+                    unreachable!()
+                };
+                let (q, k, v) = (inputs[0].slice(), inputs[1].slice(), inputs[2].slice());
+                let pos = inputs[3].slice::<u32>()[0] as usize;
+                attention(q, k, v, [s, hq, hkv, d], pos, out);
+            }
+        }
+    }
+}
+
+fn gather<T: Scalar>(table: &[T], ids: &[u32], out: &mut [f32]) {
+    let d = out.len() / ids.len();
+    for (row, &id) in out.chunks_exact_mut(d).zip(ids) {
+        let src = &table[id as usize * d..][..d];
+        for (o, &x) in row.iter_mut().zip(src) {
+            *o = x.to_f32();
+        }
+    }
+}
+
+fn dot<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
+    const LANES: usize = 16;
+    let mut acc = [0.0f32; LANES];
+    let ((a_chunks, a_tail), (b_chunks, b_tail)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    for (x, y) in a_chunks.iter().zip(b_chunks) {
+        for i in 0..LANES {
+            acc[i] += x[i] * y[i].to_f32();
+        }
+    }
+    let tail: f32 = a_tail
+        .iter()
+        .zip(b_tail)
+        .map(|(&x, &y)| x * y.to_f32())
+        .sum();
+    acc.iter().sum::<f32>() + tail
+}
+
+/// Multiply-adds per thread worth splitting a matrix product for.
+const MIN_WORK_PER_THREAD: usize = 1 << 20;
+
+fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3], bt: bool) {
+    if !bt {
+        out.fill(0.0);
+        for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+            for (&x, b_row) in a_row.iter().zip(b.chunks_exact(n)) {
+                for (o, &y) in out_row.iter_mut().zip(b_row) {
+                    *o += x * y.to_f32();
+                }
+            }
+        }
+        return;
+    }
+    // Split the columns between threads: each reads its part of `b` once.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = threads.min(m * n * k / MIN_WORK_PER_THREAD).max(1);
+    let columns = n.div_ceil(threads);
+    let compute = |n0: usize, n1: usize, out: &mut [f32]| {
+        for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+            for (j, o) in out_row[n0..n1].iter_mut().enumerate() {
+                *o = dot(a_row, &b[(n0 + j) * k..][..k]);
+            }
+        }
+    };
+    if threads == 1 {
+        return compute(0, n, out);
+    }
+    let out_ptr = out.as_mut_ptr() as usize;
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let (n0, n1) = (t * columns, ((t + 1) * columns).min(n));
+            scope.spawn(move || {
+                // Threads write disjoint columns of every row.
+                let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, m * n) };
+                compute(n0, n1, out)
+            });
+        }
+    });
+}
+
+fn rms_norm<T: Scalar>(x: &[f32], weight: &[T], eps: f32, out: &mut [f32]) {
+    let d = weight.len();
+    for (row, out_row) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+        let mean_square = row.iter().map(|v| v * v).sum::<f32>() / d as f32;
+        let scale = 1.0 / (mean_square + eps).sqrt();
+        for ((o, &v), &w) in out_row.iter_mut().zip(row).zip(weight) {
+            *o = v * scale * w.to_f32();
+        }
+    }
+}
+
+fn rope(x: &[f32], pos: u32, theta: f32, [heads, dim]: [usize; 2], out: &mut [f32]) {
+    let half = dim / 2;
+    for (t, (row, out_row)) in x
+        .chunks_exact(heads * dim)
+        .zip(out.chunks_exact_mut(heads * dim))
+        .enumerate()
+    {
+        let position = (pos as usize + t) as f32;
+        for i in 0..half {
+            let frequency = theta.powf(-2.0 * i as f32 / dim as f32);
+            let (sin, cos) = (position * frequency).sin_cos();
+            for h in 0..heads {
+                let (x1, x2) = (row[h * dim + i], row[h * dim + half + i]);
+                out_row[h * dim + i] = x1 * cos - x2 * sin;
+                out_row[h * dim + half + i] = x2 * cos + x1 * sin;
+            }
+        }
+    }
+}
+
+fn attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    [s, hq, hkv, d]: [usize; 4],
+    pos: usize,
+    out: &mut [f32],
+) {
+    let scale = 1.0 / (d as f32).sqrt();
+    let mut scores = vec![0.0f32; s];
+    for (t, (q_row, out_row)) in q
+        .chunks_exact(hq * d)
+        .zip(out.chunks_exact_mut(hq * d))
+        .enumerate()
+    {
+        let len = pos + t + 1;
+        assert!(len <= s, "attention past the end of the cache");
+        for h in 0..hq {
+            let kv = h / (hq / hkv);
+            let query = &q_row[h * d..][..d];
+            let mut max = f32::NEG_INFINITY;
+            for (j, score) in scores[..len].iter_mut().enumerate() {
+                *score = dot(query, &k[(j * hkv + kv) * d..][..d]) * scale;
+                max = max.max(*score);
+            }
+            let mut sum = 0.0;
+            for score in scores[..len].iter_mut() {
+                *score = (*score - max).exp();
+                sum += *score;
+            }
+            let o = &mut out_row[h * d..][..d];
+            o.fill(0.0);
+            for (j, &p) in scores[..len].iter().enumerate() {
+                for (o, &x) in o.iter_mut().zip(&v[(j * hkv + kv) * d..][..d]) {
+                    *o += p / sum * x;
+                }
+            }
+        }
+    }
+}
