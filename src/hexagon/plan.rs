@@ -15,7 +15,7 @@ use super::{
     program::COMMAND_WORDS,
 };
 use crate::{
-    ir::{DType, Graph, NodeId, Op},
+    ir::{DType, Graph, NodeId, Op, Unary},
     session::Step,
 };
 
@@ -168,7 +168,7 @@ fn supported(graph: &Graph, id: NodeId) -> bool {
             let n = *shape(id).last().unwrap();
             shape(i[1]) == [n] && n % 32 == 0 && dtype(i[1]) == DType::F32
         }
-        Op::Silu | Op::Gelu => true,
+        Op::Unary(Unary::Silu | Unary::Gelu) => true,
         Op::LayerNorm { .. } => {
             let d = *shape(id).last().unwrap();
             d % 32 == 0 && dtype(i[1]) == DType::F32 && dtype(i[2]) == DType::F32
@@ -185,7 +185,7 @@ fn supported(graph: &Graph, id: NodeId) -> bool {
         }
         Op::Rope { .. } => shape(id)[2] % 64 == 0,
         Op::Write => dtype(i[0]) == DType::F32,
-        Op::Attention | Op::FullAttention => {
+        Op::Attention { .. } => {
             let (&[_, _, d], &[s, _, _]) = (shape(i[0]), shape(i[1])) else {
                 return false;
             };
@@ -308,15 +308,15 @@ impl Plan {
                     bits(eps),
                 ]
             }
-            Op::Add | Op::Mul | Op::Silu | Op::Gelu => {
+            Op::Add | Op::Mul | Op::Unary(Unary::Silu | Unary::Gelu) => {
                 let kernel = match node.op {
                     Op::Add => Kernel::Add,
                     Op::Mul => Kernel::Mul,
-                    Op::Silu => Kernel::Silu,
+                    Op::Unary(Unary::Silu) => Kernel::Silu,
                     _ => Kernel::Gelu,
                 };
                 let n = node.ty.num_elements();
-                let b = if matches!(node.op, Op::Silu | Op::Gelu) {
+                let b = if matches!(node.op, Op::Unary(_)) {
                     i[0]
                 } else {
                     i[1]
@@ -474,12 +474,11 @@ impl Plan {
                 let words = [at(i[0]), table as u32, at(id), t as u32, h as u32];
                 [&[Kernel::Rope as u32][..], &words, &[d as u32 / 2]].concat()
             }
-            Op::Attention | Op::FullAttention => {
+            Op::Attention { causal } => {
                 let (&[t, hq, d], &[s, hkv, _]) = (&shape(i[0])[..], &shape(i[1])[..]) else {
                     unreachable!()
                 };
                 self.scratch_size = self.scratch_size.max(s * 4);
-                let causal = node.op == Op::Attention;
                 if causal {
                     self.segments[segment].patches.push(Patch::Word {
                         command: index,

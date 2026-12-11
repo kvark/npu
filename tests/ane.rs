@@ -6,7 +6,7 @@
 
 #![cfg(target_vendor = "apple")]
 
-use npu::{Bf16, DType, Graph, Session, TensorType};
+use npu::{Bf16, DType, Graph, Session, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -190,7 +190,7 @@ fn silu() {
     for count in [16, 1536] {
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[1, count]));
-        let y = g.silu(x);
+        let y = g.unary(Unary::Silu, x);
         g.set_outputs(&[y]);
         compare(g, 0, 2e-3);
     }
@@ -202,7 +202,7 @@ fn silu_ranges() {
     let count = 4096;
     let mut g = Graph::new();
     let x = g.input("x", TensorType::f32(&[1, count]));
-    let y = g.silu(x);
+    let y = g.unary(Unary::Silu, x);
     g.set_outputs(&[y]);
     let Some(mut npu) = on_npu(g.clone()) else {
         return;
@@ -304,7 +304,7 @@ fn fused() {
         let [wg, wu] = ["gate", "up"].map(|n| matrix(&mut g, n, 1536, 576));
         let gate = g.matmul_bt(h, wg);
         let up = g.matmul_bt(h, wu);
-        let gate = g.silu(gate);
+        let gate = g.unary(Unary::Silu, gate);
         let m = g.mul(gate, up);
         let wd = matrix(&mut g, "down", 576, 1536);
         let down = g.matmul_bt(m, wd);

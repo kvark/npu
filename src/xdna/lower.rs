@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     Bf16, DType,
-    ir::{Graph, NodeId, Op},
+    ir::{Graph, NodeId, Op, Unary},
 };
 
 /// Part of a core's input: bytes from an offset of a buffer argument.
@@ -289,7 +289,9 @@ fn takes_map(graph: &Graph, id: NodeId) -> Result<(), String> {
         let dtype = ty.dtype;
         require(dtype == DType::F32, || format!("an input in {dtype:?}"))?;
         let values = ty.num_elements();
-        require(values == count, || format!("an input of {values} values, not {count}"))?;
+        require(values == count, || {
+            format!("an input of {values} values, not {count}")
+        })?;
     }
     require(count.is_multiple_of(16), || {
         format!("{count} values, not a multiple of 16")
@@ -319,7 +321,7 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
         }
     }
     let swiglu = |gate: NodeId, up: NodeId| {
-        let silu = only_user(gate).filter(|&s| matches!(graph.node(s).op, Op::Silu))?;
+        let silu = only_user(gate).filter(|&s| graph.node(s).op == Op::Unary(Unary::Silu))?;
         let mul = only_user(silu)?;
         let node = graph.node(mul);
         let operands = node.inputs[..] == [silu, up] || node.inputs[..] == [up, silu];
@@ -508,7 +510,9 @@ impl Lowerer {
         };
         for id in 0..nodes.len() as NodeId {
             let node = graph.node(id);
-            let Op::Attention = node.op else { continue };
+            let Op::Attention { causal: true } = node.op else {
+                continue;
+            };
             let writes = node.inputs[1..3].iter().map(|&write| {
                 let w = graph.node(write);
                 let Op::Write = w.op else {
@@ -589,7 +593,7 @@ impl Lowerer {
             Op::MatMul { .. } => takes_product(graph, id),
             Op::RmsNorm { .. } => takes_norm(graph, id),
             Op::Rope { .. } => takes_rope(graph, id),
-            Op::Add | Op::Mul | Op::Silu => takes_map(graph, id),
+            Op::Add | Op::Mul | Op::Unary(Unary::Silu) => takes_map(graph, id),
             _ => Ok(()),
         };
         why.err().unwrap_or_else(|| "no NPU kernel".into())
@@ -742,7 +746,7 @@ impl Context<'_> {
         let offset = |i: usize| self.offset(node.inputs[i]);
         let routines = &self.lowerer.routines;
         match node.op {
-            Op::Add | Op::Mul | Op::Silu if takes_map(graph, id).is_ok() => {
+            Op::Add | Op::Mul | Op::Unary(Unary::Silu) if takes_map(graph, id).is_ok() => {
                 let count = node.ty.num_elements();
                 let routine = match node.op {
                     Op::Add => Routine::Add,
@@ -836,7 +840,9 @@ impl Context<'_> {
                     broadcasts: vec![(offset(0), heads * head)],
                 }])
             }
-            Op::Attention if self.lowerer.attention.contains(&id) => Some(self.attention(id)),
+            Op::Attention { .. } if self.lowerer.attention.contains(&id) => {
+                Some(self.attention(id))
+            }
             _ => None,
         }
     }
@@ -939,7 +945,7 @@ mod tests {
         let wu = matrix(&mut g, "up", 1536, 576);
         let gate = g.matmul_bt(h, wg);
         let up = g.matmul_bt(h, wu);
-        let gate = g.silu(gate);
+        let gate = g.unary(Unary::Silu, gate);
         let m = g.mul(gate, up);
         let wd = matrix(&mut g, "down", 576, 1536);
         let down = g.matmul_bt(m, wd);

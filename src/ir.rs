@@ -78,6 +78,40 @@ impl Element for u32 {
     const DTYPE: DType = DType::U32;
 }
 
+/// Functions of each value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unary {
+    Neg,
+    Abs,
+    Exp,
+    Log,
+    /// `1 / x`.
+    Recip,
+    Sqrt,
+    /// `1 / sqrt(x)`.
+    Rsqrt,
+    Erf,
+    Sin,
+    Cos,
+    Tanh,
+    Sigmoid,
+    /// `max(x, 0)`.
+    Relu,
+    /// `x * sigmoid(x)`.
+    Silu,
+    /// `x * (1 + erf(x / sqrt(2))) / 2`.
+    Gelu,
+    /// GELU in the tanh form: `x * sigmoid(2 sqrt(2 / pi) (x + 0.044715 x^3))`.
+    GeluTanh,
+}
+
+/// Reductions of the last axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reduce {
+    Sum,
+    Max,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TensorType {
     pub shape: Vec<usize>,
@@ -119,13 +153,21 @@ impl fmt::Display for TensorType {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     /// Data provided for every run.
-    Input { name: String },
+    Input {
+        name: String,
+    },
     /// Weights, bound once.
-    Parameter { name: String },
+    Parameter {
+        name: String,
+    },
     /// Persistent, zero-initialized tensor that keeps its value between runs.
-    State { name: String },
+    State {
+        name: String,
+    },
     /// Values fixed with the graph, as little-endian bytes.
-    Constant { data: Vec<u8> },
+    Constant {
+        data: Vec<u8>,
+    },
     /// Same data, different shape.
     Reshape,
     /// `x` repeated along its axes of 1 to a shape of the same rank.
@@ -135,40 +177,82 @@ pub enum Op {
     Permute {
         perm: Vec<usize>,
     },
+    /// Inputs of the same shape but along `axis`, joined along it.
+    Concat {
+        axis: usize,
+    },
+    /// Part of `x` along `axis`, from `start`, as long as the result is.
+    Slice {
+        axis: usize,
+        start: usize,
+    },
     /// Rows of `table [V, D]` at `ids [N]`, giving `[N, D]`.
     Gather,
-    /// `a [M, K]` times `b [K, N]`, or `b [N, K]` transposed.
-    MatMul { transpose_b: bool },
+    /// `a [.., M, K]` times `b [.., K, N]`, or `b [.., N, K]` transposed, at
+    /// each index of the leading axes, which the two share.
+    MatMul {
+        transpose_b: bool,
+    },
     /// `a + b`, where `b` has the shape of `a` or of its last dimensions,
     /// repeated: a bias.
     Add,
     /// `a * b`, shaped as for [`Op::Add`].
     Mul,
-    /// `x * sigmoid(x)`.
-    Silu,
-    /// `x * Φ(x)`, of the normal distribution's `Φ`, by `erf`.
-    Gelu,
+    Unary(Unary),
+    /// `x * scale + offset`.
+    Affine {
+        scale: f32,
+        offset: f32,
+    },
+    /// The last axis of `x` reduced to one value.
+    Reduce(Reduce),
     /// `x [.., D]` normalized by its root mean square, scaled by `weight [D]`.
-    RmsNorm { eps: f32 },
+    RmsNorm {
+        eps: f32,
+    },
     /// `x [.., D]` less its mean, divided by its standard deviation, scaled
     /// by `weight [D]` and offset by `bias [D]`.
-    LayerNorm { eps: f32 },
+    LayerNorm {
+        eps: f32,
+    },
     /// Windows of `x [L, C]` for a convolution along `L`: row `t` of the
     /// result `[L', kernel C]` holds rows `stride t - kernel / 2 ..` of `x`,
     /// zeros past its ends, one after another. A convolution is then a
     /// matrix product, by weights `[C', kernel, C]`.
-    Im2col { kernel: usize, stride: usize },
+    Im2col {
+        kernel: usize,
+        stride: usize,
+    },
     /// Rotary position embedding of `x [T, H, D]` in the "rotate half" form,
     /// for positions `pos[0] + t`.
-    Rope { theta: f32 },
+    Rope {
+        theta: f32,
+    },
     /// Stores `value [T, ..]` into rows `pos[0]..` of `state [S, ..]`.
     /// The result is the updated state.
     Write,
-    /// Causal attention of `q [T, Hq, D]` over `k, v [S, Hkv, D]`: query `t`
-    /// sees rows `0..=pos[0] + t`. Heads are grouped when `Hkv < Hq`.
-    Attention,
-    /// Attention of `q [T, Hq, D]` over all rows of `k, v [S, Hkv, D]`.
-    FullAttention,
+    /// Attention of `q [T, Hq, D]` over `k, v [S, Hkv, D]`, with scores
+    /// scaled by `1 / sqrt(D)`. Heads are grouped when `Hkv < Hq`. Query `t`
+    /// sees every row, or if `causal`, rows `0..=pos[0] + t`, with `pos` the
+    /// fourth input.
+    Attention {
+        causal: bool,
+    },
+    /// Convolution of `x [N, C, H, W]` by `w [O, C / groups, KH, KW]`: output
+    /// channel `o` reads the input channels of group `o / (O / groups)`. The
+    /// result is `[N, O, (H + 2 padding - KH) / stride + 1, ..]`.
+    Conv {
+        stride: [usize; 2],
+        padding: [usize; 2],
+        groups: usize,
+    },
+    /// Maxima of the windows of `x [N, C, H, W]`, placed as [`Op::Conv`]
+    /// places them. Padding is never the maximum.
+    MaxPool {
+        window: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    },
 }
 
 impl Op {
@@ -330,22 +414,29 @@ impl Graph {
 
     #[track_caller]
     fn matmul_impl(&mut self, a: NodeId, b: NodeId, transpose_b: bool) -> NodeId {
-        let (&[m, k], &[b0, b1]) = (self.shape(a), self.shape(b)) else {
-            panic!("matmul operands must be 2D")
+        let (sa, sb) = (self.shape(a), self.shape(b));
+        let rank = sa.len();
+        assert!(rank >= 2 && sb.len() == rank, "matmul of {sa:?} by {sb:?}");
+        assert_eq!(sa[..rank - 2], sb[..rank - 2], "matmul batches differ");
+        let (bk, n) = match transpose_b {
+            true => (sb[rank - 1], sb[rank - 2]),
+            false => (sb[rank - 2], sb[rank - 1]),
         };
-        let (bk, n) = if transpose_b { (b1, b0) } else { (b0, b1) };
-        assert_eq!(k, bk, "matmul inner dimensions differ");
+        assert_eq!(sa[rank - 1], bk, "matmul inner dimensions differ");
+        let mut shape = sa.to_vec();
+        shape[rank - 1] = n;
         let op = Op::MatMul { transpose_b };
-        self.add_node(op, &[a, b], TensorType::f32(&[m, n]))
+        self.add_node(op, &[a, b], TensorType::f32(&shape))
     }
 
-    /// `a [M, K] x b [K, N]`.
+    /// `a [M, K] x b [K, N]`, batched over leading axes.
     #[track_caller]
     pub fn matmul(&mut self, a: NodeId, b: NodeId) -> NodeId {
         self.matmul_impl(a, b, false)
     }
 
-    /// `a [M, K] x b [N, K]^T`, the layout of linear layer weights.
+    /// `a [M, K] x b [N, K]^T`, the layout of linear layer weights, batched
+    /// over leading axes.
     #[track_caller]
     pub fn matmul_bt(&mut self, a: NodeId, b: NodeId) -> NodeId {
         self.matmul_impl(a, b, true)
@@ -368,17 +459,14 @@ impl Graph {
         self.add_node(Op::Add, &[a, b], ty)
     }
 
-    pub fn gelu(&mut self, x: NodeId) -> NodeId {
-        let ty = TensorType::f32(self.shape(x));
-        self.add_node(Op::Gelu, &[x], ty)
+    /// [`Unary::Silu`] of `x`.
+    pub fn silu(&mut self, x: NodeId) -> NodeId {
+        self.unary(Unary::Silu, x)
     }
 
-    #[track_caller]
-    pub fn layer_norm(&mut self, x: NodeId, weight: NodeId, bias: NodeId, eps: f32) -> NodeId {
-        assert_eq!(self.shape(x).last(), self.shape(weight).last());
-        assert_eq!(self.shape(weight), self.shape(bias));
-        let ty = TensorType::f32(self.shape(x));
-        self.add_node(Op::LayerNorm { eps }, &[x, weight, bias], ty)
+    /// [`Unary::Gelu`] of `x`.
+    pub fn gelu(&mut self, x: NodeId) -> NodeId {
+        self.unary(Unary::Gelu, x)
     }
 
     /// See [`Op::Im2col`].
@@ -392,18 +480,6 @@ impl Graph {
         self.add_node(Op::Im2col { kernel, stride }, &[x], ty)
     }
 
-    /// See [`Op::FullAttention`].
-    #[track_caller]
-    pub fn full_attention(&mut self, q: NodeId, k: NodeId, v: NodeId) -> NodeId {
-        let (&[_, hq, d], &[_, hkv, dk]) = (self.shape(q), self.shape(k)) else {
-            panic!("attention q must be [T, Hq, D] and k [S, Hkv, D]")
-        };
-        assert_eq!(self.shape(k), self.shape(v));
-        assert!(d == dk && hq % hkv == 0, "attention head shapes mismatch");
-        let ty = TensorType::f32(self.shape(q));
-        self.add_node(Op::FullAttention, &[q, k, v], ty)
-    }
-
     pub fn add(&mut self, a: NodeId, b: NodeId) -> NodeId {
         self.binary(Op::Add, a, b)
     }
@@ -412,9 +488,29 @@ impl Graph {
         self.binary(Op::Mul, a, b)
     }
 
-    pub fn silu(&mut self, x: NodeId) -> NodeId {
+    #[track_caller]
+    fn elementwise(&mut self, op: Op, x: NodeId) -> NodeId {
+        assert_eq!(self.ty(x).dtype, DType::F32, "{op:?} of f32 only");
         let ty = TensorType::f32(self.shape(x));
-        self.add_node(Op::Silu, &[x], ty)
+        self.add_node(op, &[x], ty)
+    }
+
+    pub fn unary(&mut self, f: Unary, x: NodeId) -> NodeId {
+        self.elementwise(Op::Unary(f), x)
+    }
+
+    /// `x * scale + offset`.
+    pub fn affine(&mut self, x: NodeId, scale: f32, offset: f32) -> NodeId {
+        self.elementwise(Op::Affine { scale, offset }, x)
+    }
+
+    /// The last axis of `x` reduced to one value.
+    #[track_caller]
+    pub fn reduce(&mut self, f: Reduce, x: NodeId) -> NodeId {
+        assert_eq!(self.ty(x).dtype, DType::F32, "reduction of f32 only");
+        let mut shape = self.shape(x).to_vec();
+        *shape.last_mut().expect("reduction of a scalar") = 1;
+        self.add_node(Op::Reduce(f), &[x], TensorType::f32(&shape))
     }
 
     #[track_caller]
@@ -422,6 +518,14 @@ impl Graph {
         assert_eq!(self.shape(x).last(), self.shape(weight).last());
         let ty = TensorType::f32(self.shape(x));
         self.add_node(Op::RmsNorm { eps }, &[x, weight], ty)
+    }
+
+    #[track_caller]
+    pub fn layer_norm(&mut self, x: NodeId, weight: NodeId, bias: NodeId, eps: f32) -> NodeId {
+        assert_eq!(self.shape(x).last(), self.shape(weight).last());
+        assert_eq!(self.ty(weight), self.ty(bias));
+        let ty = TensorType::f32(self.shape(x));
+        self.add_node(Op::LayerNorm { eps }, &[x, weight, bias], ty)
     }
 
     #[track_caller]
@@ -439,15 +543,127 @@ impl Graph {
         self.add_node(Op::Write, &[state, value, pos], ty)
     }
 
+    /// Causal attention, from the position in `pos`, see [`Op::Attention`].
     #[track_caller]
     pub fn attention(&mut self, q: NodeId, k: NodeId, v: NodeId, pos: NodeId) -> NodeId {
+        self.attention_impl(q, k, v, Some(pos))
+    }
+
+    /// Attention over all rows, see [`Op::Attention`].
+    #[track_caller]
+    pub fn full_attention(&mut self, q: NodeId, k: NodeId, v: NodeId) -> NodeId {
+        self.attention_impl(q, k, v, None)
+    }
+
+    #[track_caller]
+    fn attention_impl(&mut self, q: NodeId, k: NodeId, v: NodeId, pos: Option<NodeId>) -> NodeId {
         let (&[_, hq, d], &[_, hkv, dk]) = (self.shape(q), self.shape(k)) else {
             panic!("attention q must be [T, Hq, D] and k [S, Hkv, D]")
         };
         assert_eq!(self.shape(k), self.shape(v));
         assert!(d == dk && hq % hkv == 0, "attention head shapes mismatch");
         let ty = TensorType::f32(self.shape(q));
-        self.add_node(Op::Attention, &[q, k, v, pos], ty)
+        let op = Op::Attention {
+            causal: pos.is_some(),
+        };
+        let inputs: Vec<NodeId> = [q, k, v].into_iter().chain(pos).collect();
+        self.add_node(op, &inputs, ty)
+    }
+
+    #[track_caller]
+    pub fn concat(&mut self, inputs: &[NodeId], axis: usize) -> NodeId {
+        let mut shape = self.shape(inputs[0]).to_vec();
+        assert!(axis < shape.len(), "concat along axis {axis} of {shape:?}");
+        shape[axis] = 0;
+        for &input in inputs {
+            let other = self.shape(input);
+            let fits = other.len() == shape.len()
+                && (other.iter().zip(&shape).enumerate()).all(|(i, (a, b))| i == axis || a == b);
+            assert!(fits, "cannot concat {other:?} to {shape:?}");
+            assert_eq!(self.ty(input).dtype, DType::F32, "concat of f32 only");
+            shape[axis] += other[axis];
+        }
+        let op = Op::Concat { axis };
+        self.add_node(op, inputs, TensorType::f32(&shape))
+    }
+
+    /// `len` entries of `x` along `axis`, from `start`.
+    #[track_caller]
+    pub fn slice(&mut self, x: NodeId, axis: usize, start: usize, len: usize) -> NodeId {
+        let mut shape = self.shape(x).to_vec();
+        assert!(
+            start + len <= shape[axis],
+            "slice past the end of {shape:?}"
+        );
+        assert_eq!(self.ty(x).dtype, DType::F32, "slice of f32 only");
+        shape[axis] = len;
+        let op = Op::Slice { axis, start };
+        self.add_node(op, &[x], TensorType::f32(&shape))
+    }
+
+    /// The output side of windows of `size` over `length` values.
+    #[track_caller]
+    fn windows(length: usize, size: usize, stride: usize, padding: usize) -> usize {
+        assert!(
+            size <= length + 2 * padding,
+            "window of {size} over {length}"
+        );
+        (length + 2 * padding - size) / stride + 1
+    }
+
+    #[track_caller]
+    pub fn conv(
+        &mut self,
+        x: NodeId,
+        w: NodeId,
+        stride: [usize; 2],
+        padding: [usize; 2],
+        groups: usize,
+    ) -> NodeId {
+        let (&[n, c, h, wide], &[o, per_group, kh, kw]) = (self.shape(x), self.shape(w)) else {
+            panic!("conv of {:?} by {:?}", self.shape(x), self.shape(w))
+        };
+        assert!(c % groups == 0 && o % groups == 0, "{groups} groups");
+        assert_eq!(c / groups, per_group, "conv channels mismatch");
+        assert_eq!(self.ty(x).dtype, DType::F32, "conv of f32 only");
+        let shape = [
+            n,
+            o,
+            Self::windows(h, kh, stride[0], padding[0]),
+            Self::windows(wide, kw, stride[1], padding[1]),
+        ];
+        let op = Op::Conv {
+            stride,
+            padding,
+            groups,
+        };
+        self.add_node(op, &[x, w], TensorType::f32(&shape))
+    }
+
+    #[track_caller]
+    pub fn max_pool(
+        &mut self,
+        x: NodeId,
+        window: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> NodeId {
+        let &[n, c, h, w] = self.shape(x) else {
+            panic!("max pool of {:?}", self.shape(x))
+        };
+        assert_eq!(self.ty(x).dtype, DType::F32, "max pool of f32 only");
+        let shape = [
+            n,
+            c,
+            Self::windows(h, window[0], stride[0], padding[0]),
+            Self::windows(w, window[1], stride[1], padding[1]),
+        ];
+        let op = Op::MaxPool {
+            window,
+            stride,
+            padding,
+        };
+        self.add_node(op, &[x], TensorType::f32(&shape))
     }
 }
 
