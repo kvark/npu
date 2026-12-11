@@ -34,6 +34,25 @@ pub use amdxdna::{Buffer, CommandEncoder, Context, HwContext, SyncPoint};
 pub use ir::{Bf16, DType, Element, Graph, NodeId, Op, TensorType};
 pub use session::Session;
 
+/// An NPU that sessions run on.
+#[derive(Clone, Debug)]
+pub struct Device {
+    /// Human-readable name.
+    pub name: String,
+    /// How the library reaches it.
+    pub driver: String,
+    /// Further facts, named in the device's own terms.
+    pub details: Vec<(String, String)>,
+}
+
+/// The NPU that [`Session::new`] runs on, or why sessions run on the CPU.
+pub fn device() -> Result<Device, NotSupportedError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return device::device();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(NotSupportedError::NoSupportedDeviceFound)
+}
+
 /// Error from the underlying platform during initialization.
 #[derive(Debug)]
 pub struct PlatformError(String);

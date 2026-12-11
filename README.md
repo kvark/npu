@@ -26,6 +26,10 @@ session.run();
 let y: &[f32] = session.output(0);
 ```
 
+The examples run on whichever NPU there is: [`info`](examples/info.rs) prints
+it, and [`gemv`](examples/gemv.rs) times a matrix-vector product on it against
+the CPU.
+
 ## SmolLM2
 
 [`examples/smollm2`](examples/smollm2/main.rs) builds
@@ -83,5 +87,4 @@ covers the whole KV cache, masked, and rope angles come from the host. Values
 headed for a KV cache are attended to straight from the program, and written
 to the cache by the host after it.
 
-Tests compare the Neural Engine with the CPU: `cargo test --release --test
-ane`.
+Tests compare the Neural Engine with the CPU: `cargo test --release`.
