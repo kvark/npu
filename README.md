@@ -49,8 +49,8 @@ tokens/s, at the start and on average over 300 tokens:
 
 | | NPU | CPU |
 |---|---|---|
-| `bf16` | 53, 43 | 42, 37 |
-| `int8` | 65, 51 | 41, 38 |
+| `bf16` | 57, 49 | 42, 37 |
+| `int8` | 78, 63 | 41, 38 |
 
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
@@ -69,7 +69,8 @@ firmware executes.
 The cores multiply only `bf16`. Activations stay `f32`: a factor splits into
 `bf16` parts that sum to it, three of them against another activation and two
 against a weight, so results follow the CPU's closely. Weights stay `bf16`,
-read straight from the checkpoint. Matrix products absorb the RMS norm before
+read straight from the checkpoint, or come as `int8` with a scale per row:
+their nibbles become `bf16` numbers next to constant high bytes. Matrix products absorb the RMS norm before
 them and a residual addition or `silu(gate) * up` after them; values headed
 for a KV cache are written straight to their row.
 
