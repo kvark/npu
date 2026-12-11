@@ -10,7 +10,7 @@
 use std::{collections::HashMap, ops::Range};
 
 use super::mil::Builder;
-use crate::ir::{Graph, NodeId, Op};
+use crate::ir::{Graph, NodeId, Op, Unary};
 
 /// Longest last dimension of a tensor.
 pub(super) const MAX_WIDTH: usize = 16384;
@@ -215,7 +215,7 @@ impl Lowerer<'_> {
                 let op = if node.op == Op::Add { "add" } else { "mul" };
                 self.binary(op, &shape, &x, &y)
             }
-            Op::Silu => {
+            Op::Unary(Unary::Silu) => {
                 // `x / (1 + exp(-x))`: the Neural Engine's own `silu`, and
                 // `sigmoid`, are off by percents.
                 let x = self.value(inputs[0]);
@@ -292,7 +292,7 @@ impl Lowerer<'_> {
                 debug_assert!(writes.contains(&id));
                 return;
             }
-            Op::Attention => self.attention(id, writes),
+            Op::Attention { .. } => self.attention(id, writes),
             _ => unreachable!("{:?} on the Neural Engine", node.op),
         };
         self.vars.insert(id, var);

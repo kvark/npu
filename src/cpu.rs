@@ -3,7 +3,7 @@
 //! It defines what the operations compute, runs whatever a device cannot,
 //! and is what device results are checked against.
 
-use crate::ir::{Bf16, DType, Node, Op, TensorType};
+use crate::ir::{Bf16, DType, Node, Op, Reduce, TensorType, Unary};
 
 /// A value as stored in memory, readable as `f32`.
 pub trait Scalar: Copy + Send + Sync {
@@ -114,6 +114,29 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     *out = x[source];
                 }
             }
+            Op::Concat { axis } => {
+                // A block of each input in turn, at each index of the axes
+                // before `axis`.
+                let inner: usize = node.ty.shape[axis + 1..].iter().product();
+                let mut at = 0;
+                while at < out.len() {
+                    for input in inputs {
+                        let block = input.ty.shape[axis] * inner;
+                        let index = at / (node.ty.shape[axis] * inner);
+                        let source = &input.slice::<f32>()[index * block..][..block];
+                        out[at..at + block].copy_from_slice(source);
+                        at += block;
+                    }
+                }
+            }
+            Op::Slice { axis, start } => {
+                let inner: usize = shape(0)[axis + 1..].iter().product();
+                let (whole, part) = (shape(0)[axis] * inner, node.ty.shape[axis] * inner);
+                let blocks = inputs[0].slice::<f32>().chunks_exact(whole);
+                for (o, block) in out.chunks_exact_mut(part).zip(blocks) {
+                    o.copy_from_slice(&block[start * inner..][..part]);
+                }
+            }
             Op::Gather => {
                 let ids = inputs[1].slice::<u32>();
                 match dtype(0) {
@@ -131,19 +154,21 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 }
             }
             Op::MatMul { transpose_b } => {
-                let &[m, k] = shape(0) else { unreachable!() };
-                let a = inputs[0].slice::<f32>();
-                let dims = [m, k, out.len() / m];
+                let (rank, a) = (shape(0).len(), inputs[0].slice::<f32>());
+                let (m, k) = (shape(0)[rank - 2], shape(0)[rank - 1]);
+                let dims = [m, k, node.ty.shape[rank - 1]];
                 match dtype(1) {
-                    DType::F32 => matmul(a, inputs[1].slice::<f32>(), out, dims, transpose_b),
-                    DType::BF16 => matmul(a, inputs[1].slice::<Bf16>(), out, dims, transpose_b),
+                    DType::F32 => batched(a, inputs[1].slice::<f32>(), out, dims, transpose_b),
+                    DType::BF16 => batched(a, inputs[1].slice::<Bf16>(), out, dims, transpose_b),
                     // Scales of the rows of `b`: of the columns of the result.
                     DType::Q8 => {
                         assert!(transpose_b, "Q8 is for the rows of a transposed matrix");
                         let (scales, values) = inputs[1].q8();
-                        matmul(a, values, out, dims, true);
-                        for row in out.chunks_exact_mut(dims[2]) {
-                            row.iter_mut().zip(scales).for_each(|(v, s)| *v *= s);
+                        batched(a, values, out, dims, true);
+                        let n = dims[2];
+                        for (row, out_row) in out.chunks_exact_mut(n).enumerate() {
+                            let scales = &scales[row / m * n..][..n];
+                            out_row.iter_mut().zip(scales).for_each(|(v, s)| *v *= s);
                         }
                     }
                     DType::U32 => unreachable!(),
@@ -163,21 +188,25 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     }
                 }
             }
-            Op::Silu => {
+            Op::Unary(f) => {
                 for (o, &x) in out.iter_mut().zip(inputs[0].slice::<f32>()) {
-                    *o = x / (1.0 + (-x).exp());
+                    *o = unary(f, x);
                 }
             }
-            Op::Gelu => {
+            Op::Affine { scale, offset } => {
                 for (o, &x) in out.iter_mut().zip(inputs[0].slice::<f32>()) {
-                    *o = 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2));
+                    *o = x * scale + offset;
                 }
             }
-            Op::LayerNorm { eps } => {
-                assert!(dtype(1) == DType::F32 && dtype(2) == DType::F32);
+            Op::Reduce(f) => {
                 let x = inputs[0].slice::<f32>();
-                let (w, b) = (inputs[1].slice::<f32>(), inputs[2].slice::<f32>());
-                layer_norm(x, w, b, eps, out);
+                let rows = x.chunks_exact(x.len() / out.len());
+                for (o, row) in out.iter_mut().zip(rows) {
+                    *o = match f {
+                        Reduce::Sum => row.iter().sum(),
+                        Reduce::Max => row.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)),
+                    };
+                }
             }
             Op::Im2col { kernel, stride } => {
                 let &[l, c] = shape(0) else { unreachable!() };
@@ -192,18 +221,20 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     }
                 }
             }
-            Op::FullAttention => {
-                let (&[_, hq, d], &[s, hkv, _]) = (shape(0), shape(1)) else {
-                    unreachable!()
-                };
-                let (q, k, v) = (inputs[0].slice(), inputs[1].slice(), inputs[2].slice());
-                attention(q, k, v, [s, hq, hkv, d], None, out);
-            }
             Op::RmsNorm { eps } => {
                 let x = inputs[0].slice::<f32>();
                 match dtype(1) {
                     DType::F32 => rms_norm(x, inputs[1].slice::<f32>(), eps, out),
                     DType::BF16 => rms_norm(x, inputs[1].slice::<Bf16>(), eps, out),
+                    DType::Q8 | DType::U32 => unreachable!(),
+                }
+            }
+            Op::LayerNorm { eps } => {
+                let x = inputs[0].slice::<f32>();
+                let (w, b) = (inputs[1], inputs[2]);
+                match dtype(1) {
+                    DType::F32 => layer_norm(x, [w.slice::<f32>(), b.slice()], eps, out),
+                    DType::BF16 => layer_norm(x, [w.slice::<Bf16>(), b.slice()], eps, out),
                     DType::Q8 | DType::U32 => unreachable!(),
                 }
             }
@@ -219,14 +250,74 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 let start = inputs[2].slice::<u32>()[0] as usize * (value.len() / shape(1)[0]);
                 out[start..start + value.len()].copy_from_slice(value);
             }
-            Op::Attention => {
+            Op::Attention { causal } => {
                 let (&[_, hq, d], &[s, hkv, _]) = (shape(0), shape(1)) else {
                     unreachable!()
                 };
                 let (q, k, v) = (inputs[0].slice(), inputs[1].slice(), inputs[2].slice());
-                let pos = inputs[3].slice::<u32>()[0] as usize;
-                attention(q, k, v, [s, hq, hkv, d], Some(pos), out);
+                let pos = causal.then(|| inputs[3].slice::<u32>()[0] as usize);
+                attention(q, k, v, [s, hq, hkv, d], pos, out);
             }
+            Op::Conv {
+                stride,
+                padding,
+                groups,
+            } => {
+                let windows = Windows::new(shape(0), &node.ty.shape, shape(1), stride, padding);
+                let x = inputs[0].slice::<f32>();
+                let channels = [shape(0)[1], node.ty.shape[1], groups];
+                match dtype(1) {
+                    DType::F32 => conv(x, inputs[1].slice::<f32>(), out, windows, channels),
+                    DType::BF16 => conv(x, inputs[1].slice::<Bf16>(), out, windows, channels),
+                    DType::Q8 | DType::U32 => unreachable!(),
+                }
+            }
+            Op::MaxPool {
+                window,
+                stride,
+                padding,
+            } => {
+                let size = [0, 0, window[0], window[1]];
+                let windows = Windows::new(shape(0), &node.ty.shape, &size, stride, padding);
+                let ([h, w], [oh, ow]) = (windows.input, windows.output);
+                let planes = inputs[0].slice::<f32>().chunks_exact(h * w);
+                for (plane, out) in planes.zip(out.chunks_exact_mut(oh * ow)) {
+                    for (i, o) in out.iter_mut().enumerate() {
+                        *o = f32::NEG_INFINITY;
+                        for offset in windows.offsets() {
+                            if let Some(at) = windows.at([i / ow, i % ow], offset) {
+                                *o = o.max(plane[at]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `f(x)`.
+pub(crate) fn unary(f: Unary, x: f32) -> f32 {
+    match f {
+        Unary::Neg => -x,
+        Unary::Abs => x.abs(),
+        Unary::Exp => x.exp(),
+        Unary::Log => x.ln(),
+        Unary::Recip => 1.0 / x,
+        Unary::Sqrt => x.sqrt(),
+        Unary::Rsqrt => 1.0 / x.sqrt(),
+        Unary::Erf => erf(x),
+        Unary::Sin => x.sin(),
+        Unary::Cos => x.cos(),
+        Unary::Tanh => x.tanh(),
+        Unary::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+        Unary::Relu => x.max(0.0),
+        Unary::Silu => x / (1.0 + (-x).exp()),
+        Unary::Gelu => 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2)),
+        Unary::GeluTanh => {
+            // 0.797.. is sqrt(2 / pi).
+            let inner = 2.0 * 0.797_884_6 * (x + 0.044715 * x * x * x);
+            x / (1.0 + (-inner).exp())
         }
     }
 }
@@ -300,18 +391,6 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
     });
 }
 
-fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], eps: f32, out: &mut [f32]) {
-    let d = weight.len();
-    for (row, out_row) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
-        let mean = row.iter().sum::<f32>() / d as f32;
-        let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
-        let scale = 1.0 / (variance + eps).sqrt();
-        for (((o, &v), &w), &b) in out_row.iter_mut().zip(row).zip(weight).zip(bias) {
-            *o = (v - mean) * scale * w + b;
-        }
-    }
-}
-
 /// The error function, from Numerical Recipes' approximation of `erfc`, of
 /// fractional error below 1.2e-7.
 pub(crate) fn erf(x: f32) -> f32 {
@@ -334,6 +413,14 @@ pub(crate) fn erf(x: f32) -> f32 {
     (if x >= 0.0 { 1.0 - erfc } else { erfc - 1.0 }) as f32
 }
 
+/// Products of `[m, k]` and `[k, n]` matrices, one after the other.
+fn batched<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3], bt: bool) {
+    let pairs = a.chunks_exact(m * k).zip(b.chunks_exact(k * n));
+    for ((a, b), out) in pairs.zip(out.chunks_exact_mut(m * n)) {
+        matmul(a, b, out, [m, k, n], bt);
+    }
+}
+
 fn rms_norm<T: Scalar>(x: &[f32], weight: &[T], eps: f32, out: &mut [f32]) {
     let d = weight.len();
     for (row, out_row) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
@@ -343,6 +430,112 @@ fn rms_norm<T: Scalar>(x: &[f32], weight: &[T], eps: f32, out: &mut [f32]) {
             *o = v * scale * w.to_f32();
         }
     }
+}
+
+fn layer_norm<T: Scalar>(x: &[f32], [weight, bias]: [&[T]; 2], eps: f32, out: &mut [f32]) {
+    let d = weight.len();
+    for (row, out_row) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+        let mean = row.iter().sum::<f32>() / d as f32;
+        let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
+        let scale = 1.0 / (variance + eps).sqrt();
+        for (((o, &v), &w), &b) in out_row.iter_mut().zip(row).zip(weight).zip(bias) {
+            *o = (v - mean) * scale * w.to_f32() + b.to_f32();
+        }
+    }
+}
+
+/// Where the windows of a convolution or a pooling are in a plane.
+struct Windows {
+    input: [usize; 2],
+    output: [usize; 2],
+    size: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+}
+
+impl Windows {
+    /// Of `[N, C, H, W]` planes into `[N, O, OH, OW]` ones, with windows the
+    /// size of the last two axes of `kernel`.
+    fn new(
+        input: &[usize],
+        output: &[usize],
+        kernel: &[usize],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> Self {
+        Self {
+            input: [input[2], input[3]],
+            output: [output[2], output[3]],
+            size: [kernel[2], kernel[3]],
+            stride,
+            padding,
+        }
+    }
+
+    /// Offsets within a window.
+    fn offsets(&self) -> impl Iterator<Item = [usize; 2]> {
+        let [kh, kw] = self.size;
+        (0..kh).flat_map(move |ky| (0..kw).map(move |kx| [ky, kx]))
+    }
+
+    /// The index in the input plane of `offset` in the window of output
+    /// `[y, x]`, unless it is padding.
+    fn at(&self, output: [usize; 2], offset: [usize; 2]) -> Option<usize> {
+        let coordinate = |axis: usize| {
+            let i =
+                (output[axis] * self.stride[axis] + offset[axis]).checked_sub(self.padding[axis]);
+            i.filter(|&i| i < self.input[axis])
+        };
+        Some(coordinate(0)? * self.input[1] + coordinate(1)?)
+    }
+}
+
+/// Runs `f` on each `len`-long piece of `out`, with its index, on threads.
+fn parallel(out: &mut [f32], len: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    let pieces = out.len() / len;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let each = pieces.div_ceil(threads.min(pieces).max(1));
+    std::thread::scope(|scope| {
+        for (t, chunk) in out.chunks_mut(each * len).enumerate() {
+            let f = &f;
+            scope.spawn(move || {
+                for (i, piece) in chunk.chunks_exact_mut(len).enumerate() {
+                    f(t * each + i, piece);
+                }
+            });
+        }
+    });
+}
+
+/// A convolution, given the channels of the input and of the output, and
+/// the groups.
+fn conv<T: Scalar>(
+    x: &[f32],
+    w: &[T],
+    out: &mut [f32],
+    windows: Windows,
+    [c, o, groups]: [usize; 3],
+) {
+    let ([h, wide], [oh, ow], [kh, kw]) = (windows.input, windows.output, windows.size);
+    let per_group = c / groups;
+    // A plane of the output for each channel of each image.
+    parallel(out, oh * ow, |index, plane| {
+        let (n, channel) = (index / o, index % o);
+        let first = channel / (o / groups) * per_group;
+        plane.fill(0.0);
+        for i in 0..per_group {
+            let input = &x[(n * c + first + i) * h * wide..][..h * wide];
+            let kernel = &w[(channel * per_group + i) * kh * kw..][..kh * kw];
+            for (offset, weight) in windows.offsets().zip(kernel) {
+                let weight = weight.to_f32();
+                for (j, out) in plane.iter_mut().enumerate() {
+                    if let Some(at) = windows.at([j / ow, j % ow], offset) {
+                        *out += weight * input[at];
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Cosine and sine of the angle of pair `i` of a rope of heads of `dim`.
