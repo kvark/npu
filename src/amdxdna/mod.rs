@@ -328,6 +328,10 @@ pub struct HwContext {
 }
 
 const COMMAND_BUFFER_SIZE: u64 = 4096;
+/// The opcode of the firmware's kernel that runs a transaction.
+const OPCODE_TRANSACTION: u64 = 3;
+/// Buffer arguments a transaction can take.
+pub const TRANSACTION_ARGUMENTS: usize = 5;
 
 /// Records commands for a hardware context into a command buffer.
 pub struct CommandEncoder {
@@ -375,6 +379,24 @@ impl CommandEncoder {
         }
         self.buffers.extend(buffers.iter().map(|b| b.handle));
         self.recorded = true;
+    }
+
+    /// Records a run of a transaction, `words` long in `instructions`, by the
+    /// firmware on compute unit 0. Address patches name `arguments` by index.
+    pub fn transaction(&mut self, instructions: Buffer, words: u32, arguments: &[Buffer]) {
+        assert!(arguments.len() <= TRANSACTION_ARGUMENTS);
+        let split = |value: u64| [value as u32, (value >> 32) as u32];
+        let mut registers = Vec::with_capacity(5 + 2 * TRANSACTION_ARGUMENTS);
+        registers.extend(split(OPCODE_TRANSACTION));
+        registers.extend(split(instructions.device_address()));
+        registers.push(words);
+        for i in 0..TRANSACTION_ARGUMENTS {
+            registers.extend(split(arguments.get(i).map_or(0, |b| b.device_address())));
+        }
+        let buffers: Vec<Buffer> = std::iter::once(instructions)
+            .chain(arguments.to_vec())
+            .collect();
+        self.dispatch(0, &registers, &buffers);
     }
 }
 
@@ -518,6 +540,24 @@ impl Context {
 
     pub fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    /// Creates a buffer holding `data`, made visible to the NPU.
+    pub fn upload<T: Copy>(
+        &self,
+        name: &str,
+        memory: Memory,
+        data: &[T],
+    ) -> Result<Buffer, DeviceError> {
+        let size = size_of_val(data);
+        let buffer = self.create_buffer(BufferDesc {
+            name,
+            size: size.max(1) as u64,
+            memory,
+        })?;
+        unsafe { (buffer.data()).copy_from_nonoverlapping(data.as_ptr() as *const u8, size) };
+        self.sync_buffer(buffer.into(), buffer.size(), SyncDirection::ToDevice)?;
+        Ok(buffer)
     }
 
     pub fn create_buffer(&self, desc: BufferDesc) -> Result<Buffer, DeviceError> {
