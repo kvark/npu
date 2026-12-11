@@ -169,7 +169,7 @@ fn takes_rope(graph: &Graph, id: NodeId) -> bool {
     node.ty.dtype == DType::F32
         && dim.is_multiple_of(32)
         && heads.div_ceil(CORES) * head <= (memory::RESIDUAL - memory::SCRATCH) as usize
-        && head <= (memory::X_LOW - memory::X_HIGH) as usize
+        && head <= (memory::W[0] - memory::X) as usize
 }
 
 /// Whether the NPU takes attention, of one token, given the rows of `k` and
