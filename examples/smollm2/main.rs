@@ -1,16 +1,17 @@
 //! SmolLM2 text generation, with the model expressed in the npu IR.
 //!
-//! Usage: smollm2 [--cpu] <model-dir> [prompt] [max-tokens]
+//! Usage: smollm2 [--cpu] [--int8] <model-dir> [prompt] [max-tokens]
 //!
 //! The directory holds `config.json`, `tokenizer.json` and
 //! `model.safetensors` of a SmolLM2 model from Hugging Face, such as
-//! `HuggingFaceTB/SmolLM2-135M`.
+//! `HuggingFaceTB/SmolLM2-135M`. With `--int8`, matrices are quantized to
+//! `int8` with a scale per row.
 
 mod tokenizer;
 
 use std::{io::Write as _, path::Path, time::Instant};
 
-use npu::{DType, Graph, Op, Session, TensorType};
+use npu::{Bf16, DType, Graph, Op, Session, TensorType};
 use serde_json::Value;
 
 /// Longest sequence the KV cache holds.
@@ -49,12 +50,14 @@ impl Config {
     }
 }
 
-/// The Llama architecture, for `tokens` new tokens per run.
-fn build(c: &Config, tokens: usize) -> Graph {
+/// The Llama architecture, for `tokens` new tokens per run, its matrices
+/// of `matrices` type.
+fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
     let mut g = Graph::new();
     let head_dim = c.hidden / c.heads;
     let weight = |g: &mut Graph, name: &str, shape: &[usize]| {
-        g.parameter(name, TensorType::new(shape, DType::BF16))
+        let dtype = [DType::BF16, matrices][(shape.len() == 2) as usize];
+        g.parameter(name, TensorType::new(shape, dtype))
     };
     let ids = g.input("tokens", TensorType::new(&[tokens], DType::U32));
     let pos = g.input("pos", TensorType::new(&[1], DType::U32));
@@ -112,33 +115,44 @@ fn build(c: &Config, tokens: usize) -> Graph {
     g
 }
 
-/// Binds every parameter of the session from a safetensors file.
+/// Binds every parameter of the session from a safetensors file of `bf16`
+/// ones, quantizing those it takes as `int8`.
 fn load_weights(session: &mut Session, path: &Path) {
     let data = std::fs::read(path).expect("weights");
     let header_size = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
     let header: Value = serde_json::from_slice(&data[8..8 + header_size]).expect("header");
-    let names: Vec<String> = (session.graph().nodes().iter())
+    let parameters: Vec<(String, TensorType)> = (session.graph().nodes().iter())
         .filter_map(|node| match node.op {
-            Op::Parameter { ref name } => Some(name.clone()),
+            Op::Parameter { ref name } => Some((name.clone(), node.ty.clone())),
             _ => None,
         })
         .collect();
-    for name in names {
+    for (name, ty) in parameters {
         let info = &header[&name];
         assert_eq!(info["dtype"], "BF16", "{name}");
         let range = &info["data_offsets"];
         let start = 8 + header_size + range[0].as_u64().unwrap() as usize;
         let end = 8 + header_size + range[1].as_u64().unwrap() as usize;
-        session.set_bytes(&name, &data[start..end]);
+        let bytes = &data[start..end];
+        match ty.dtype {
+            DType::Q8 => {
+                let values: Vec<f32> = (bytes.as_chunks::<2>().0.iter())
+                    .map(|&pair| Bf16(u16::from_le_bytes(pair)).to_f32())
+                    .collect();
+                session.set_bytes(&name, &npu::quantize_q8(&values, ty.shape[1]));
+            }
+            _ => session.set_bytes(&name, bytes),
+        }
     }
 }
 
 fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
-    let cpu = all.iter().any(|a| a == "--cpu");
-    let mut args = all.into_iter().filter(|a| a != "--cpu");
+    let flag = |name: &str| all.iter().any(|a| a == name);
+    let (cpu, int8) = (flag("--cpu"), flag("--int8"));
+    let mut args = all.iter().filter(|a| !a.starts_with("--")).cloned();
     let Some(dir) = args.next() else {
-        eprintln!("Usage: smollm2 [--cpu] <model-dir> [prompt] [max-tokens]");
+        eprintln!("Usage: smollm2 [--cpu] [--int8] <model-dir> [prompt] [max-tokens]");
         std::process::exit(2);
     };
     let dir = Path::new(&dir);
@@ -149,7 +163,7 @@ fn main() {
 
     let config = Config::load(&dir.join("config.json"));
     let tokenizer = tokenizer::Tokenizer::load(&dir.join("tokenizer.json"));
-    let graph = build(&config, 1);
+    let graph = build(&config, 1, if int8 { DType::Q8 } else { DType::BF16 });
     let mut session = match cpu {
         true => Session::new_cpu(graph),
         false => Session::new(graph),
