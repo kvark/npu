@@ -1,20 +1,54 @@
-//! Adds one to 1024 integers on one compute tile. The whole program, its
-//! configuration and data movement, is generated here.
-//!
-//! Usage: add_one <core.bin>
-//! with the core's machine code: 32 integers at a time from data memory
-//! `32768`/`49152` to `1024`/`16384`, under locks 2-3 (input) and 0-1
-//! (output). This is what mlir-aie's `vector_scalar_add` compiles to.
+//! Adds one to 1024 integers on one compute tile. Everything is generated
+//! here: the core's machine code, the array configuration and the data
+//! movement.
 
 use npu::{
     BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, HwContextDesc, Memory,
     SyncDirection,
-    aie2::{BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
+    aie2::{
+        Assembler, BufferDescriptor, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, Direction, Lock,
+        Partition, Port, Program, Tile,
+        isa::{Reg::*, *},
+    },
 };
 
 const COUNT: usize = 1024;
+const CHUNK: usize = 32;
+/// Double buffers in core memory: input, then output.
+const BUFFERS: [[u32; 2]; 2] = [[32768, 49152], [1024, 16384]];
 /// mlir-aie's DPU kernel opcode for "run a transaction instruction stream".
 const OPCODE_TRANSACTION: u64 = 3;
+
+/// The core: wait for a chunk of input and room for output, add one to each
+/// integer, hand both buffers back.
+fn core_code() -> Vec<u8> {
+    let lock = |id| CORE_LOCAL_LOCKS + id;
+    let mut a = Assembler::default();
+    a.emit(mova(R(0), -1));
+    a.emit(mova(R(1), 1));
+    a.emit(mova(R(2), (COUNT / CHUNK / 2) as i32));
+    for (i, &address) in BUFFERS.as_flattened().iter().enumerate() {
+        a.emit(movxm(P(i as u8), CORE_LOCAL_MEMORY + address));
+    }
+    let top = a.label();
+    a.bind(top);
+    for (input, output) in [(P(0), P(2)), (P(1), P(3))] {
+        a.emit(acquire(lock(3), R(0)));
+        a.emit(acquire(lock(0), R(0)));
+        for i in 0..CHUNK as u8 {
+            let value = R(4 + i % 16);
+            a.emit(lda(value, input, 4 * i as i32));
+            a.emit(add_imm(value, value, 1));
+            a.emit(st(value, output, 4 * i as i32));
+        }
+        a.emit(release(lock(2), R(1)));
+        a.emit(release(lock(1), R(1)));
+    }
+    a.emit(add_imm(R(2), R(2), -1));
+    a.emit(jnz(R(2), top));
+    a.emit(done());
+    a.finish()
+}
 
 fn program(code: &[u8]) -> Program {
     let (shim, memory, core) = (Tile::new(0, 0), Tile::new(0, 1), Tile::new(0, 2));
@@ -40,16 +74,17 @@ fn program(code: &[u8]) -> Program {
     let lock = |id, value| Some(Lock { id, value });
     let chunk = |address, acquire, release, next| BufferDescriptor {
         address,
-        length: 32,
+        length: CHUNK as u32,
         acquire: lock(acquire, -1),
         release: lock(release, 1),
         next: Some(next),
         ..Default::default()
     };
-    p.buffer_descriptor(core, 0, &chunk(32768, 2, 3, 1));
-    p.buffer_descriptor(core, 1, &chunk(49152, 2, 3, 0));
-    p.buffer_descriptor(core, 2, &chunk(1024, 1, 0, 3));
-    p.buffer_descriptor(core, 3, &chunk(16384, 1, 0, 2));
+    let [[in0, in1], [out0, out1]] = BUFFERS;
+    p.buffer_descriptor(core, 0, &chunk(in0, 2, 3, 1));
+    p.buffer_descriptor(core, 1, &chunk(in1, 2, 3, 0));
+    p.buffer_descriptor(core, 2, &chunk(out0, 1, 0, 3));
+    p.buffer_descriptor(core, 3, &chunk(out1, 1, 0, 2));
     p.start_dma(core, Direction::S2MM, 0, 0, 1, false);
     p.start_dma(core, Direction::MM2S, 0, 2, 1, false);
     p.enable_core(core);
@@ -67,11 +102,7 @@ fn program(code: &[u8]) -> Program {
 }
 
 fn main() {
-    let Some(code_path) = std::env::args().nth(1) else {
-        eprintln!("Usage: add_one <core.bin>");
-        std::process::exit(2);
-    };
-    let code = std::fs::read(code_path).expect("read core code");
+    let code = core_code();
     let pdi = npu::amdxdna::pdi::empty();
     let partition = Partition {
         columns: 1,
