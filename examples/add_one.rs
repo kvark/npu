@@ -1,25 +1,85 @@
-//! Runs mlir-aie's `vector_scalar_add` design: adds one to 1024 integers.
+//! Adds one to 1024 integers on one compute tile. The whole program, its
+//! configuration and data movement, is generated here.
 //!
-//! Usage: add_one <main.pdi> <insts.bin>
-//! (both produced by compiling `programming_examples/basic/vector_scalar_add`).
+//! Usage: add_one <core.bin>
+//! with the core's machine code: 32 integers at a time from data memory
+//! `32768`/`49152` to `1024`/`16384`, under locks 2-3 (input) and 0-1
+//! (output). This is what mlir-aie's `vector_scalar_add` compiles to.
 
 use npu::{
     BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, HwContextDesc, Memory,
     SyncDirection,
+    aie2::{BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
 };
 
 const COUNT: usize = 1024;
 /// mlir-aie's DPU kernel opcode for "run a transaction instruction stream".
 const OPCODE_TRANSACTION: u64 = 3;
 
+fn program(code: &[u8]) -> Program {
+    let (shim, memory, core) = (Tile::new(0, 0), Tile::new(0, 1), Tile::new(0, 2));
+    let mut p = Program::default();
+    p.load_core(core, code);
+    p.reset_channel(core, Direction::S2MM, 0);
+    p.reset_channel(core, Direction::MM2S, 0);
+    for id in 0..16 {
+        p.set_lock(core, id, 0);
+    }
+    p.set_lock(core, 0, 2);
+    p.set_lock(core, 2, 2);
+    // Host to core and back, through the memory tile.
+    let input = p.shim_dma_port(shim, Direction::MM2S, 0);
+    p.connect(shim, input, Port::North(1));
+    p.connect(memory, Port::South(1), Port::North(1));
+    p.connect(core, Port::South(1), Port::Dma(0));
+    p.connect(core, Port::Dma(0), Port::South(3));
+    p.connect(memory, Port::North(3), Port::South(3));
+    let output = p.shim_dma_port(shim, Direction::S2MM, 0);
+    p.connect(shim, Port::North(3), output);
+    // Double buffers in core memory.
+    let lock = |id, value| Some(Lock { id, value });
+    let chunk = |address, acquire, release, next| BufferDescriptor {
+        address,
+        length: 32,
+        acquire: lock(acquire, -1),
+        release: lock(release, 1),
+        next: Some(next),
+        ..Default::default()
+    };
+    p.buffer_descriptor(core, 0, &chunk(32768, 2, 3, 1));
+    p.buffer_descriptor(core, 1, &chunk(49152, 2, 3, 0));
+    p.buffer_descriptor(core, 2, &chunk(1024, 1, 0, 3));
+    p.buffer_descriptor(core, 3, &chunk(16384, 1, 0, 2));
+    p.start_dma(core, Direction::S2MM, 0, 0, 1, false);
+    p.start_dma(core, Direction::MM2S, 0, 2, 1, false);
+    p.enable_core(core);
+    // The run: stream the input buffer in and the output buffer out.
+    let whole = BufferDescriptor {
+        length: COUNT as u32,
+        ..Default::default()
+    };
+    p.shim_buffer_descriptor(shim, 0, &whole, 0);
+    p.start_dma(shim, Direction::MM2S, 0, 0, 1, false);
+    p.shim_buffer_descriptor(shim, 1, &whole, 1);
+    p.start_dma(shim, Direction::S2MM, 0, 1, 1, true);
+    p.wait_dma(0, Direction::S2MM, 0);
+    p
+}
+
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let (Some(pdi_path), Some(insts_path)) = (args.next(), args.next()) else {
-        eprintln!("Usage: add_one <main.pdi> <insts.bin>");
+    let Some(code_path) = std::env::args().nth(1) else {
+        eprintln!("Usage: add_one <core.bin>");
         std::process::exit(2);
     };
-    let pdi = std::fs::read(pdi_path).expect("read PDI");
-    let insts = std::fs::read(insts_path).expect("read instructions");
+    let code = std::fs::read(code_path).expect("read core code");
+    let pdi = npu::amdxdna::pdi::empty();
+    let partition = Partition {
+        columns: 1,
+        rows: 6,
+    };
+    let insts: Vec<u8> = (program(&code).transaction(partition).into_iter())
+        .flat_map(u32::to_le_bytes)
+        .collect();
 
     let context = npu::Context::init(ContextDesc::default()).expect("NPU");
     let tiles_per_column = context.capabilities().array.core.count as u32;

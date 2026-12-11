@@ -1,5 +1,6 @@
 //! Backend for AMD XDNA NPUs through the `amdxdna` DRM accel driver.
 
+pub mod pdi;
 mod sys;
 
 use std::{
