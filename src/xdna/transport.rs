@@ -8,11 +8,15 @@
 //!
 //! Memory tile 1 sends what an operation takes up to every core: the
 //! commands, which the transaction writes in memory tile 1, and two
-//! packets of values. It sends down to host memory the values that the
-//! host or states need once each half of the output is whole, and a word of
-//! any half it sends none of: the operation is done when all of that
-//! arrives. Values the host writes come on chip through
-//! operations that load them.
+//! packets of values. Memory tiles 1 and 2 take turns to send down to host
+//! memory the values that the host, states or later streams need once each
+//! half of the output is whole, and a word of any half they send none of:
+//! the operation is done when all of that arrives. Values the host writes
+//! come on chip through operations that load them.
+//!
+//! An output of several rows takes them in turn in each half, every core's
+//! part of a row after the part of the core before: it goes down by rows,
+//! and does not go up again.
 //!
 //! [`DEPTH`] operations run at a time: each takes descriptors and commands
 //! of its own, which the operation that many later takes again, once the
@@ -36,7 +40,7 @@ use crate::{
 /// Operations at a time.
 const DEPTH: usize = 2;
 /// Columns of the memory tiles that hold the halves of outputs.
-const HALVES: [u8; 2] = [1, 2];
+pub(super) const HALVES: [u8; 2] = [1, 2];
 /// Bytes of the commands of an operation, which memory tile 1 holds past
 /// the word of empty packets, for each operation at a time.
 const COMMAND_BYTES: u32 = (CORES * COMMAND_WORDS * 4) as u32;
@@ -51,11 +55,16 @@ const WRITER_BDS: u8 = 26;
 /// Packets up and writes down take this many descriptors at most.
 const CHAIN: u8 = 5;
 /// Shim descriptors of a channel's input, from `8 * channel`, by place.
-const INPUT_BDS: [[u8; 2]; DEPTH] = [[0, 1], [2, 3]];
+const INPUT_BDS: [[u8; 3]; DEPTH] = [[0, 1, 2], [3, 4, 5]];
 /// Core descriptors of the output, by place, past those of the input.
 const OUTPUT_BDS: [u8; DEPTH] = [8, 9];
-/// Shim descriptors of the writes down, in column 1, by place.
-const SHIM_WRITER_BDS: [[u8; 4]; DEPTH] = [[4, 5, 6, 7], [12, 13, 14, 15]];
+/// Shim descriptors of the writes down, in the column of the place's memory
+/// tile.
+const SHIM_WRITER_BDS: [u8; 4] = [6, 7, 14, 15];
+/// Most steps of a dimension of descriptors: wraps take 10 bits.
+const MAX_WRAP: usize = 1023;
+/// Most runs of inputs that repeat: iterations wrap in 6 bits.
+pub(super) const MAX_RUNS: usize = 64;
 
 /// Where an output gathers: halves at `address` of memory tiles 1 and 2,
 /// each counted by lock `lock` of its tile.
@@ -63,9 +72,16 @@ const SHIM_WRITER_BDS: [[u8; 4]; DEPTH] = [[4, 5, 6, 7], [12, 13, 14, 15]];
 struct Slot {
     address: u32,
     lock: u8,
-    /// Words of each half, and the cores that write each.
+    /// Words of a row of each half, rows, and the cores that write each.
     words: [usize; 2],
+    rows: usize,
     writers: [u8; 2],
+}
+
+impl Slot {
+    fn bytes(&self) -> u32 {
+        (4 * self.rows * self.words[0].max(self.words[1])).next_multiple_of(64) as u32
+    }
 }
 
 /// Words of an output that an operation takes.
@@ -84,6 +100,8 @@ pub(super) struct Transport {
     sources: Vec<Source>,
     /// Whether each part of the output, in order, goes to host memory.
     written: Vec<bool>,
+    /// Bytes from one row of the output to the next in the pool.
+    stride: usize,
     /// How many operations before is the last that writes what it streams.
     depends: Option<usize>,
 }
@@ -137,6 +155,8 @@ struct Entry {
     sources: Vec<(usize, usize, usize)>,
     parts: Vec<Part>,
     words: [usize; 2],
+    /// Rows of the output, and bytes from one to the next in the pool.
+    rows: (usize, usize),
     writers: [u8; 2],
     /// What it streams from the pool.
     streamed: Vec<Range>,
@@ -147,19 +167,23 @@ impl Entry {
         let (parts, words, writers) = parts(operation);
         let inputs = operation.tasks.iter().flat_map(|t| &t.inputs);
         let streamed = (inputs.filter(|i| i.arg == ARG_POOL))
-            .map(|i| match i.rows {
-                Some((row, stride)) => (i.offset, (i.bytes / row - 1) * stride + row),
-                None => (i.offset, i.bytes),
-            })
+            .map(|i| i.span())
             .collect();
         Self {
             load: None,
             sources,
             parts,
             words,
+            rows: operation.rows,
             writers,
             streamed,
         }
+    }
+
+    /// The bytes of the pool that a part of the output takes.
+    fn span(&self, part: &Part) -> Range {
+        let (rows, stride) = self.rows;
+        (part.offset, (rows - 1) * stride + part.words * 4)
     }
 }
 
@@ -175,11 +199,14 @@ fn find(
     let start = entries.len().saturating_sub(window);
     for (index, entry) in entries.iter().enumerate().skip(start).rev() {
         let mut parts: Vec<Part> = (entry.parts.iter())
-            .filter(|p| overlap((p.offset, p.words * 4), range))
+            .filter(|p| overlap(entry.span(p), range))
             .copied()
             .collect();
         if parts.is_empty() {
             continue;
+        }
+        if entry.rows.0 > 1 {
+            return None;
         }
         parts.sort_by_key(|p| p.offset);
         let delta = |p: &Part| p.offset as isize - 4 * p.position as isize;
@@ -254,26 +281,25 @@ fn plan_within(
     for (index, entry) in entries.iter().enumerate() {
         live.retain(|&(_, last)| last + DEPTH > index);
         live.sort_by_key(|(slot, _)| slot.address);
-        let bytes = (4 * entry.words[0].max(entry.words[1])).next_multiple_of(64) as u32;
-        let mut address = RESERVED;
-        for (slot, _) in &live {
-            if address + bytes <= slot.address {
-                break;
-            }
-            let size = 4 * slot.words[0].max(slot.words[1]) as u32;
-            address = address.max(slot.address + size.next_multiple_of(64));
-        }
-        if address + bytes > MEMORY_TILE_BYTES {
-            return None;
-        }
-        let lock =
-            (0..MEMORY_TILE_LOCKS).find(|&id| live.iter().all(|(slot, _)| slot.lock != id))?;
-        let slot = Slot {
-            address,
-            lock,
+        let mut slot = Slot {
+            address: RESERVED,
+            lock: 0,
             words: entry.words,
+            rows: entry.rows.0,
             writers: entry.writers,
         };
+        let bytes = slot.bytes();
+        for (other, _) in &live {
+            if slot.address + bytes <= other.address {
+                break;
+            }
+            slot.address = slot.address.max(other.address + other.bytes());
+        }
+        if slot.address + bytes > MEMORY_TILE_BYTES {
+            return None;
+        }
+        slot.lock =
+            (0..MEMORY_TILE_LOCKS).find(|&id| live.iter().all(|(slot, _)| slot.lock != id))?;
         live.push((slot, last[index]));
         slots.push(slot);
     }
@@ -286,21 +312,23 @@ fn plan_within(
             .copied()
             .unwrap_or(r)
     };
+    let streams: Vec<Range> = entries.iter().flat_map(|e| e.streamed.clone()).collect();
     let mut planned = Vec::with_capacity(operations.len());
     let (mut loads, mut writes) = (Vec::new(), Vec::new());
     for (index, entry) in entries.into_iter().enumerate() {
         let written: Vec<bool> = (entry.parts.iter())
             .map(|p| {
-                let range = (p.offset, p.words * 4);
+                let range = entry.span(p);
                 let needed = |ranges: &[Range]| ranges.iter().any(|&r| overlap(r, range));
-                entry.load.is_none() && (needed(host) || needed(states) || needed(&loaded))
+                entry.load.is_none()
+                    && (needed(host) || needed(states) || needed(&loaded) || needed(&streams))
             })
             .collect();
         let depends = (writes.iter().rev())
             .find(|&&(_, w)| entry.streamed.iter().any(|&r| overlap(whole(r), w)))
             .map(|&(j, _)| index - j);
         let parts = entry.parts.iter().zip(&written).filter(|p| *p.1);
-        writes.extend(parts.map(|(p, _)| (index, whole((p.offset, p.words * 4)))));
+        writes.extend(parts.map(|(p, _)| (index, whole(entry.span(p)))));
         let sources = (entry.sources.iter())
             .map(|&(source, first, words)| Source {
                 slot: slots[source],
@@ -312,6 +340,7 @@ fn plan_within(
             slot: slots[index],
             sources,
             written,
+            stride: entry.rows.1,
             depends,
         };
         match entry.load {
@@ -354,14 +383,41 @@ fn shim_chain(p: &mut Program, shim: Tile, ids: &[u8], bds: Vec<(u64, BufferDesc
     }
 }
 
-/// A run of words of a slot: from memory tile 1 itself or its east
-/// neighbor, past the lock of that half counting all of its writers.
-fn read(slot: Slot, half: usize, first: usize, words: usize) -> BufferDescriptor {
-    let side = [Side::Own, Side::East][half];
+/// Dimensions of `rows` runs of `words`, `step` words apart, if more than
+/// one. For shims, the last dimension goes on until the length.
+fn rows_of(words: usize, step: usize, rows: usize, shim: bool) -> Vec<(u32, u32)> {
+    if rows == 1 {
+        return Vec::new();
+    }
+    assert!(rows <= MAX_WRAP, "{rows} rows");
+    // Rows of many words go in pieces.
+    let piece = (1..=MAX_WRAP)
+        .rev()
+        .find(|p| words.is_multiple_of(*p))
+        .unwrap();
+    let mut dimensions = vec![(1, piece as u32)];
+    if piece < words {
+        dimensions.push((piece as u32, (words / piece) as u32));
+    }
+    let wrap = if shim && dimensions.len() == 2 {
+        0
+    } else {
+        rows
+    };
+    dimensions.push((step as u32, wrap as u32));
+    dimensions
+}
+
+/// A run of words of each row of a slot, from memory tile `writer`: in its
+/// own memory or its neighbor's, past the lock of that half counting all of
+/// its writers.
+fn read(slot: Slot, writer: usize, half: usize, first: usize, words: usize) -> BufferDescriptor {
+    let side = [[Side::Own, Side::East], [Side::West, Side::Own]][writer][half];
     let count = slot.writers[half] as i8;
     BufferDescriptor {
         address: slot.address + 4 * first as u32,
-        length: words as u32,
+        length: (words * slot.rows) as u32,
+        dimensions: rows_of(words, slot.words[half], slot.rows, false),
         acquire: Some(Lock {
             id: slot.lock,
             value: -count,
@@ -383,10 +439,11 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
-    /// Waits for the receipts of the first `count` operations.
+    /// Waits for the receipts of the first `count` operations, each from
+    /// the shim of the memory tile that wrote it down.
     fn wait(&mut self, p: &mut Program, count: usize) {
         while self.waited < count {
-            p.wait_dma(HALVES[0], Direction::S2MM, 0);
+            p.wait_dma(HALVES[self.waited % DEPTH], Direction::S2MM, 0);
             self.waited += 1;
         }
     }
@@ -441,10 +498,12 @@ fn encode(
         slot,
         ref sources,
         ref written,
+        stride,
         ..
     } = *transport;
     let place = sequence % DEPTH;
     let sender = Tile::new(HALVES[0], 1);
+    let writer = Tile::new(HALVES[place], 1);
     for column in HALVES {
         p.set_lock(Tile::new(column, 1), slot.lock, 0);
     }
@@ -456,7 +515,7 @@ fn encode(
         assert!(task.command.len() <= COMMAND_WORDS);
         let command = &mut commands[task.core * COMMAND_WORDS..];
         command[..task.command.len()].copy_from_slice(&task.command);
-        let streamed: usize = task.inputs.iter().map(|i| i.bytes).sum();
+        let streamed: usize = task.inputs.iter().map(|i| i.streamed()).sum();
         assert_eq!(
             streamed,
             core::input_bytes(&task.command),
@@ -464,34 +523,57 @@ fn encode(
         );
         let inputs = (task.inputs.iter())
             .map(|input| {
-                let end = match input.rows {
-                    Some((row, stride)) => input.offset + (input.bytes / row - 1) * stride + row,
-                    None => input.offset + input.bytes,
-                };
+                let (offset, bytes) = input.span();
+                // Rows again from their second word, past the last.
+                let past =
+                    (input.rows).map_or(0, |(row, _, rows)| (input.bytes > row * rows) as usize);
                 assert!(
-                    end <= sizes[input.arg as usize],
+                    offset + bytes + 4 * past <= sizes[input.arg as usize],
                     "Past the buffer: {task:?}"
                 );
                 let mut bd = BufferDescriptor {
                     length: (input.bytes / 4) as u32,
                     ..Default::default()
                 };
-                // Rows by groups of a chunk: wraps take 10 bits.
-                if let Some((row, stride)) = input.rows {
-                    let group = CHUNK_BYTES / row;
-                    assert!(input.bytes.is_multiple_of(group * row));
-                    let [row, stride, group] = [row / 4, stride / 4, group].map(|v| v as u32);
-                    bd.dimensions = vec![(1, row), (stride, group), (group * stride, 0)];
+                if let Some((step, runs)) = input.repeat.filter(|r| r.1 > 1) {
+                    bd.iteration = Some(((step / 4) as u32, runs as u32));
+                }
+                if let Some((row, stride, rows)) = input.rows {
+                    let [row, stride] = [row / 4, stride / 4].map(|v| v as u32);
+                    bd.dimensions = if rows <= MAX_WRAP {
+                        vec![(1, row), (stride, rows as u32), (1, 0)]
+                    } else {
+                        // By groups of a chunk.
+                        let group = (CHUNK_BYTES / 4) as u32 / row;
+                        assert!(input.bytes == rows * row as usize * 4 && group * row == 256);
+                        vec![(1, row), (stride, group), (group * stride, 0)]
+                    };
                 }
                 (address(input.arg, input.offset), bd)
             })
             .collect::<Vec<_>>();
-        if !inputs.is_empty() {
-            let tile = core_tile(task.core);
-            let (shim, channel) = (Tile::new(tile.column, 0), (task.core % 2) as u8);
-            let ids = INPUT_BDS[place].map(|id| 8 * channel + id);
-            shim_chain(p, shim, &ids, inputs);
-            p.start_dma(shim, Direction::MM2S, channel, ids[0], 1, false);
+        // Inputs that repeat go last, in a task of their own.
+        let tile = core_tile(task.core);
+        let (shim, channel) = (Tile::new(tile.column, 0), (task.core % 2) as u8);
+        let ids = INPUT_BDS[place].map(|id| 8 * channel + id);
+        assert!(inputs.len() <= ids.len(), "Too many inputs: {task:?}");
+        let once = task
+            .inputs
+            .iter()
+            .take_while(|i| i.repeat.is_none())
+            .count();
+        let runs = task.inputs.last().and_then(|i| i.repeat).map_or(1, |r| r.1);
+        let repeats = task.inputs[once..]
+            .iter()
+            .all(|i| i.repeat.is_some_and(|r| r.1 == runs));
+        assert!(repeats && runs <= MAX_RUNS, "Inputs repeat apart: {task:?}");
+        let mut inputs = inputs;
+        let again = inputs.split_off(once);
+        for (ids, inputs, runs) in [(&ids[..once], inputs, 1), (&ids[once..], again, runs)] {
+            if !inputs.is_empty() {
+                shim_chain(p, shim, ids, inputs);
+                p.start_dma(shim, Direction::MM2S, channel, ids[0], runs as u8, false);
+            }
         }
     }
     p.block_write(sender, commands_at, &commands);
@@ -505,7 +587,7 @@ fn encode(
         let words: usize = task.outputs.iter().map(|o| o.1).sum();
         let output = BufferDescriptor {
             address: task.local,
-            length: words as u32,
+            length: (words * slot.rows) as u32,
             acquire: lock(core::lock::Y_FULL, -1),
             release: lock(core::lock::Y_FREE, 1),
             ..Default::default()
@@ -517,7 +599,8 @@ fn encode(
         let channel = (task.core % 2) as u8;
         let gather = BufferDescriptor {
             address: slot.address + 4 * position[half] as u32,
-            length: words as u32,
+            length: (words * slot.rows) as u32,
+            dimensions: rows_of(words, slot.words[half], slot.rows, false),
             release: lock(slot.lock, 1),
             side,
             ..Default::default()
@@ -565,11 +648,11 @@ fn encode(
         let middle = slot.words[0];
         let mut pieces = Vec::new();
         if first < middle {
-            pieces.push(read(slot, 0, first, words.min(middle - first)));
+            pieces.push(read(slot, 0, 0, first, words.min(middle - first)));
         }
         if first + words > middle {
             let start = first.max(middle);
-            pieces.push(read(slot, 1, start - middle, first + words - start));
+            pieces.push(read(slot, 0, 1, start - middle, first + words - start));
         }
         let count = pieces.len();
         for (i, mut piece) in pieces.into_iter().enumerate() {
@@ -583,11 +666,16 @@ fn encode(
 
     // Down, once all of a half is there: its runs, or a word of it as a
     // receipt if it has none.
-    let shim = Tile::new(HALVES[0], 0);
+    let shim = Tile::new(HALVES[place], 0);
     let quiet: Vec<usize> = (0..2)
         .filter(|&h| slot.writers[h] > 0 && runs.iter().all(|r| r.0 != h))
         .collect();
-    let mut reads: Vec<_> = quiet.iter().map(|&h| read(slot, h, 0, 1)).collect();
+    let receipt = |h| BufferDescriptor {
+        length: 1,
+        dimensions: Vec::new(),
+        ..read(slot, place, h, 0, 1)
+    };
+    let mut reads: Vec<_> = quiet.iter().map(|&h| receipt(h)).collect();
     let mut writes = Vec::new();
     if !quiet.is_empty() {
         let receipt = BufferDescriptor {
@@ -597,21 +685,22 @@ fn encode(
         writes.push((address(ARG_POOL, host.receipt), receipt));
     }
     for (i, &(half, first, words, offset)) in runs.iter().enumerate() {
-        let mut bd = read(slot, half, first, words);
+        let mut bd = read(slot, place, half, first, words);
         // Runs of a half after its first.
         if i > 0 && runs[i - 1].0 == half {
             (bd.acquire, bd.release) = (None, None);
         }
         reads.push(bd);
         let bd = BufferDescriptor {
-            length: words as u32,
+            length: (words * slot.rows) as u32,
+            dimensions: rows_of(words, stride / 4, slot.rows, true),
             ..Default::default()
         };
         writes.push((address(ARG_POOL, offset), bd));
     }
     let first = WRITER_BDS + place as u8 * CHAIN;
-    chain(p, sender, first, reads);
-    shim_chain(p, shim, &SHIM_WRITER_BDS[place], writes);
-    p.start_dma(sender, Direction::MM2S, 1, first, 1, false);
-    p.start_dma(shim, Direction::S2MM, 0, SHIM_WRITER_BDS[place][0], 1, true);
+    chain(p, writer, first, reads);
+    shim_chain(p, shim, &SHIM_WRITER_BDS, writes);
+    p.start_dma(writer, Direction::MM2S, 1, first, 1, false);
+    p.start_dma(shim, Direction::S2MM, 0, SHIM_WRITER_BDS[0], 1, true);
 }

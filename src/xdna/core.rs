@@ -39,6 +39,12 @@ pub mod memory {
     /// Scales of 16 blocks of rows of `int8` weights: a chunk.
     pub const SCALES: u32 = 0xFC00;
     pub const END: u32 = 0x1_0000;
+    /// Parts of a step of tokens of a [GEMM](super::command::GEMM): for
+    /// each four tokens, by 8 columns, their high parts, then low ones.
+    pub const PARTS: u32 = X;
+    /// Products of a GEMM, as 4 x 4 tiles of `f32`: for each block of rows
+    /// and four tokens, four rows by the tokens. The output follows.
+    pub const ACCS: u32 = IN[0];
 }
 const _: () = assert!(memory::CONSTANTS + math::TABLE_BYTES <= memory::SUMS);
 /// Longest row of a matrix product, by the weights of its RMS norm.
@@ -46,6 +52,8 @@ pub const MAX_COLUMNS: usize = (memory::TILES - memory::X) as usize / 2;
 /// Most tokens of a matrix product, by their sums and tiles.
 pub const MAX_TOKENS: usize = (memory::X - memory::SUMS) as usize / 4;
 const _: () = assert!(MAX_TOKENS * 128 <= (memory::W[0] - memory::TILES) as usize);
+/// Most tokens of a GEMM, by their parts.
+pub const GEMM_TOKENS: usize = (memory::TILES - memory::PARTS) as usize / (4 * CHUNK);
 /// Most `f32` values of an input buffer.
 pub const MAX_INPUT: usize = (memory::IN[1] - memory::IN[0]) as usize / 4;
 /// Most values of `q` and of the output of attention per core: heads times
@@ -123,6 +131,19 @@ pub mod command {
     pub const ATTENTION: u32 = 5;
     /// Values from the stream as they are: chunks.
     pub const LOAD: u32 = 6;
+    /// Products of tokens of `x`, a multiple of 8, with blocks of 16 rows
+    /// of `W` in `bf16`, in units through a routine as for [`MATRIX`].
+    /// Words: steps of [`CHUNK`](super::CHUNK) columns, tokens / 4, chunks
+    /// of `x` a step, blocks, blocks times tokens / 4, blocks per unit,
+    /// units, the routine, chunks of scales a step for `int8` rows or 0,
+    /// chunks of the residual, the address of the output, whether `A` is
+    /// the residual's row, bytes of the products of a block, bytes of a
+    /// row of the output.
+    ///
+    /// The residual streams first, into the output. Then every step: the
+    /// step's columns of `x`, a row of each token after the other, the
+    /// scales, and a chunk of each block, as for `MATRIX`.
+    pub const GEMM: u32 = 7;
 }
 
 /// Blocks of `int8` rows whose scales fill a chunk.
@@ -156,6 +177,7 @@ pub fn input_bytes(command: &[u32]) -> usize {
         command::ROPE => word(4),
         command::ATTENTION => 2 * word(4),
         command::LOAD => word(1),
+        command::GEMM => word(10) + word(1) * (word(3) + word(9) + word(4)),
         other => panic!("No command {other}"),
     };
     chunks * CHUNK_BYTES
@@ -223,6 +245,30 @@ pub fn local(address: u32) -> u32 {
     CORE_LOCAL_MEMORY + address
 }
 
+/// Where the output of a matrix product of rows of `tokens` goes in core
+/// memory, with `columns` in each: past their parts, and the input buffers.
+/// Tokens past two go four at a time, the last maybe in part.
+pub fn output_address(columns: usize, tokens: usize) -> Option<u32> {
+    let padded = if tokens <= 2 {
+        tokens
+    } else {
+        tokens.next_multiple_of(4)
+    };
+    let end = (memory::IN[0] as usize + padded * columns * 4).next_multiple_of(64);
+    (padded <= MAX_TOKENS).then(|| end.max(memory::Y as usize) as u32)
+}
+
+/// Where the output of a GEMM goes in core memory, past its products, if
+/// they fit: for `tokens` and units of `blocks` blocks of rows, the output
+/// taking a residual streamed in whole chunks.
+pub fn gemm_output(tokens: usize, units: usize, blocks: usize) -> Option<u32> {
+    let out = memory::ACCS as usize + tokens * units * blocks * BLOCK * 4;
+    let end = out + (tokens * units * BLOCK * 4).next_multiple_of(CHUNK_BYTES);
+    let fits = tokens <= GEMM_TOKENS && end <= memory::SCALES as usize;
+    // Scales of `int8` rows take a chunk at most.
+    (fits && units * blocks <= SCALED_BLOCKS).then_some(out as u32)
+}
+
 /// The address in core memory of byte `offset` of input buffer `index`, for
 /// commands.
 pub fn input_address(index: usize, offset: usize) -> u32 {
@@ -253,8 +299,9 @@ pub fn program() -> Core {
     }
     a.emit(lda(kernel, COMMAND_POINTER, 0));
     type Kernel = fn(&mut Assembler);
-    let kernels: [(u32, Kernel); 6] = [
+    let kernels: [(u32, Kernel); 7] = [
         (command::MATRIX, matrix),
+        (command::GEMM, gemm),
         (command::MAP, map),
         (command::RMS_NORM, rms_norm),
         (command::ROPE, rope),
@@ -530,16 +577,11 @@ fn matrix(a: &mut Assembler) {
     a.bind(normalized);
     split(a);
 
-    // Tokens of one pair have their products in registers, more go four at
-    // a time. With one token, the pair takes it twice.
+    // The pair of tokens has its products in registers. With one token, the
+    // pair takes it twice.
     let (out, rows_a, units, blocks) = (R(13), R(14), R(15), R(16));
-    let (stride, second, iterations, vector) = (R(22), R(24), R(30), R(31));
+    let (stride, second) = (R(22), R(24));
     param(a, tokens, 3);
-    a.emit(mova(scalar, 3));
-    a.emit(lt(vector, tokens, scalar));
-    a.emit(add_imm(iterations, tokens, 3));
-    a.emit(mova(scalar, -2));
-    a.emit(lshl(iterations, iterations, scalar));
     a.emit(mova(second, 0));
     let single = a.label();
     a.emit(add_imm(scalar, tokens, -1));
@@ -572,6 +614,281 @@ fn matrix(a: &mut Assembler) {
         a.emit(add(rows_a, rows_a, scalar));
     });
     a.emit(release(lock(lock::Y_FULL), ONE));
+}
+
+/// See [`command::GEMM`].
+fn gemm(a: &mut Assembler) {
+    let (chunks, steps, count) = (R(6), R(8), R(9));
+    a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
+    let residual = a.label();
+    param(a, chunks, 10);
+    a.emit(jz(chunks, residual));
+    a.emit(lda(P(3), COMMAND_POINTER, 4 * 11));
+    copy_chunks(a, chunks, [P(0), P(3)], R(7));
+    a.bind(residual);
+    let tiles = P(2);
+    a.emit(movxm(tiles, local(memory::ACCS)));
+    param(a, count, 5);
+    repeat(a, count, |a| {
+        for i in 0..8 {
+            a.emit(vst([low(ZEROS), high(ZEROS)][i % 2], tiles, 32 * i as i32));
+        }
+        a.emit(padds(tiles, 256));
+    });
+    param(a, steps, 1);
+    repeat(a, steps, |a| {
+        gemm_parts(a);
+        let scaled = a.label();
+        param(a, chunks, 9);
+        a.emit(jz(chunks, scaled));
+        a.emit(movxm(P(3), local(memory::SCALES)));
+        copy_chunks(a, chunks, [P(0), P(3)], R(7));
+        a.bind(scaled);
+        gemm_products(a);
+    });
+    // The products took it.
+    a.emit(vbcst16(ZEROS, ZERO));
+    gemm_rows(a);
+    a.emit(release(lock(lock::Y_FULL), ONE));
+}
+
+/// Splits a step of `x` into [`memory::PARTS`]: two tokens of 8 columns
+/// make the lanes of an accumulator, and their high or low parts half of
+/// the rows of a matrix operand.
+fn gemm_parts(a: &mut Assembler) {
+    let (chunks, quads, groups) = (R(6), R(11), R(12));
+    let (x, parts) = (P(0), P(1));
+    let (pairs, back, rest) = ([Bm(3), Bm(4)], Bm(5), Bm(6));
+    let (high_parts, low_parts) = (X(8), X(9));
+    let row = (4 * CHUNK) as i32;
+    a.emit(movxm(parts, local(memory::PARTS)));
+    param(a, chunks, 3);
+    each_chunk(a, chunks, x, |a| {
+        a.emit(mova(quads, (CHUNK_BYTES / (4 * row as usize)) as i32));
+        repeat(a, quads, |a| {
+            a.emit(mova(groups, (CHUNK / 8) as i32));
+            repeat(a, groups, |a| {
+                for (i, &pair) in pairs.iter().enumerate() {
+                    let [first, second] = halves(pair);
+                    let offset = 2 * row * i as i32;
+                    a.emit(vlda_acc(first, x, offset));
+                    a.emit(vlda_acc(second, x, offset + row));
+                }
+                for (i, &pair) in pairs.iter().enumerate() {
+                    let [high_part, low_part] =
+                        [high_parts, low_parts].map(|p| [low(p), high(p)][i]);
+                    a.emit(vconv_bf16(high_part, pair));
+                    a.emit(vconv_f32(back, high_part));
+                    a.emit(vsub(rest, pair, back, MODE_ACC));
+                    a.emit(vconv_bf16(low_part, rest));
+                }
+                for (i, part) in [high_parts, low_parts].into_iter().enumerate() {
+                    a.emit(vst(low(part), parts, 64 * i as i32));
+                    a.emit(vst(high(part), parts, 64 * i as i32 + 32));
+                }
+                a.emit(padds(parts, 128));
+                a.emit(padda(x, 32));
+            });
+            a.emit(padda(x, 4 * row - row));
+        });
+    });
+}
+
+/// Products of a step: for each block and eight tokens, their tiles from
+/// [`memory::ACCS`], all of the block's columns, and back. Weights of two
+/// groups of 8 columns at a time, in `X(0)` to `X(7)`, the high or low
+/// parts of the tokens in `X(8)` to `X(11)`.
+fn gemm_products(a: &mut Assembler) {
+    let (chunks, pairs) = (R(6), R(11));
+    let (w, parts, tiles, walk) = (P(3), P(1), P(2), P(5));
+    let accs: [[Reg; 4]; 2] = [
+        [Bm(10), Bm(11), Bm(12), Bm(13)],
+        [Bm(14), Bm(15), Bm(16), Bm(17)],
+    ];
+    a.emit(movxm(tiles, local(memory::ACCS)));
+    param(a, chunks, 4);
+    each_chunk(a, chunks, w, |a| {
+        a.emit(movxm(parts, local(memory::PARTS)));
+        param(a, pairs, 2);
+        a.emit(lshl(pairs, pairs, MINUS_ONE));
+        repeat(a, pairs, |a| {
+            // Weights through the load B slot, in order. The first quad
+            // ends first, for its tiles to go back while the second ends.
+            a.emit(mov(walk, w));
+            for half in 0..2 {
+                for tile in 0..8 {
+                    a.emit(vldb_post(low(X(tile)), walk, 32));
+                    a.emit(vldb_post(high(X(tile)), walk, 32));
+                }
+                for part in 0..2 {
+                    for quad in 0..2u8 {
+                        for g in 0..2u8 {
+                            let x = X(8 + 2 * quad + g);
+                            let offset =
+                                512 * quad as i32 + 256 * half + 128 * g as i32 + 64 * part;
+                            a.emit(vlda(low(x), parts, offset));
+                            a.emit(vlda(high(x), parts, offset + 32));
+                        }
+                    }
+                    if half + part == 0 {
+                        for (k, &acc) in accs.iter().flatten().enumerate() {
+                            load_at(a, acc, tiles, 64 * k as i32);
+                        }
+                    }
+                    let last = half + part == 2;
+                    let order: [(usize, u8); 4] = match last {
+                        false => [(0, 0), (1, 0), (0, 1), (1, 1)],
+                        true => [(0, 0), (0, 1), (1, 0), (1, 1)],
+                    };
+                    // Each accumulator every fourth product at most, as the
+                    // multiplier takes four cycles to add on.
+                    for (quad, g) in order {
+                        for (j, &acc) in accs[quad].iter().enumerate() {
+                            let (x, w) = (X(8 + 2 * quad as u8 + g), X(4 * g + j as u8));
+                            a.emit(vmac(acc, acc, x, w, MODE_MATRIX));
+                        }
+                        if last && g == 1 {
+                            for (j, &acc) in accs[quad].iter().enumerate() {
+                                store_at(a, acc, tiles, 256 * quad as i32 + 64 * j as i32);
+                            }
+                        }
+                    }
+                }
+            }
+            a.emit(padds(tiles, 512));
+            a.emit(padda(parts, 1024));
+        });
+    });
+}
+
+/// The products as rows of tokens, in place, then through the routine into
+/// the output: `B` the last block of each unit, `A` the one before or the
+/// residual's row, each by the scales of its rows if `int8`.
+fn gemm_rows(a: &mut Assembler) {
+    let (count, tokens, scalar) = (R(9), R(10), R(11));
+    let modes = [R(12), R(13), R(14), R(15)];
+    let tiles = P(2);
+    a.emit(movxm(tiles, local(memory::ACCS)));
+    for (&mode, zip) in modes.iter().zip([
+        shuffle::ZIP_128_LOW,
+        shuffle::ZIP_128_HIGH,
+        shuffle::ZIP_256_LOW,
+        shuffle::ZIP_256_HIGH,
+    ]) {
+        a.emit(mova(mode, zip));
+    }
+    param(a, count, 5);
+    repeat(a, count, |a| {
+        let t = [X(0), X(1), X(2), X(3)];
+        for (j, &x) in t.iter().enumerate() {
+            a.emit(vlda(low(x), tiles, 64 * j as i32));
+            a.emit(vlda(high(x), tiles, 64 * j as i32 + 32));
+        }
+        for (d, [p, q], mode) in [
+            (X(4), [t[0], t[1]], modes[0]),
+            (X(5), [t[0], t[1]], modes[1]),
+            (X(6), [t[2], t[3]], modes[0]),
+            (X(7), [t[2], t[3]], modes[1]),
+        ] {
+            a.emit(vshuffle(d, p, q, mode));
+        }
+        for (d, [p, q], mode) in [
+            (t[0], [X(4), X(6)], modes[2]),
+            (t[1], [X(4), X(6)], modes[3]),
+            (t[2], [X(5), X(7)], modes[2]),
+            (t[3], [X(5), X(7)], modes[3]),
+        ] {
+            a.emit(vshuffle(d, p, q, mode));
+        }
+        for (j, &x) in t.iter().enumerate() {
+            a.emit(vst(low(x), tiles, 64 * j as i32));
+            a.emit(vst(high(x), tiles, 64 * j as i32 + 32));
+        }
+        a.emit(padds(tiles, 256));
+    });
+
+    // By unit, each token: addresses of `B`, `A`, the output and the
+    // scales, and what they move by.
+    let (b, scales) = (P(0), P(5));
+    let [at, y, s_step, row] = [R(12), R(13), R(14), R(15)];
+    let [b_unit, a_unit, y_unit, s_unit] = [R(16), R(18), R(19), R(20)];
+    let [b_step, a_step, a_token, stride] = [R(22), R(23), R(24), R(25)];
+    let [units, blocks, residual, int8, routine] = [R(28), R(29), R(30), R(31), R(7)];
+    let (scale_b, scale_a) = (Bm(8), Bm(9));
+    param(a, stride, 14);
+    param(a, blocks, 6);
+    param(a, residual, 12);
+    param(a, int8, 9);
+    param(a, routine, 8);
+    // `B` is a block in, the last of the unit.
+    param(a, a_step, 13);
+    a.emit(movxm(b_unit, local(memory::ACCS)));
+    a.emit(mova(b_step, 0));
+    a.emit(movxm(s_unit, local(memory::SCALES)));
+    a.emit(mova(row, 64));
+    a.emit(mov(s_step, row));
+    let single = a.label();
+    a.emit(add_imm(scalar, blocks, -1));
+    a.emit(jz(scalar, single));
+    a.emit(add(b_unit, b_unit, a_step));
+    a.emit(add(s_unit, s_unit, row));
+    a.emit(mov(b_step, a_step));
+    a.emit(mova(s_step, 128));
+    a.bind(single);
+    a.emit(add(b_step, b_step, a_step));
+    // `A`: the block before, or the residual's row, which the output has.
+    param(a, y_unit, 11);
+    a.emit(movxm(a_unit, local(memory::ACCS)));
+    a.emit(mov(a_step, b_step));
+    a.emit(mov(a_token, row));
+    let paired = a.label();
+    a.emit(jz(residual, paired));
+    a.emit(mov(a_unit, y_unit));
+    a.emit(mov(a_step, row));
+    a.emit(mov(a_token, stride));
+    a.bind(paired);
+    param(a, units, 7);
+    repeat(a, units, |a| {
+        a.emit(mov(b, b_unit));
+        a.emit(mov(at, a_unit));
+        a.emit(mov(y, y_unit));
+        a.emit(mov(scales, s_unit));
+        let plain = a.label();
+        a.emit(jz(int8, plain));
+        load_at(a, scale_b, scales, 0);
+        load_at(a, scale_a, scales, -64);
+        a.bind(plain);
+        param(a, tokens, 2);
+        a.emit(mova(scalar, 2));
+        a.emit(lshl(tokens, tokens, scalar));
+        repeat(a, tokens, |a| {
+            let (scaled, loaded, called) = (a.label(), a.label(), a.label());
+            load(a, B, b);
+            a.emit(jz(int8, scaled));
+            math::multiply(a, ENV, B, B, scale_b);
+            a.bind(scaled);
+            a.emit(add_imm(scalar, blocks, -1));
+            a.emit(or(scalar, scalar, residual));
+            a.emit(jz(scalar, called));
+            a.emit(mov(P(4), at));
+            load_at(a, A, P(4), 0);
+            a.emit(add(at, at, a_token));
+            a.emit(jnz(residual, loaded));
+            a.emit(jz(int8, loaded));
+            math::multiply(a, ENV, A, A, scale_a);
+            a.bind(loaded);
+            a.bind(called);
+            a.emit(mov(P(4), routine));
+            a.emit(call(P(4)));
+            a.emit(mov(P(4), y));
+            store_at(a, D, P(4), 0);
+            a.emit(add(y, y, stride));
+        });
+        a.emit(add(b_unit, b_unit, b_step));
+        a.emit(add(a_unit, a_unit, a_step));
+        a.emit(add(y_unit, y_unit, row));
+        a.emit(add(s_unit, s_unit, s_step));
+    });
 }
 
 /// Splits rows of tokens at `IN[0]` into `bf16` parts in place, 8 columns
@@ -618,8 +935,8 @@ fn split(a: &mut Assembler) {
     });
 }
 
-/// Products of a block of rows with each token, into [`memory::TILES`]: for
-/// each pair of tokens, 4 x 4 tiles of the products of 4 rows with the high
+/// Products of a block of rows with a pair of tokens, into
+/// [`memory::TILES`]: 4 x 4 tiles of the products of 4 rows with the high
 /// and low parts of the first token, then of the second.
 ///
 /// Weights come 8 columns at a time, a tile of 8 columns by 4 rows at a
@@ -628,7 +945,7 @@ fn split(a: &mut Assembler) {
 /// up to `q + INT8_OFFSET`, which [`rows`] takes back.
 fn products(a: &mut Assembler, int8: bool) {
     let (chunks, w, tiles) = (R(19), P(3), P(5));
-    let (row, second, iterations, vector) = (R(20), R(24), R(30), R(31));
+    let second = R(24);
     let (bytes, zip_low, zip_high, step) = (X(10), R(10), R(11), M(0));
     if int8 {
         // A chunk of scales before every few blocks.
@@ -658,8 +975,6 @@ fn products(a: &mut Assembler, int8: bool) {
     };
     let (columns, groups) = if int8 { (64, 8) } else { (32, 4) };
     param(a, chunks, 1);
-    let (matrix, done) = (a.label(), a.label());
-    a.emit(jz(vector, matrix));
 
     // One pair, `x` of the first token at `P(0)`, of the second at `P(1)`.
     let (first, other) = (P(0), P(1));
@@ -676,10 +991,12 @@ fn products(a: &mut Assembler, int8: bool) {
     a.emit(mov(other, address));
     each_chunk(a, chunks, w, |a| {
         for g in 0..groups {
+            // Through the load B slot where offsets fit it, for `bf16`.
             let x = [X(8), X(9)][g % 2];
             let offset = 32 * g as i32;
-            a.emit(vlda(low(x), first, offset));
-            a.emit(vlda(high(x), other, offset));
+            let load = if int8 { vlda } else { vldb };
+            a.emit(load(low(x), first, offset));
+            a.emit(load(high(x), other, offset));
             for (j, (low_acc, high_acc)) in lows.into_iter().zip(highs).enumerate() {
                 // Two register sets in turn, for the scheduler to overlap.
                 let s = (4 * g + j) as u8 % 2;
@@ -706,83 +1023,6 @@ fn products(a: &mut Assembler, int8: bool) {
         }
         store_at(a, low_acc, tiles, 64 * j as i32);
     }
-    a.emit(jump(done));
-
-    // Pairs of pairs, each tile of weights taken by all: `bf16` ones two
-    // groups of 8 columns at a time, `int8` ones one.
-    a.bind(matrix);
-    let (column, x, steps, cur, count, t) = (R(18), R(6), R(7), R(8), R(9), R(10));
-    a.emit(movxm(tiles, local(memory::TILES)));
-    a.emit(mov(count, iterations));
-    repeat(a, count, |a| {
-        for i in 0..16 {
-            let half = [low(ZEROS), high(ZEROS)][i % 2];
-            a.emit(vst(half, tiles, 32 * i as i32));
-        }
-        a.emit(padds(tiles, 512));
-    });
-    setup(a);
-    a.emit(movxm(column, local(memory::IN[0])));
-    each_chunk(a, chunks, w, |a| {
-        a.emit(mov(x, column));
-        a.emit(mova(steps, if int8 { groups } else { groups / 2 } as i32));
-        repeat(a, steps, |a| {
-            // Weights by group of columns and row of tiles, in `X(4 g + j)`.
-            for j in 0..4u8 {
-                if int8 {
-                    unpack(a, [X(j), X(4 + j)]);
-                } else {
-                    for g in 0..2 {
-                        let (tile, offset) = (X(4 * g + j), 64 * (4 * g + j) as i32);
-                        a.emit(vlda(low(tile), w, offset));
-                        a.emit(vlda(high(tile), w, offset + 32));
-                    }
-                }
-            }
-            if !int8 {
-                a.emit(padda(w, 512));
-            }
-            a.emit(movxm(tiles, local(memory::TILES)));
-            a.emit(mov(cur, x));
-            a.emit(mov(count, iterations));
-            repeat(a, count, |a| {
-                let pointers = [P(0), P(1), P(2), P(4)];
-                for (i, &p) in pointers.iter().enumerate() {
-                    a.emit(mov(p, if i == 0 { cur } else { t }));
-                    a.emit(add(t, if i == 0 { cur } else { t }, row));
-                }
-                a.emit(mov(cur, t));
-                for pair in 0..2 {
-                    let [p, q] = [pointers[2 * pair], pointers[2 * pair + 1]];
-                    let xs = match (int8, pair) {
-                        (true, _) => vec![X(8 + pair as u8)],
-                        (false, 0) => vec![X(8), X(9)],
-                        (false, _) => vec![X(10), X(8)],
-                    };
-                    for (g, &x) in xs.iter().enumerate() {
-                        a.emit(vldb(low(x), p, 32 * g as i32));
-                        a.emit(vldb(high(x), q, 32 * g as i32));
-                    }
-                    for j in 0..4 {
-                        let acc = Bm(10 + 4 * pair as u8 + j);
-                        let offset = 256 * pair as i32 + 64 * j as i32;
-                        load_at(a, acc, tiles, offset);
-                        for g in 0..2 {
-                            let x = xs[g.min(xs.len() - 1)];
-                            a.emit(vmac(acc, acc, x, X(4 * g as u8 + j), MODE_MATRIX));
-                        }
-                        store_at(a, acc, tiles, offset);
-                    }
-                }
-                a.emit(padda(tiles, 512));
-            });
-            a.emit(mova(t, if int8 { 32 } else { 64 }));
-            a.emit(add(x, x, t));
-        });
-        a.emit(mova(t, 4 * columns));
-        a.emit(add(column, column, t));
-    });
-    a.bind(done);
 }
 
 /// The rows of the block for each token, from [`memory::TILES`]: into the
