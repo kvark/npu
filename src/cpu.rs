@@ -481,19 +481,26 @@ impl Windows {
     }
 }
 
-/// Runs `f` on each `len`-long piece of `out`, with its index, on threads.
+/// Runs `f` on each `len`-long piece of `out`, with its index, on threads:
+/// each takes the next piece when free, for pieces of uneven work.
 fn parallel(out: &mut [f32], len: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
-    let pieces = out.len() / len;
+    let count = out.len() / len;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let each = pieces.div_ceil(threads.min(pieces).max(1));
+    let pieces = std::sync::Mutex::new(out.chunks_exact_mut(len).enumerate());
+    let work = || {
+        loop {
+            let Some((i, piece)) = pieces.lock().unwrap().next() else {
+                break;
+            };
+            f(i, piece);
+        }
+    };
+    if count <= 1 {
+        return work();
+    }
     std::thread::scope(|scope| {
-        for (t, chunk) in out.chunks_mut(each * len).enumerate() {
-            let f = &f;
-            scope.spawn(move || {
-                for (i, piece) in chunk.chunks_exact_mut(len).enumerate() {
-                    f(t * each + i, piece);
-                }
-            });
+        for _ in 0..threads.min(count) {
+            scope.spawn(work);
         }
     });
 }
@@ -564,34 +571,32 @@ fn attention(
     out: &mut [f32],
 ) {
     let scale = 1.0 / (d as f32).sqrt();
-    let mut scores = vec![0.0f32; s];
-    for (t, (q_row, out_row)) in q
-        .chunks_exact(hq * d)
-        .zip(out.chunks_exact_mut(hq * d))
-        .enumerate()
-    {
+    parallel(out, hq * d, |t, out_row| {
+        let q_row = &q[t * hq * d..][..hq * d];
         let len = pos.map_or(s, |pos| pos + t + 1);
         assert!(len <= s, "attention past the end of the cache");
+        let mut scores = vec![0.0f32; len];
         for h in 0..hq {
             let kv = h / (hq / hkv);
             let query = &q_row[h * d..][..d];
             let mut max = f32::NEG_INFINITY;
-            for (j, score) in scores[..len].iter_mut().enumerate() {
+            for (j, score) in scores.iter_mut().enumerate() {
                 *score = dot(query, &k[(j * hkv + kv) * d..][..d]) * scale;
                 max = max.max(*score);
             }
             let mut sum = 0.0;
-            for score in scores[..len].iter_mut() {
+            for score in scores.iter_mut() {
                 *score = (*score - max).exp();
                 sum += *score;
             }
             let o = &mut out_row[h * d..][..d];
             o.fill(0.0);
-            for (j, &p) in scores[..len].iter().enumerate() {
+            for (j, &p) in scores.iter().enumerate() {
+                let p = p / sum;
                 for (o, &x) in o.iter_mut().zip(&v[(j * hkv + kv) * d..][..d]) {
-                    *o += p / sum * x;
+                    *o += p * x;
                 }
             }
         }
-    }
+    });
 }
