@@ -1,11 +1,16 @@
-//! Shared objects for the DSP's loader: code that exports functions and
-//! imports none.
+//! Shared objects for the DSP's loader: code that exports functions, and
+//! imports functions of the DSP's system by weak symbols.
 //!
 //! The layout is the one the loader of the DSP takes: a segment that is
-//! read and executed, with the headers, the dynamic symbols and the code,
-//! then a page-aligned segment that is read and written, with the dynamic
-//! section and zeroed data. Segments of other kinds, or more of them, fail
-//! to load.
+//! read and executed, with the headers, the dynamic symbols, the
+//! relocations and the code, then a page-aligned segment that is read and
+//! written, with the dynamic section and zeroed data. Segments of other
+//! kinds, or more of them, fail to load.
+//!
+//! Imports are words after the data, which the loader sets to the address
+//! of the function (`R_HEX_GLOB_DAT`), or to 0 if the system has none: as
+//! weak symbols, they do not fail the load. As the DSP's own libraries do,
+//! the object needs `libc.so`, whose scope has the system's functions.
 
 use super::asm::{Asm, Label};
 
@@ -26,12 +31,23 @@ const PF_W: u32 = 2;
 const PF_R: u32 = 4;
 
 const DT_NULL: u32 = 0;
+const DT_NEEDED: u32 = 1;
 const DT_HASH: u32 = 4;
 const DT_STRTAB: u32 = 5;
 const DT_SYMTAB: u32 = 6;
 const DT_STRSZ: u32 = 10;
 const DT_SYMENT: u32 = 11;
 const DT_SONAME: u32 = 14;
+const DT_RELA: u32 = 7;
+const DT_RELASZ: u32 = 8;
+const DT_RELAENT: u32 = 9;
+
+const RELA: usize = 12;
+const R_HEX_GLOB_DAT: u32 = 33;
+/// `STB_GLOBAL` and `STT_FUNC`.
+const GLOBAL_FUNCTION: u8 = 0x12;
+/// `STB_WEAK` and `STT_FUNC`.
+const WEAK_FUNCTION: u8 = 0x22;
 
 fn put(out: &mut Vec<u8>, at: usize, bytes: &[u8]) {
     if out.len() < at + bytes.len() {
@@ -44,40 +60,51 @@ fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+/// Where the address of import `i` is, in the data of a shared object with
+/// `data_size` bytes of its own.
+pub(super) fn import_offset(data_size: usize, i: usize) -> usize {
+    data_size.next_multiple_of(4) + 4 * i
+}
+
 /// A shared object named `name` with the code of `asm`, exporting
 /// `symbols` at their labels, and `data_size` bytes of zeroed data that the
-/// code reaches through [`Asm::adr_data`].
+/// code reaches through [`Asm::adr_data`], followed by the addresses of
+/// `imports` (see [`import_offset`]).
 pub(super) fn shared_object(
     name: &str,
     asm: Asm,
     symbols: &[(&str, Label)],
+    imports: &[&str],
     data_size: usize,
 ) -> Vec<u8> {
-    let count = symbols.len() + 1;
+    let count = 1 + symbols.len() + imports.len();
     let hash = HEADER + 3 * PROGRAM_HEADER;
     let symtab = hash + 4 * (2 + 1 + count);
     let strtab = symtab + SYMBOL * count;
 
-    // Strings: empty, the name, then the symbols.
+    // Strings: empty, the name, the library needed, then the symbols.
     let mut strings = vec![0u8];
-    let soname = strings.len();
-    strings.extend_from_slice(name.as_bytes());
-    strings.push(0);
-    let mut name_offsets = Vec::new();
-    for (symbol, _) in symbols {
-        name_offsets.push(strings.len());
-        strings.extend_from_slice(symbol.as_bytes());
+    let mut string = |s: &str| {
+        let at = strings.len();
+        strings.extend_from_slice(s.as_bytes());
         strings.push(0);
-    }
+        at
+    };
+    let soname = string(name);
+    let needed = string("libc.so");
+    let name_offsets: Vec<usize> = symbols.iter().map(|&(s, _)| string(s)).collect();
+    let import_names: Vec<usize> = imports.iter().map(|&s| string(s)).collect();
 
+    let rela = (strtab + strings.len()).next_multiple_of(4);
+    let rela_size = RELA * imports.len();
     // Vectors in the code are aligned.
-    let code = (strtab + strings.len()).next_multiple_of(128);
+    let code = (rela + rela_size).next_multiple_of(128);
     let code_end = code + asm.len();
     let dynamic = code_end.next_multiple_of(PAGE);
-    let entries = 7;
+    let entries = 11;
     let dynamic_size = entries * 8;
     let data = (dynamic + dynamic_size).next_multiple_of(128);
-    let end = data + data_size;
+    let end = data + import_offset(data_size, imports.len());
     let offsets: Vec<usize> = symbols.iter().map(|&(_, l)| asm.offset(l)).collect();
     let words_of_code = asm.finish(code, data);
 
@@ -139,23 +166,44 @@ pub(super) fn shared_object(
     table.extend((0..count as u32).map(|i| i.saturating_sub(1)));
     put(&mut out, hash, &words(&table));
 
-    // Symbols: name, value, size, info (global function), other, section.
+    // Symbols: name, value, size, info, other, section. Exports, then
+    // imports, which are undefined (section 0).
+    let symbol = |name: usize, value: usize, info: u8, section: u16| {
+        let mut symbol = words(&[name as u32, value as u32, 0]);
+        symbol.extend_from_slice(&[info, 0]);
+        symbol.extend_from_slice(&section.to_le_bytes());
+        symbol
+    };
     for (i, offset) in offsets.iter().enumerate() {
-        let mut symbol = words(&[name_offsets[i] as u32, (code + offset) as u32, 0]);
-        symbol.extend_from_slice(&[0x12, 0]);
-        symbol.extend_from_slice(&1u16.to_le_bytes());
-        put(&mut out, symtab + SYMBOL * (i + 1), &symbol);
+        let s = symbol(name_offsets[i], code + offset, GLOBAL_FUNCTION, 1);
+        put(&mut out, symtab + SYMBOL * (1 + i), &s);
+    }
+    for (i, &name) in import_names.iter().enumerate() {
+        let index = 1 + symbols.len() + i;
+        put(
+            &mut out,
+            symtab + SYMBOL * index,
+            &symbol(name, 0, WEAK_FUNCTION, 0),
+        );
+        // Relocation: offset, symbol and type, addend.
+        let at = data + import_offset(data_size, i);
+        let info = (index as u32) << 8 | R_HEX_GLOB_DAT;
+        put(&mut out, rela + RELA * i, &words(&[at as u32, info, 0]));
     }
     put(&mut out, strtab, &strings);
     put(&mut out, code, &words(&words_of_code));
 
     let table: Vec<u32> = [
+        (DT_NEEDED, needed),
         (DT_HASH, hash),
         (DT_STRTAB, strtab),
         (DT_SYMTAB, symtab),
         (DT_STRSZ, strings.len()),
         (DT_SYMENT, SYMBOL),
         (DT_SONAME, soname),
+        (DT_RELA, rela),
+        (DT_RELASZ, rela_size),
+        (DT_RELAENT, RELA),
         (DT_NULL, 0),
     ]
     .iter()

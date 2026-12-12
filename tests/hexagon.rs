@@ -193,6 +193,28 @@ fn matrix_vector() {
     }
 }
 
+/// Products of many rows, which run on HMX for `bf16` and `int8` weights.
+#[test]
+fn matrices() {
+    for dtype in [DType::F32, DType::BF16, DType::Q8] {
+        for (rows, columns, tokens) in [
+            (64, 64, 16),
+            (576, 576, 33),
+            (1536, 576, 64),
+            (576, 1536, 100),
+            (192, 576, 40),
+        ] {
+            let mut g = Graph::new();
+            let x = g.input("x", TensorType::f32(&[tokens, columns]));
+            let w = g.parameter("w", TensorType::new(&[rows, columns], dtype));
+            let y = g.matmul_bt(x, w);
+            g.set_outputs(&[y]);
+            eprintln!("{dtype:?} {rows}x{columns}, {tokens} tokens");
+            compare(g, 0, 1e-5);
+        }
+    }
+}
+
 /// `int8` rows of any length.
 #[test]
 fn odd_int8_rows() {
