@@ -556,7 +556,7 @@ impl Lowerer {
                 // As many tokens at a time as a GEMM takes, in even groups,
                 // then as many units as fit with them.
                 let tokens = tokens.div_ceil(tokens.div_ceil(core::GEMM_TOKENS));
-                let padded = tokens.next_multiple_of(8);
+                let padded = tokens.next_multiple_of(core::GEMM_GROUP);
                 let fits = |units: usize| {
                     let bytes = padded * units * core::BLOCK * 4;
                     core::gemm_output(padded, units, per_unit).is_some()
@@ -917,7 +917,7 @@ impl Context<'_> {
         // Many tokens take steps of columns: those of `x`, padded to 8 tokens
         // from the second word of their rows, and of the weights.
         let steps = |first_token: usize, count: usize, pass: &[Share]| {
-            let padded = count.next_multiple_of(8);
+            let padded = count.next_multiple_of(core::GEMM_GROUP);
             let quads = padded / 4;
             let steps = columns / core::CHUNK;
             let scales = (dtype == DType::Q8) as usize;

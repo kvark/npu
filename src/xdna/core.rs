@@ -58,6 +58,8 @@ const RING: u32 = memory::W.len() as u32 * CHUNK_BYTES as u32;
 const _: () = assert!(RING.is_power_of_two() && memory::W[0].is_multiple_of(RING));
 /// Most tokens of a GEMM, by their parts.
 pub const GEMM_TOKENS: usize = (memory::TILES - memory::PARTS) as usize / (4 * CHUNK);
+/// Tokens of a GEMM go this many at a time, the last maybe in part.
+pub const GEMM_GROUP: usize = 16;
 /// Most `f32` values of an input buffer.
 pub const MAX_INPUT: usize = (memory::IN[1] - memory::IN[0]) as usize / 4;
 /// Most values of `q` and of the output of attention per core: heads times
@@ -715,63 +717,75 @@ fn gemm_parts(a: &mut Assembler) {
 /// groups of 8 columns at a time, in `X(0)` to `X(7)`, the high or low
 /// parts of the tokens in `X(8)` to `X(11)`.
 fn gemm_products(a: &mut Assembler) {
-    let (chunks, pairs) = (R(6), R(11));
-    let (w, parts, tiles, walk) = (P(3), P(1), P(2), P(5));
-    let accs: [[Reg; 4]; 2] = [
+    let (chunks, fours, scalar) = (R(6), R(11), R(12));
+    let (w, parts, far, tiles, walk) = (P(3), P(1), P(0), P(2), P(5));
+    // Four quads at a time, by the same weights, and two at a time by
+    // their parts.
+    let accs: [[Reg; 4]; 4] = [
         [Bm(10), Bm(11), Bm(12), Bm(13)],
         [Bm(14), Bm(15), Bm(16), Bm(17)],
+        [Bm(0), Bm(1), Bm(2), Bm(3)],
+        [Bm(4), Bm(5), Bm(6), Bm(7)],
     ];
     a.emit(movxm(tiles, local(memory::ACCS)));
     param(a, chunks, 4);
     each_chunk(a, chunks, w, |a| {
         a.emit(movxm(parts, local(memory::PARTS)));
-        param(a, pairs, 2);
-        a.emit(lshl(pairs, pairs, MINUS_ONE));
-        repeat(a, pairs, |a| {
-            // Weights through the load B slot, in order. The first quad
-            // ends first, for its tiles to go back while the second ends.
+        param(a, fours, 2);
+        a.emit(mova(scalar, -2));
+        a.emit(lshl(fours, fours, scalar));
+        repeat(a, fours, |a| {
+            // Weights through the load B slot, in order. In the last phase
+            // each quad ends first, for its tiles to go back while the
+            // next ends.
             a.emit(mov(walk, w));
+            a.emit(mov(far, parts));
+            a.emit(padda(far, 1024));
             for half in 0..2 {
                 for tile in 0..8 {
                     a.emit(vldb_post(low(X(tile)), walk, 32));
                     a.emit(vldb_post(high(X(tile)), walk, 32));
                 }
                 for part in 0..2 {
-                    for quad in 0..2u8 {
-                        for g in 0..2u8 {
-                            let x = X(8 + 2 * quad + g);
-                            let offset =
-                                512 * quad as i32 + 256 * half + 128 * g as i32 + 64 * part;
-                            a.emit(vlda(low(x), parts, offset));
-                            a.emit(vlda(high(x), parts, offset + 32));
-                        }
-                    }
                     if half + part == 0 {
                         for (k, &acc) in accs.iter().flatten().enumerate() {
                             load_at(a, acc, tiles, 64 * k as i32);
                         }
                     }
                     let last = half + part == 2;
-                    let order: [(usize, u8); 4] = match last {
-                        false => [(0, 0), (1, 0), (0, 1), (1, 1)],
-                        true => [(0, 0), (0, 1), (1, 0), (1, 1)],
-                    };
-                    // Each accumulator every fourth product at most, as the
-                    // multiplier takes four cycles to add on.
-                    for (quad, g) in order {
-                        for (j, &acc) in accs[quad].iter().enumerate() {
-                            let (x, w) = (X(8 + 2 * quad as u8 + g), X(4 * g + j as u8));
-                            a.emit(vmac(acc, acc, x, w, MODE_MATRIX));
+                    for two in 0..2 {
+                        for quad in 0..2 {
+                            for g in 0..2 {
+                                let x = X(8 + 2 * quad as u8 + g as u8);
+                                let ptr = [parts, far][two];
+                                let offset = 512 * quad + 256 * half + 128 * g + 64 * part;
+                                a.emit(vlda(low(x), ptr, offset));
+                                a.emit(vlda(high(x), ptr, offset + 32));
+                            }
                         }
-                        if last && g == 1 {
-                            for (j, &acc) in accs[quad].iter().enumerate() {
-                                store_at(a, acc, tiles, 256 * quad as i32 + 64 * j as i32);
+                        let order: [(usize, u8); 4] = match last {
+                            false => [(0, 0), (1, 0), (0, 1), (1, 1)],
+                            true => [(0, 0), (0, 1), (1, 0), (1, 1)],
+                        };
+                        // Each accumulator every fourth product at most, as
+                        // the multiplier takes four cycles to add on.
+                        for (quad, g) in order {
+                            let at = 2 * two + quad;
+                            for (j, &acc) in accs[at].iter().enumerate() {
+                                let (x, w) = (X(8 + 2 * quad as u8 + g), X(4 * g + j as u8));
+                                a.emit(vmac(acc, acc, x, w, MODE_MATRIX));
+                            }
+                            if last && g == 1 {
+                                for (j, &acc) in accs[at].iter().enumerate() {
+                                    store_at(a, acc, tiles, 256 * at as i32 + 64 * j as i32);
+                                }
                             }
                         }
                     }
                 }
             }
-            a.emit(padds(tiles, 512));
+            a.emit(padds(tiles, 1024));
+            a.emit(padda(parts, 1024));
             a.emit(padda(parts, 1024));
         });
     });
