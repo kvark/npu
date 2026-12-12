@@ -45,6 +45,11 @@ jobs:
       # Each platform has code of its own.
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (iOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo clippy --target aarch64-apple-ios --all-targets -- -D warnings
       # Runners have no NPU: sessions run on the CPU, and the tests that
       # compare an NPU with the CPU pass vacuously. Examples build too.
       - name: Tests

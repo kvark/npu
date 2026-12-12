@@ -82,31 +82,35 @@ pub(super) struct Info {
     pub cores: u32,
     /// The build of the system, whose compiler the programs go through.
     pub build: String,
-    /// The chip, like `Apple M3`.
+    /// The chip, like `Apple M3`, or else the model of the device, like
+    /// `iPhone14,6`.
     pub chip: String,
+}
+
+/// A string the kernel tells by name, if it has one.
+fn sysctl(name: &CStr) -> Option<String> {
+    let mut value = [0u8; 128];
+    let mut size = value.len();
+    let found = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            value.as_mut_ptr() as *mut c_void,
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    } == 0;
+    let value = CStr::from_bytes_until_nul(&value[..size]).ok()?;
+    Some(value.to_string_lossy().into_owned()).filter(|v| found && !v.is_empty())
 }
 
 pub(super) fn info() -> Option<Info> {
     if !available() {
         return None;
     }
-    let mut chip = [0u8; 128];
-    let mut size = chip.len();
-    let name = c"machdep.cpu.brand_string";
-    let found = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            chip.as_mut_ptr() as *mut c_void,
-            &mut size,
-            ptr::null_mut(),
-            0,
-        )
-    } == 0;
-    let chip = match found {
-        true => CStr::from_bytes_until_nul(&chip[..size])
-            .map_or(String::new(), |c| c.to_string_lossy().into_owned()),
-        false => String::new(),
-    };
+    let chip = sysctl(c"machdep.cpu.brand_string")
+        .or_else(|| sysctl(c"hw.machine"))
+        .unwrap_or_default();
     pooled(|| unsafe {
         let class = class(c"_ANEDeviceInfo");
         Some(Info {

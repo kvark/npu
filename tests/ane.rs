@@ -1,9 +1,10 @@
-//! The Apple Neural Engine against the CPU reference. Needs a Mac with one.
+//! The Apple Neural Engine against the CPU reference. Needs a Mac, iPhone or
+//! iPad with one.
 //!
 //! The Neural Engine computes in `fp16`, and its activation functions are
 //! approximations: tolerances are those of the hardware.
 
-#![cfg(target_os = "macos")]
+#![cfg(target_vendor = "apple")]
 
 use npu::{Bf16, DType, Graph, Session, TensorType};
 
