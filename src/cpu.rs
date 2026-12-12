@@ -360,6 +360,45 @@ fn dot_avx2<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
     dot_any(a, b)
 }
 
+/// `row` to `exp(row - max) / sum`, in place.
+fn softmax(row: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { softmax_avx2(row) };
+    }
+    softmax_any(row)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn softmax_avx2(row: &mut [f32]) {
+    softmax_any(row)
+}
+
+#[inline(always)]
+fn softmax_any(row: &mut [f32]) {
+    let max = row.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
+    row.iter_mut().for_each(|x| *x = exp_negative(*x - max));
+    let sum: f32 = row.iter().sum();
+    row.iter_mut().for_each(|p| *p /= sum);
+}
+
+/// `exp(x)` for `x <= 0`, within an ulp or two, in steps that vectorize:
+/// `x = n ln(2) + r` with `|r| <= ln(2) / 2`, and `exp(r)` by its series.
+#[inline(always)]
+fn exp_negative(x: f32) -> f32 {
+    const ROUND: f32 = 1.5 * (1 << 23) as f32;
+    let x = x.max(-87.0);
+    let n = (x * std::f32::consts::LOG2_E + ROUND) - ROUND;
+    let r = x - n * 0.693_145_75 - n * 1.428_606_8e-6;
+    let mut p = 1.0 / 720.0;
+    for c in [120.0, 24.0, 6.0, 2.0, 1.0] {
+        p = p * r + 1.0 / c;
+    }
+    p = p * r + 1.0;
+    p * f32::from_bits(((n as i32 + 127) << 23) as u32)
+}
+
 #[inline(always)]
 fn dot_any<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
     const LANES: usize = 16;
@@ -624,15 +663,7 @@ fn attention(
                     scores[h * len + j] = dot(query, key) * scale;
                 }
             }
-            for row in scores.chunks_exact_mut(len) {
-                let max = row.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
-                let mut sum = 0.0;
-                for score in row.iter_mut() {
-                    *score = (*score - max).exp();
-                    sum += *score;
-                }
-                row.iter_mut().for_each(|p| *p /= sum);
-            }
+            scores.chunks_exact_mut(len).for_each(softmax);
             let outputs = &mut out_row[kv * group * d..][..group * d];
             outputs.fill(0.0);
             for j in 0..len {
