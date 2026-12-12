@@ -167,7 +167,7 @@ pub mod command {
 
 /// Flags of a [GEMM](command::GEMM) in programs that round `x` to `bf16`.
 pub mod gemm {
-    /// `x` streams in `bf16`, rounded as the cores round.
+    /// `x` streams in `bf16`, rounded to the nearest, ties to even.
     pub const X_BF16: u32 = 1;
     /// The output is in `bf16`: rows of tokens of 16 values a unit.
     pub const OUTPUT_BF16: u32 = 2;
@@ -487,6 +487,8 @@ pub fn program(desc: &SessionDesc) -> Core {
         let (open, acquire) = (a.label(), a.label());
         a.marks = Some(Marks { open, acquire });
     }
+    a.emit(mova(R(6), ROUND_TO_EVEN));
+    a.emit(mov_rounding(R(6)));
     a.emit(mova(MINUS_ONE, -1));
     a.emit(mova(ONE, 1));
     a.emit(mova(MODE_BF16, MODE_BF16_ELEMENTWISE));

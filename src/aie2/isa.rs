@@ -311,6 +311,18 @@ pub fn mov(d: Reg, s: Reg) -> Inst {
     let inst = Inst::new(Slot::Mv, bits).def(d, 1).uses(&[s], 1);
     inst.port(write_port(d, false), 0, 1).port(port::P_RM, 0, 1)
 }
+/// How conversions round: to the nearest, ties to even, for `mode`.
+pub const ROUND_TO_EVEN: i32 = 12;
+
+/// Sets the mode of rounding of conversions, such as [`vconv_bf16`], to
+/// that in `s`. By default they round toward minus infinity.
+pub fn mov_rounding(s: Reg) -> Inst {
+    let bits = field(49, 7, 15) | field(scalar(s), 7, 8) | 0b1011_0010;
+    let inst = Inst::new(Slot::Mv, bits)
+        .uses(&[s], 1)
+        .port(port::P_RM, 0, 1);
+    inst.kind(Kind::Lock)
+}
 /// The 64-bit cycle counter of the tile, into `R(n + 1)` and `R(n)` for an
 /// even `n` from 16. It keeps its place among memory accesses and locks.
 pub fn mov_cycles(d: Reg) -> Inst {
@@ -748,6 +760,8 @@ mod tests {
         );
         assert_eq!(sized(&[vmov_x(X(0), Bm(3))], 4), [0xd9, 0x86, 0x01, 0x18]);
         assert_eq!(sized(&[mov_cycles(R(24))], 4), [0x59, 0x26, 0x40, 0x18]);
+        // mov crRnd, r5
+        assert_eq!(sized(&[mov_rounding(R(5))], 4), [0x59, 0x96, 0x12, 0x1b]);
         let mut call = call_label(crate::aie2::Assembler::default().label());
         call.bits = set_target(call.bits, 0x1230);
         assert_eq!(sized(&[call], 6), [0x15, 0x01, 0x00, 0x18, 0x09, 0x00]);

@@ -267,13 +267,6 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
     })
 }
 
-/// The bits of an `f32` in `bf16`, rounded toward minus infinity, as the
-/// cores round by default.
-fn bf16_floor(bits: u32) -> u16 {
-    let below = (bits >> 31) & (bits & 0xFFFF != 0) as u32;
-    ((bits >> 16) + below) as u16
-}
-
 impl Backend {
     /// Parameters the device keeps elsewhere, which need no space in the
     /// pool: none.
@@ -678,7 +671,7 @@ impl Backend {
         };
         segment.flushed.iter().for_each(sync);
         for &(from, to, values) in &segment.rounded {
-            let (from, to) = unsafe { (pool.add(from) as *const u32, pool.add(to) as *mut u16) };
+            let (from, to) = unsafe { (pool.add(from) as *const f32, pool.add(to) as *mut Bf16) };
             let (from, to) = unsafe {
                 (
                     std::slice::from_raw_parts(from, values),
@@ -686,7 +679,7 @@ impl Backend {
                 )
             };
             for (to, &from) in to.iter_mut().zip(from) {
-                *to = bf16_floor(from);
+                *to = Bf16::from_f32(from);
             }
             sync(&(to.as_ptr() as usize - pool as usize, values * 2));
         }
