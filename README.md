@@ -135,6 +135,30 @@ their scale. It converts no integers to floats: `int8` weights become floats
 by a magic number. The host patches each run's position into the operations:
 rope tables and attention lengths.
 
+Matrix products of 16 rows or more, of `bf16` or `int8` weights, run on HMX,
+the DSP's matrix unit, which multiplies `f16` tiles of 32 x 32 in VTCM
+([`matmul_hmx`](src/hexagon/matmul_hmx.rs)). The host packs the weights into
+tiles once, scaled by column so that `f16` holds them exactly. Each row of
+inputs is scaled by a power of 2 and split into two `f16` parts, both
+multiplied; the accumulators are stored as `f16`, and what that misses is
+stored too, so results follow the CPU's to about 1e-5 as well. While one HVX
+context drives HMX, the others copy the next weights into VTCM and convert
+the last results. The session takes HMX and VTCM from the system's compute
+resource manager, through weak imports that the loader resolves. HMX
+instructions are encoded by hand, from LLVM's definitions, since the
+assembler that Rust ships lacks them.
+
+Times of two products, 1536 x 576 and back, on the OnePlus 9, past the first
+call of a run ([`bench`](examples/bench.rs); `NPU_NO_HMX` keeps products on
+HVX):
+
+| Weights, rows | HMX | HVX |
+|---|---|---|
+| `bf16`, 32 | 0.57 ms | 5.1 ms |
+| `bf16`, 128 | 1.15 ms | 22.3 ms |
+| `int8`, 32 | 0.52 ms | 11.0 ms |
+| `int8`, 128 | 1.13 ms | 49.1 ms |
+
 The process must be allowed to reach `/dev/adsprpc-smd`, directly or through
 the vendor's DSP service. On a OnePlus 9 (Snapdragon 888), apps and
 `adb shell` are: its DSP is a Hexagon v68 with 4 HVX contexts, 4 MiB of VTCM

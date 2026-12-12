@@ -10,8 +10,9 @@
 //! offsets in it. See [`kernels`](super::kernels) for what kernels take.
 
 use super::{
-    asm::{Asm, D, LR, Label, P, R, SP},
+    asm::{Asm, D, LR, Label, P, R, SP, V},
     elf,
+    hmx::{self, Activation},
     kernels::Kernel,
 };
 
@@ -25,12 +26,58 @@ pub(super) const COMMAND_WORDS: usize = 16;
 /// worker's scratch memory in the pool, aligned to vectors.
 pub(super) const HEADER_WORDS: usize = 4;
 
-/// Bytes of the module's data: the barrier's count and generation.
-const DATA_SIZE: usize = 128;
-
 /// The method of the module that runs commands, after open (0) and close
 /// (1). It takes two buffers: the header and the commands, then the pool.
 pub(super) const RUN: u32 = 2;
+
+/// The method that readies the HMX unit, once: it takes the size of VTCM
+/// to ask for, and gives [`SETUP_WORDS`] words of results (see [`setup`]).
+pub(super) const SETUP: u32 = 3;
+pub(super) const SETUP_WORDS: usize = 8;
+
+/// The method that multiplies a tile of activations by one of weights on
+/// HMX, for tests: it takes three tiles at [`TILES`], the activations, the
+/// weights and a negated identity, and gives two words, what locking and
+/// unlocking HMX returned, then at [`TILES`] the product as `f16`, and
+/// what the accumulators hold past it, as `f16` too.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const TILE_PRODUCT: u32 = 4;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const TILES: usize = 128;
+
+/// Functions of the DSP's system that the module calls, from the Hexagon
+/// SDK's `HAP_compute_res.h` and `HAP_power.h`.
+const IMPORTS: [&str; 8] = [
+    "compute_resource_attr_init",
+    "compute_resource_attr_set_vtcm_param",
+    "compute_resource_attr_set_hmx_param",
+    "compute_resource_acquire",
+    "compute_resource_attr_get_vtcm_ptr",
+    "compute_resource_hmx_lock",
+    "compute_resource_hmx_unlock",
+    "HAP_power_set",
+];
+const ATTR_INIT: usize = 0;
+const SET_VTCM: usize = 1;
+const SET_HMX: usize = 2;
+const ACQUIRE: usize = 3;
+const VTCM_PTR: usize = 4;
+pub(super) const HMX_LOCK: usize = 5;
+pub(super) const HMX_UNLOCK: usize = 6;
+const POWER_SET: usize = 7;
+
+/// `HAP_power_set_HMX`, a type of power request.
+const POWER_HMX: i32 = 13;
+
+/// Bytes of the module's data, at these offsets: the barrier's count and
+/// generation; the context of the HMX unit and VTCM, the address of VTCM
+/// and its size, once set up; the context of power requests, which is any
+/// address that is the module's.
+const DATA_SIZE: usize = 128;
+pub(super) const DATA_CONTEXT: usize = 8;
+pub(super) const DATA_VTCM: usize = 12;
+const DATA_VTCM_SIZE: usize = 16;
+const POWER_CONTEXT: usize = 64;
 
 fn r(n: u8) -> R {
     R(n)
@@ -41,7 +88,7 @@ const P0: P = P(0);
 /// The shared object of the program.
 pub(super) fn module() -> Vec<u8> {
     let (a, entry) = assemble();
-    elf::shared_object("libnpu_skel.so", a, &[(SYMBOL, entry)], DATA_SIZE)
+    elf::shared_object("libnpu_skel.so", a, &[(SYMBOL, entry)], &IMPORTS, DATA_SIZE)
 }
 
 /// The code of the program, and its entry.
@@ -75,12 +122,18 @@ fn assemble() -> (Asm, Label) {
 fn dispatcher(a: &mut Asm, table: Label) {
     let open = a.label();
     let run = a.label();
+    let setup_method = a.label();
+    let tile_method = a.label();
     a.lsri(r(4), r(2), 24).end();
     a.andi(r(4), r(4), 0x1f).end();
     a.cmp_eqi(P0, r(4), 0).end();
     a.jump_if(P0, open).end();
     a.cmp_eqi(P0, r(4), RUN as i32).end();
     a.jump_if(P0, run).end();
+    a.cmp_eqi(P0, r(4), SETUP as i32).end();
+    a.jump_if(P0, setup_method).end();
+    a.cmp_eqi(P0, r(4), TILE_PRODUCT as i32).end();
+    a.jump_if(P0, tile_method).end();
     // Close, and methods we do not have.
     a.tfri(r(0), 0).jumpr(LR).end();
 
@@ -151,6 +204,196 @@ fn dispatcher(a: &mut Asm, table: Label) {
     }
     a.tfri(r(0), 0).end();
     a.dealloc_return().end();
+
+    a.bind(setup_method);
+    setup(a);
+    a.bind(tile_method);
+    tile_product(a);
+}
+
+/// Calls import `i`, if the system has it, with the arguments in `r0` up;
+/// if not, `r0` becomes `0xDEAD`. Changes what calls change, and `p0`.
+pub(super) fn call_import(a: &mut Asm, i: usize) {
+    let missing = a.label();
+    let done = a.label();
+    a.adr_data(r(28), elf::import_offset(DATA_SIZE, i)).end();
+    a.memw(r(28), r(28), 0).end();
+    a.cmp_eqi(P0, r(28), 0).end();
+    a.jump_if(P0, missing).end();
+    a.callr(r(28)).end();
+    a.jump(done).end();
+    a.bind(missing);
+    a.tfrx(r(0), 0xDEAD).end();
+    a.bind(done);
+}
+
+/// The setup method: it powers the HMX unit, and takes it with VTCM for
+/// the process, unless that is done. Its arguments are an input buffer,
+/// the size of VTCM to ask for, and an output buffer of results, in words:
+///
+/// 0. a bit per import that the system has,
+/// 1. `compute_resource_attr_init`,
+/// 2. `compute_resource_attr_set_vtcm_param(size, single page)`,
+/// 3. `compute_resource_attr_set_hmx_param(1)`,
+/// 4. `HAP_power_set`, HMX on,
+/// 5. the context of `compute_resource_acquire`, or 0,
+/// 6. the address of the VTCM it gives,
+/// 7. 0x600D, at the end.
+///
+/// The functions return 0 on success, and 0xDEAD stands for one missing.
+/// Once set up, it gives only words 5 to 7.
+fn setup(a: &mut Asm) {
+    // The frame: the attributes (64 bytes) at 0, the power request (256)
+    // at 64, saved registers at 320.
+    const ATTR: i32 = 0;
+    const REQUEST: i32 = 64;
+    const SAVED: i32 = 320;
+    a.allocframe(352).end();
+    for (i, pair) in (16..20).step_by(2).enumerate() {
+        a.memd_st(SP, SAVED + 8 * i as i32, D(pair)).end();
+    }
+    // r16: the results; r17: the size of VTCM; r18: the context.
+    a.memw(r(4), r(3), 0).end();
+    a.memw(r(17), r(4), 0).end();
+    a.memw(r(16), r(3), 8).end();
+    let result = |a: &mut Asm, word: i32| {
+        a.memw_st(r(16), 4 * word, r(0)).end();
+    };
+    let done = a.label();
+    a.adr_data(r(5), DATA_CONTEXT).end();
+    a.memw(r(18), r(5), 0).end();
+    a.cmp_eqi(P0, r(18), 0).end();
+    a.jump_unless(P0, done).end();
+
+    a.tfri(r(6), 0).end();
+    a.tfri(r(7), 0).end();
+    for offset in (0..SAVED).step_by(8) {
+        a.memd_st(SP, offset, D(6)).end();
+    }
+    // Which imports there are.
+    a.tfri(r(5), 0).end();
+    for i in 0..IMPORTS.len() {
+        a.adr_data(r(28), elf::import_offset(DATA_SIZE, i)).end();
+        a.memw(r(28), r(28), 0).end();
+        a.cmp_eqi(P0, r(28), 0).end();
+        a.tfri(r(4), 1 << i).end();
+        a.mux(r(4), P0, r(6), r(4)).end();
+        a.or(r(5), r(5), r(4)).end();
+    }
+    a.memw_st(r(16), 0, r(5)).end();
+    let attr = |a: &mut Asm| {
+        a.addi(r(0), SP, ATTR).end();
+    };
+    attr(a);
+    call_import(a, ATTR_INIT);
+    result(a, 1);
+    attr(a);
+    a.tfr(r(1), r(17)).end();
+    a.tfri(r(2), 1).end();
+    call_import(a, SET_VTCM);
+    result(a, 2);
+    attr(a);
+    a.tfri(r(1), 1).end();
+    call_import(a, SET_HMX);
+    result(a, 3);
+    a.tfri(r(4), POWER_HMX).end();
+    a.memw_st(SP, REQUEST, r(4)).end();
+    a.tfri(r(4), 1).end();
+    a.memw_st(SP, REQUEST + 8, r(4)).end();
+    a.adr_data(r(0), POWER_CONTEXT).end();
+    a.addi(r(1), SP, REQUEST).end();
+    call_import(a, POWER_SET);
+    result(a, 4);
+    attr(a);
+    a.tfri(r(1), 10_000).end();
+    call_import(a, ACQUIRE);
+    a.tfr(r(18), r(0)).end();
+    attr(a);
+    call_import(a, VTCM_PTR);
+    a.adr_data(r(5), DATA_CONTEXT).end();
+    a.memw_st(r(5), 0, r(18)).end();
+    a.memw_st(r(5), (DATA_VTCM - DATA_CONTEXT) as i32, r(0))
+        .end();
+    a.memw_st(r(5), (DATA_VTCM_SIZE - DATA_CONTEXT) as i32, r(17))
+        .end();
+
+    a.bind(done);
+    a.adr_data(r(5), DATA_CONTEXT).end();
+    a.memw(r(0), r(5), 0).end();
+    result(a, 5);
+    a.memw(r(0), r(5), (DATA_VTCM - DATA_CONTEXT) as i32).end();
+    result(a, 6);
+    a.tfri(r(0), 0x600D).end();
+    result(a, 7);
+    for (i, pair) in (16..20).step_by(2).enumerate() {
+        a.memd(D(pair), SP, SAVED + 8 * i as i32).end();
+    }
+    a.tfri(r(0), 0).end();
+    a.dealloc_return().end();
+}
+
+/// The tile product method, for tests: the tiles from the input to VTCM,
+/// their product on HMX, and the result to the output.
+fn tile_product(a: &mut Asm) {
+    const VECTORS: i32 = (hmx::TILE / 128) as i32;
+    // VTCM: the activation, the weights, the negated identity, the bias,
+    // the result and what remains.
+    const IDENTITY: i32 = 2 * hmx::TILE as i32;
+    const BIAS: i32 = 3 * hmx::TILE as i32;
+    const RESULT: i32 = 4 * hmx::TILE as i32;
+    let v0 = V(0);
+    a.allocframe(16).end();
+    a.memd_st(SP, 0, D(16)).end();
+    // r16: the output; r17: the VTCM.
+    a.memw(r(16), r(3), 8).end();
+    a.memw(r(2), r(3), 0).end();
+    a.adr_data(r(5), DATA_VTCM).end();
+    a.memw(r(17), r(5), 0).end();
+    a.addi(r(2), r(2), TILES as i32).end();
+    a.tfr(r(3), r(17)).end();
+    for _ in 0..3 * VECTORS {
+        a.vmemu_pi(v0, r(2), 1).end();
+        a.vmem_st_pi(r(3), 1, v0).end();
+    }
+    a.vxor(v0, v0, v0).end();
+    a.addi(r(3), r(17), BIAS).end();
+    a.vmem_st(r(3), 0, v0).end();
+    a.barrier().end();
+    a.adr_data(r(5), DATA_CONTEXT).end();
+    a.memw(r(0), r(5), 0).end();
+    call_import(a, HMX_LOCK);
+    a.memw_st(r(16), 0, r(0)).end();
+    a.addi(r(3), r(17), BIAS).end();
+    a.hmx_clear().end();
+    a.hmx_bias(r(3)).end();
+    a.tfri(r(1), hmx::TILE as i32 - 1).end();
+    a.addi(r(2), r(17), hmx::TILE as i32).end();
+    a.hmx_activation(r(17), r(1), Activation::Deep);
+    a.hmx_weight(r(2), r(1)).end();
+    a.addi(r(4), r(17), RESULT).end();
+    a.hmx_store_retain(r(4), r(1)).end();
+    a.barrier().end();
+    a.addi(r(2), r(17), IDENTITY).end();
+    a.hmx_activation(r(4), r(1), Activation::Deep);
+    a.hmx_weight(r(2), r(1)).end();
+    a.addi(r(4), r(4), hmx::TILE as i32).end();
+    a.hmx_store(r(4), r(1)).end();
+    a.hmx_clear().end();
+    a.barrier().end();
+    a.adr_data(r(5), DATA_CONTEXT).end();
+    a.memw(r(0), r(5), 0).end();
+    call_import(a, HMX_UNLOCK);
+    a.memw_st(r(16), 4, r(0)).end();
+    a.addi(r(4), r(17), RESULT).end();
+    a.addi(r(3), r(16), TILES as i32).end();
+    for _ in 0..2 * VECTORS {
+        a.vmem_pi(v0, r(4), 1).end();
+        a.vmemu_st(r(3), 0, v0).end();
+        a.addi(r(3), r(3), 128).end();
+    }
+    a.memd(D(16), SP, 0).end();
+    a.tfri(r(0), 0).end();
+    a.dealloc_return().end();
 }
 
 /// Waits until `workers` threads have come. Changes `r0` to `r5` and `p0`.
@@ -158,7 +401,7 @@ fn dispatcher(a: &mut Asm, table: Label) {
 /// The count of threads that came is at byte 0 of the data, the number of
 /// barriers passed at byte 4. The last thread to come resets the count and
 /// passes the barrier for all.
-fn barrier(a: &mut Asm, workers: R) {
+pub(super) fn barrier(a: &mut Asm, workers: R) {
     let out = a.label();
     let retry = a.label();
     let wait = a.label();

@@ -1,5 +1,6 @@
 //! Times operations of a session: a run of one, and a run of many in a
 //! chain, whose difference gives the time of each operation past the first.
+//! Cases of many rows are as in the prompt of a language model.
 //!
 //! Usage: bench [filter]
 
@@ -15,10 +16,10 @@ const RUNS: usize = 50;
 type Build = Box<dyn Fn(&mut Graph, NodeId, usize) -> NodeId>;
 
 /// Microseconds per run of a chain of `count` operations that `build` makes,
-/// from a vector of `width`.
-fn time(count: usize, width: usize, build: &Build) -> f64 {
+/// from `rows` vectors of `width`.
+fn time(count: usize, rows: usize, width: usize, build: &Build) -> f64 {
     let mut g = Graph::new();
-    let mut y = g.input("x", TensorType::f32(&[1, width]));
+    let mut y = g.input("x", TensorType::f32(&[rows, width]));
     for i in 0..count {
         y = build(&mut g, y, i);
     }
@@ -37,7 +38,7 @@ fn time(count: usize, width: usize, build: &Build) -> f64 {
             _ => session.set(name, &vec![Bf16::from_f32(0.01); count]),
         }
     }
-    session.set("x", &vec![0.1f32; width]);
+    session.set("x", &vec![0.1f32; rows * width]);
     session.run();
     let start = std::time::Instant::now();
     for _ in 0..RUNS {
@@ -58,25 +59,35 @@ fn products(rows: usize, columns: usize, dtype: DType) -> Build {
 
 fn main() {
     let filter = std::env::args().nth(1).unwrap_or_default();
-    let cases: [(&str, usize, Build); 8] = [
-        ("add 576", 576, Box::new(|g, y, _| g.add(y, y))),
-        ("silu 1536", 1536, Box::new(|g, y, _| g.silu(y))),
-        ("mul 1536", 1536, Box::new(|g, y, _| g.mul(y, y))),
+    let cases: [(&str, usize, usize, Build); 12] = [
+        ("add 576", 1, 576, Box::new(|g, y, _| g.add(y, y))),
+        ("silu 1536", 1, 1536, Box::new(|g, y, _| g.silu(y))),
+        ("mul 1536", 1, 1536, Box::new(|g, y, _| g.mul(y, y))),
         (
             "rms norm 576",
+            1,
             576,
             Box::new(|g, y, i| {
                 let w = g.parameter(&format!("w{i}"), TensorType::new(&[576], BF16));
                 g.rms_norm(y, w, 1e-5)
             }),
         ),
-        ("bf16 192x576", 576, products(192, 576, BF16)),
-        ("bf16 1536x576", 576, products(1536, 576, BF16)),
-        ("int8 192x576", 576, products(192, 576, Q8)),
-        ("int8 1536x576", 576, products(1536, 576, Q8)),
+        ("bf16 192x576", 1, 576, products(192, 576, BF16)),
+        ("bf16 1536x576", 1, 576, products(1536, 576, BF16)),
+        ("int8 192x576", 1, 576, products(192, 576, Q8)),
+        ("int8 1536x576", 1, 576, products(1536, 576, Q8)),
+        ("bf16 1536x576, 32 rows", 32, 576, products(1536, 576, BF16)),
+        (
+            "bf16 1536x576, 128 rows",
+            128,
+            576,
+            products(1536, 576, BF16),
+        ),
+        ("int8 1536x576, 32 rows", 32, 576, products(1536, 576, Q8)),
+        ("int8 1536x576, 128 rows", 128, 576, products(1536, 576, Q8)),
     ];
-    for (name, width, build) in cases.iter().filter(|c| c.0.contains(&filter)) {
-        let [one, many] = [1, CHAIN].map(|count| time(count, *width, build));
+    for (name, rows, width, build) in cases.iter().filter(|c| c.0.contains(&filter)) {
+        let [one, many] = [1, CHAIN].map(|count| time(count, *rows, *width, build));
         let each = (many - one) / (CHAIN - 1) as f64;
         println!("{name}: {one:.0} us for one, {each:.0} us for each more");
     }

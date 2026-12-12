@@ -157,6 +157,12 @@ pub(super) fn check(code: &[u32]) -> Option<String> {
     let bin = tools()?;
     let dir = std::env::temp_dir().join(format!("npu-hexagon-check-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // LLVM does not read HMX yet: those words become `nop`s, in packets of
+    // their own.
+    let nop = |w: u32| 0x7f00_0000 | w & (0x3 << 14);
+    let code: Vec<u32> = (code.iter())
+        .map(|&w| if super::hmx::is_hmx(w) { nop(w) } else { w })
+        .collect();
     let words: Vec<String> = code.iter().map(|w| format!("  .word {w:#010x}")).collect();
     let object = assemble(&bin, &dir, "words", &words).expect("Words do not assemble");
     let packets = disassemble(&bin, &object);
