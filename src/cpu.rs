@@ -346,6 +346,22 @@ fn gather<T: Scalar>(table: &[T], ids: &[u32], out: &mut [f32]) {
 }
 
 fn dot<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
+    // The same sums in wider registers, where the processor has them.
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { dot_avx2(a, b) };
+    }
+    dot_any(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn dot_avx2<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
+    dot_any(a, b)
+}
+
+#[inline(always)]
+fn dot_any<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
     const LANES: usize = 16;
     let mut acc = [0.0f32; LANES];
     let ((a_chunks, a_tail), (b_chunks, b_tail)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
@@ -545,13 +561,13 @@ fn conv<T: Scalar>(
 }
 
 /// The frequency of pair `i` of a rope of heads of `dim`.
-fn frequency(i: usize, theta: f32, dim: usize) -> f32 {
+pub(crate) fn frequency(i: usize, theta: f32, dim: usize) -> f32 {
     theta.powf(-2.0 * i as f32 / dim as f32)
 }
 
-/// Cosine and sine of the angle of pair `i` of a rope of heads of `dim`.
-pub(crate) fn rotation(position: f32, i: usize, theta: f32, dim: usize) -> (f32, f32) {
-    let (sin, cos) = (position * frequency(i, theta, dim)).sin_cos();
+/// Cosine and sine of the angle of a pair of a rope at `position`.
+pub(crate) fn rotation(position: f32, frequency: f32) -> (f32, f32) {
+    let (sin, cos) = (position * frequency).sin_cos();
     (cos, sin)
 }
 
@@ -564,7 +580,7 @@ fn rope(x: &[f32], pos: u32, theta: f32, [heads, dim]: [usize; 2], out: &mut [f3
         let row = &x[t * heads * dim..][..heads * dim];
         let position = (pos as usize + t) as f32;
         for (i, &frequency) in frequencies.iter().enumerate() {
-            let (sin, cos) = (position * frequency).sin_cos();
+            let (cos, sin) = rotation(position, frequency);
             for h in 0..heads {
                 let (x1, x2) = (row[h * dim + i], row[h * dim + half + i]);
                 out_row[h * dim + i] = x1 * cos - x2 * sin;
@@ -586,29 +602,38 @@ fn attention(
     let rows = out.len() / (hq * d);
     let length = pos.map_or(s, |pos| pos + rows.div_ceil(2));
     parallel(out, hq * d, 2 * rows * length * hq * d, |t, out_row| {
-        let q_row = &q[t * hq * d..][..hq * d];
         let len = pos.map_or(s, |pos| pos + t + 1);
         assert!(len <= s, "attention past the end of the cache");
-        let mut scores = vec![0.0f32; len];
-        for h in 0..hq {
-            let kv = h / (hq / hkv);
-            let query = &q_row[h * d..][..d];
-            let mut max = f32::NEG_INFINITY;
-            for (j, score) in scores.iter_mut().enumerate() {
-                *score = dot(query, &k[(j * hkv + kv) * d..][..d]) * scale;
-                max = max.max(*score);
+        // The heads of a head of keys and values take each of its rows in
+        // turn, for one read of it.
+        let group = hq / hkv;
+        let mut scores = vec![0.0f32; group * len];
+        for kv in 0..hkv {
+            let queries = &q[(t * hq + kv * group) * d..][..group * d];
+            for j in 0..len {
+                let key = &k[(j * hkv + kv) * d..][..d];
+                for (h, query) in queries.chunks_exact(d).enumerate() {
+                    scores[h * len + j] = dot(query, key) * scale;
+                }
             }
-            let mut sum = 0.0;
-            for score in scores.iter_mut() {
-                *score = (*score - max).exp();
-                sum += *score;
+            for row in scores.chunks_exact_mut(len) {
+                let max = row.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
+                let mut sum = 0.0;
+                for score in row.iter_mut() {
+                    *score = (*score - max).exp();
+                    sum += *score;
+                }
+                row.iter_mut().for_each(|p| *p /= sum);
             }
-            let o = &mut out_row[h * d..][..d];
-            o.fill(0.0);
-            for (j, &p) in scores.iter().enumerate() {
-                let p = p / sum;
-                for (o, &x) in o.iter_mut().zip(&v[(j * hkv + kv) * d..][..d]) {
-                    *o += p * x;
+            let outputs = &mut out_row[kv * group * d..][..group * d];
+            outputs.fill(0.0);
+            for j in 0..len {
+                let value = &v[(j * hkv + kv) * d..][..d];
+                for (h, o) in outputs.chunks_exact_mut(d).enumerate() {
+                    let p = scores[h * len + j];
+                    for (o, &x) in o.iter_mut().zip(value) {
+                        *o += p * x;
+                    }
                 }
             }
         }

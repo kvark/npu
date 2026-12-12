@@ -581,8 +581,8 @@ impl Backend {
                 std::slice::from_raw_parts_mut(pool.add(table.offset) as *mut f32, table.dim)
             };
             for i in 0..half {
-                let rotation =
-                    crate::cpu::rotation(pos(table.pos) as f32, i, table.theta, table.dim);
+                let frequency = crate::cpu::frequency(i, table.theta, table.dim);
+                let rotation = crate::cpu::rotation(pos(table.pos) as f32, frequency);
                 (data[i], data[half + i]) = rotation;
             }
             self.flush(table.offset, table.dim * 4);

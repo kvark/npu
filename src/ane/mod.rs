@@ -522,7 +522,8 @@ impl Backend {
                     (0..tokens * half)
                         .map(|i| {
                             let at = (start + i / half) as f32;
-                            let (cos, sin) = crate::cpu::rotation(at, i % half, theta, dim);
+                            let frequency = crate::cpu::frequency(i % half, theta, dim);
+                            let (cos, sin) = crate::cpu::rotation(at, frequency);
                             if sine { sin } else { cos }
                         })
                         .collect()
