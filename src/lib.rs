@@ -16,7 +16,8 @@ pub mod amdxdna;
 #[cfg(target_os = "macos")]
 mod ane;
 mod cpu;
-#[cfg(target_os = "android")]
+// Generates code everywhere; runs it on Android.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod hexagon;
 pub mod ir;
 mod session;
