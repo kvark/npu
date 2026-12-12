@@ -361,22 +361,8 @@ fn dot_avx2<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
 }
 
 /// `row` to `exp(row - max) / sum`, in place.
-fn softmax(row: &mut [f32]) {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        return unsafe { softmax_avx2(row) };
-    }
-    softmax_any(row)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn softmax_avx2(row: &mut [f32]) {
-    softmax_any(row)
-}
-
 #[inline(always)]
-fn softmax_any(row: &mut [f32]) {
+fn softmax(row: &mut [f32]) {
     let max = row.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
     row.iter_mut().for_each(|x| *x = exp_negative(*x - max));
     let sum: f32 = row.iter().sum();
@@ -759,30 +745,58 @@ fn attention(
     parallel(out, hq * d, 2 * rows * length * hq * d, |t, out_row| {
         let len = pos.map_or(s, |pos| pos + t + 1);
         assert!(len <= s, "attention past the end of the cache");
-        // The heads of a head of keys and values take each of its rows in
-        // turn, for one read of it.
-        let group = hq / hkv;
-        let mut scores = vec![0.0f32; group * len];
-        for kv in 0..hkv {
-            let queries = &q[(t * hq + kv * group) * d..][..group * d];
-            for j in 0..len {
-                let key = &k[(j * hkv + kv) * d..][..d];
-                for (h, query) in queries.chunks_exact(d).enumerate() {
-                    scores[h * len + j] = dot(query, key) * scale;
-                }
+        let queries = &q[t * hq * d..][..hq * d];
+        attention_row(queries, [k, v], [hkv, d, len], scale, out_row);
+    });
+}
+
+/// Attention of a row of queries of all heads.
+fn attention_row(q: &[f32], kv: [&[f32]; 2], dims: [usize; 3], scale: f32, out: &mut [f32]) {
+    // Inlined whole in wider registers, where the processor has them.
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { attention_row_avx2(q, kv, dims, scale, out) };
+    }
+    attention_row_any(q, kv, dims, scale, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn attention_row_avx2(q: &[f32], kv: [&[f32]; 2], dims: [usize; 3], scale: f32, out: &mut [f32]) {
+    attention_row_any(q, kv, dims, scale, out)
+}
+
+#[inline(always)]
+fn attention_row_any(
+    q: &[f32],
+    [k, v]: [&[f32]; 2],
+    [hkv, d, len]: [usize; 3],
+    scale: f32,
+    out: &mut [f32],
+) {
+    // The heads of a head of keys and values take each of its rows in turn,
+    // for one read of it.
+    let group = q.len() / d / hkv;
+    let mut scores = vec![0.0f32; group * len];
+    for kv in 0..hkv {
+        let queries = &q[kv * group * d..][..group * d];
+        for j in 0..len {
+            let key = &k[(j * hkv + kv) * d..][..d];
+            for (h, query) in queries.chunks_exact(d).enumerate() {
+                scores[h * len + j] = dot_any(query, key) * scale;
             }
-            scores.chunks_exact_mut(len).for_each(softmax);
-            let outputs = &mut out_row[kv * group * d..][..group * d];
-            outputs.fill(0.0);
-            for j in 0..len {
-                let value = &v[(j * hkv + kv) * d..][..d];
-                for (h, o) in outputs.chunks_exact_mut(d).enumerate() {
-                    let p = scores[h * len + j];
-                    for (o, &x) in o.iter_mut().zip(value) {
-                        *o += p * x;
-                    }
+        }
+        scores.chunks_exact_mut(len).for_each(softmax);
+        let outputs = &mut out[kv * group * d..][..group * d];
+        outputs.fill(0.0);
+        for j in 0..len {
+            let value = &v[(j * hkv + kv) * d..][..d];
+            for (h, o) in outputs.chunks_exact_mut(d).enumerate() {
+                let p = scores[h * len + j];
+                for (o, &x) in o.iter_mut().zip(value) {
+                    *o += p * x;
                 }
             }
         }
-    });
+    }
 }
