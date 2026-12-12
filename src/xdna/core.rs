@@ -922,14 +922,14 @@ fn gemm(a: &mut Coder) {
 /// make the lanes of an accumulator, and their high or low parts half of
 /// the rows of a matrix operand.
 fn gemm_parts(a: &mut Coder) {
-    let (chunks, quads) = (R(6), R(11));
+    let chunks = R(6);
     let (x, parts) = (P(0), P(1));
     let row = (4 * CHUNK) as i32;
     a.emit(movxm(parts, local(memory::PARTS)));
     param(a, chunks, 3);
     each_chunk(a, chunks, x, |a| {
-        a.emit(mova(quads, (CHUNK_BYTES / (4 * row as usize)) as i32));
-        repeat(a, quads, |a| {
+        // Unrolled, for the quads to overlap each other and the next chunk.
+        for quad in 0..CHUNK_BYTES as i32 / (4 * row) {
             // Groups of 8 columns in registers of their own, to overlap.
             for g in 0..CHUNK as u8 / 8 {
                 let pairs = [Bm(2 + 4 * g), Bm(3 + 4 * g)];
@@ -937,7 +937,7 @@ fn gemm_parts(a: &mut Coder) {
                 let (high_parts, low_parts) = (X(2 * g), X(2 * g + 1));
                 for (i, &pair) in pairs.iter().enumerate() {
                     let [first, second] = halves(pair);
-                    let offset = 2 * row * i as i32 + 32 * g as i32;
+                    let offset = 4 * row * quad + 2 * row * i as i32 + 32 * g as i32;
                     a.emit(vlda_acc(first, x, offset));
                     a.emit(vlda_acc(second, x, offset + row));
                 }
@@ -950,14 +950,13 @@ fn gemm_parts(a: &mut Coder) {
                     a.emit(vconv_bf16(low_part, rest));
                 }
                 for (i, part) in [high_parts, low_parts].into_iter().enumerate() {
-                    let offset = 128 * g as i32 + 64 * i as i32;
+                    let offset = 128 * (CHUNK as i32 / 8) * quad + 128 * g as i32 + 64 * i as i32;
                     a.emit(vst(low(part), parts, offset));
                     a.emit(vst(high(part), parts, offset + 32));
                 }
             }
-            a.emit(padds(parts, 128 * (CHUNK / 8) as i32));
-            a.emit(padda(x, 4 * row));
-        });
+        }
+        a.emit(padds(parts, CHUNK_BYTES as i32));
     });
 }
 

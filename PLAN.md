@@ -62,7 +62,12 @@ In the order of what they take (counts above):
 - The products, 170 ms: closer to the multiplier's peak. `x` in `bf16`
   alone would halve them and drop the parts, at a cost in precision: a
   choice for the descriptor, not made yet.
-- The parts, 42 ms: split once, not on every core, as `x` is made.
+- The parts, 42 ms: the split of a chunk, unrolled, is 88 cycles of a
+  bound of 64 (its conversions and stores share a slot), and took 3 ms off
+  the prompt, half what the counts say: without marks the cores are near
+  the stream. Split once where `x` is made, the cores would still copy it,
+  32 stores a chunk: a few ms more, for new layouts of the pool, a split on
+  the CPU and parts out of the GEMMs. Set aside.
 
 The CPU's 70 to 80 ms of attention, norms and rope stay, with the NPU idle:
 0.2 s needs them off the path.
