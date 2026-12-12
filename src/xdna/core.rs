@@ -245,11 +245,15 @@ pub mod timing {
     pub(super) const KEPT: usize = OPEN + 1;
 }
 
-/// The assembler of the program, and the routines of its marks of time
-/// if it counts it.
+/// The assembler of the program, the routines of its marks of time if it
+/// counts it, and the labels of what kernels call.
 struct Coder {
     assembler: Assembler,
     marks: Option<Marks>,
+    /// The routines, for kernels to call too.
+    routines: [Label; ROUTINES],
+    /// Normalizes rows, see [`normalize`].
+    normalize: Label,
 }
 
 impl std::ops::Deref for Coder {
@@ -378,10 +382,27 @@ const ENV: Env = Env {
     zeros: ZEROS,
     minus_one: MINUS_ONE,
 };
-// Arguments and result of routines.
+// Arguments and results of routines, which take two values at a time:
+// `D = f(A, B)` and `D2 = f(A2, B2)`. They keep `Bm(8)` and `Bm(9)`.
 const A: Reg = Bm(0);
 const B: Reg = Bm(1);
 const D: Reg = Bm(2);
+const A2: Reg = Bm(3);
+const B2: Reg = Bm(4);
+const D2: Reg = Bm(5);
+/// Registers of the two values of routines.
+const CHAINS: [math::Chain; 2] = [
+    math::Chain {
+        left: Left([X(0), X(1), X(2)]),
+        right: Right([X(3), X(4)]),
+        accs: [Bm(11), Bm(12), Bm(6), Bm(10), Bm(13)],
+    },
+    math::Chain {
+        left: Left([X(5), X(6), X(7)]),
+        right: Right([X(8), X(9)]),
+        accs: [Bm(15), Bm(16), Bm(7), Bm(14), Bm(17)],
+    },
+];
 /// With `bf16` operands, the multiplier configuration of `MODE_ACC` takes a
 /// 4 x 8 matrix times an 8 x 4 one, each row by row.
 const MODE_MATRIX: Reg = MODE_ACC;
@@ -437,9 +458,14 @@ pub fn input_address(index: usize, offset: usize) -> u32 {
 
 /// The program, which counts time if `timing`.
 pub fn program(timing: bool) -> Core {
+    let mut assembler = Assembler::default();
+    let routines = [(); ROUTINES].map(|_| assembler.label());
+    let normalize_rows = assembler.label();
     let mut a = Coder {
-        assembler: Assembler::default(),
+        assembler,
         marks: None,
+        routines,
+        normalize: normalize_rows,
     };
     if timing {
         let (open, acquire) = (a.label(), a.label());
@@ -506,29 +532,29 @@ pub fn program(timing: bool) -> Core {
     open(&mut a, timing::IDLE);
     a.emit(jump(top));
 
-    let routines = [(); ROUTINES].map(|_| a.label());
     let label = |r: Routine| routines[r as usize];
+    let [c0, c1] = CHAINS;
     a.bind(label(Routine::Identity));
     copy_acc(&mut a, D, B);
+    copy_acc(&mut a, D2, B2);
     a.emit(ret());
     a.bind(label(Routine::Add));
     a.emit(vadd(D, A, B, MODE_ACC));
+    a.emit(vadd(D2, A2, B2, MODE_ACC));
     a.emit(ret());
-    // Silu of `B` by `by`: `A` for `SiluMul`, 1 for `Silu`.
-    let (by, silu) = (Bm(6), a.label());
+    // Silu of `B` is that of `A` by 1.
     a.bind(label(Routine::Silu));
-    math::load_acc(&mut a, ENV, by, math::ONE);
-    a.emit(jump(silu));
+    for [x, by] in [[A, B], [A2, B2]] {
+        copy_acc(&mut a, x, by);
+        math::load_acc(&mut a, ENV, by, math::ONE);
+    }
     a.bind(label(Routine::SiluMul));
-    copy_acc(&mut a, by, B);
-    copy_acc(&mut a, B, A);
-    a.bind(silu);
-    sigmoid(&mut a, A, B);
-    math::multiply(&mut a, ENV, A, B, A);
-    math::multiply(&mut a, ENV, D, A, by);
-    a.emit(ret());
+    silu(&mut a);
     a.bind(label(Routine::Mul));
-    math::multiply(&mut a, ENV, D, A, B);
+    math::multiplies(&mut a, ENV, &[(c0, D, A, B), (c1, D2, A2, B2)]);
+    a.emit(ret());
+    a.bind(normalize_rows);
+    normalize(&mut a);
     a.emit(ret());
 
     if let Some(routines) = a.marks {
@@ -541,13 +567,18 @@ pub fn program(timing: bool) -> Core {
     }
 }
 
-/// `d = 1 / (1 + exp(-x))`
-fn sigmoid(a: &mut Coder, d: Reg, x: Reg) {
-    let (e, one) = (Bm(3), Bm(4));
-    math::exp(a, ENV, e, x, true);
-    math::load_acc(a, ENV, one, math::ONE);
-    a.emit(vadd(e, e, one, MODE_ACC));
-    math::reciprocal(a, ENV, d, e);
+/// `A = silu(A)` and `A2 = silu(A2)`, with `silu(x) = x / (1 + exp(-x))`.
+fn silu(a: &mut Coder) {
+    let [c0, c1] = CHAINS;
+    let k = Right([c0.right.0[1], c1.right.0[1]]);
+    math::exps(a, ENV, &[(c0, D, A), (c1, D2, A2)], true, k, c0.accs[4]);
+    for (chain, d) in [(c0, D), (c1, D2)] {
+        math::load_acc(a, ENV, chain.accs[4], math::ONE);
+        a.emit(vadd(d, d, chain.accs[4], MODE_ACC));
+    }
+    let [s0, s1] = CHAINS.map(|chain| chain.accs[2]);
+    math::reciprocals(a, ENV, &[(c0, s0, D), (c1, s1, D2)]);
+    math::multiplies(a, ENV, &[(c0, A, A, s0), (c1, A2, A2, s1)]);
 }
 
 fn copy_acc(a: &mut Coder, d: Reg, s: Reg) {
@@ -679,22 +710,31 @@ fn times(a: &mut Coder) {
 
 /// `x / sqrt(mean(x^2) + eps) * w`, for one row, into `memory::Y`.
 fn rms_norm(a: &mut Coder) {
-    let (weight_chunks, vectors, x, y) = (R(8), R(9), R(6), R(13));
+    let [x, y, vectors, settings] = NORMALIZE;
+    let weight_chunks = R(9);
     param(a, x, 1);
     param(a, weight_chunks, 2);
     param(a, vectors, 3);
     copy_input(a, weight_chunks, memory::X);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     a.emit(movxm(y, local(memory::Y)));
-    normalize(a, [x, y, vectors], 16);
+    a.emit(mov(settings, COMMAND_POINTER));
+    a.emit(padda(settings, 16));
+    let normalize = a.normalize;
+    a.emit(call_label(normalize));
     a.emit(release(lock(lock::Y_FULL), ONE));
 }
 
+/// Arguments of [`normalize`]: where the rows are, where they go, the
+/// vectors in a row, and the settings of the norm.
+const NORMALIZE: [Reg; 4] = [R(18), R(13), R(8), P(3)];
+
 /// `vectors` of 16 values of `x` at the address in `at`, divided by their
 /// root mean square and scaled by `w` in `bf16` at `memory::X`, to the
-/// address in `out`. The scale and `eps / 2` are the command words from
-/// byte `scale`.
-fn normalize(a: &mut Coder, [at, out, vectors]: [Reg; 3], scale: i32) {
+/// address in `out`. The scale and `eps / 2` are the words `settings`
+/// points to. A subroutine, with the registers of [`NORMALIZE`].
+fn normalize(a: &mut Coder) {
+    let [at, out, vectors, settings] = NORMALIZE;
     let (scalar, odd, count) = (R(10), R(11), R(12));
     let (first, weights, y) = (P(1), P(2), P(5));
     let (x, sum, t, u) = (Bm(0), Bm(1), Bm(2), Bm(3));
@@ -709,15 +749,15 @@ fn normalize(a: &mut Coder, [at, out, vectors]: [Reg; 3], scale: i32) {
     math::sum_lanes(a, ENV, t, sum, scalar);
     // h = (mean(x^2) + eps) / 2, then 1 / sqrt(2 h).
     let [b1, b3] = right.0;
-    a.emit(lda(scalar, COMMAND_POINTER, scale));
+    a.emit(lda(scalar, settings, 0));
     a.emit(lshl(odd, scalar, SHIFT_HALF));
     a.emit(vbcst16(b1, scalar));
     a.emit(vbcst16(b3, odd));
     a.emit(vmov(high(b1), low(b3)));
-    a.emit(lda(scalar, COMMAND_POINTER, scale + 4));
+    a.emit(lda(scalar, settings, 4));
     a.emit(vbcst16(b3, scalar));
     a.emit(vmov(high(b3), low(b1)));
-    a.emit(lda(scalar, COMMAND_POINTER, scale + 8));
+    a.emit(lda(scalar, settings, 8));
     a.emit(vbcst32(X(10), scalar));
     a.emit(vmov_x(u, X(10)));
     math::split_left(a, ENV, t, left);
@@ -764,7 +804,8 @@ fn matrix(a: &mut Coder) {
     }
 
     // Rows of tokens, normalized in place, then split.
-    let (tokens, at, vectors, row, scalar) = (R(16), R(18), R(8), R(20), R(9));
+    let [at, out, vectors, settings] = NORMALIZE;
+    let (tokens, row, scalar) = (R(16), R(20), R(9));
     param(a, vectors, 2);
     a.emit(mova(scalar, 6));
     a.emit(lshl(row, vectors, scalar));
@@ -773,8 +814,12 @@ fn matrix(a: &mut Coder) {
     a.emit(jz(chunks, normalized));
     param(a, tokens, 3);
     a.emit(movxm(at, local(memory::IN[0])));
+    a.emit(mov(settings, COMMAND_POINTER));
+    a.emit(padda(settings, 20));
+    let normalize = a.normalize;
     repeat(a, tokens, |a| {
-        normalize(a, [at, at, vectors], 20);
+        a.emit(mov(out, at));
+        a.emit(call_label(normalize));
         a.emit(add(at, at, row));
     });
     a.bind(normalized);
@@ -1115,31 +1160,39 @@ fn gemm_rows(a: &mut Coder) {
             }
         }
         a.bind(plain);
+        // Two tokens at a time: the first goes on to `A2` and `B2`.
         param(a, tokens, 2);
-        a.emit(mova(scalar, 2));
+        a.emit(mova(scalar, 1));
         a.emit(lshl(tokens, tokens, scalar));
         repeat(a, tokens, |a| {
-            let (scaled, loaded, called) = (a.label(), a.label(), a.label());
-            load(a, B, b);
-            a.emit(jz(int8, scaled));
-            scaled_by(a, B, 0);
-            a.bind(scaled);
-            a.emit(add_imm(scalar, blocks, -1));
-            a.emit(or(scalar, scalar, residual));
-            a.emit(jz(scalar, called));
-            a.emit(mov(P(4), at));
-            load_at(a, A, P(4), 0);
-            a.emit(add(at, at, a_token));
-            a.emit(jnz(residual, loaded));
-            a.emit(jz(int8, loaded));
-            scaled_by(a, A, 128);
-            a.bind(loaded);
-            a.bind(called);
+            let two = R(17);
+            a.emit(mova(two, 2));
+            repeat(a, two, |a| {
+                copy_acc(a, A2, A);
+                copy_acc(a, B2, B);
+                let (scaled, loaded) = (a.label(), a.label());
+                load(a, B, b);
+                a.emit(jz(int8, scaled));
+                scaled_by(a, B, 0);
+                a.bind(scaled);
+                a.emit(add_imm(scalar, blocks, -1));
+                a.emit(or(scalar, scalar, residual));
+                a.emit(jz(scalar, loaded));
+                a.emit(mov(P(4), at));
+                load_at(a, A, P(4), 0);
+                a.emit(add(at, at, a_token));
+                a.emit(jnz(residual, loaded));
+                a.emit(jz(int8, loaded));
+                scaled_by(a, A, 128);
+                a.bind(loaded);
+            });
             a.emit(mov(P(4), routine));
             a.emit(call(P(4)));
-            a.emit(mov(P(4), y));
-            store_at(a, D, P(4), 0);
-            a.emit(add(y, y, stride));
+            for d in [D2, D] {
+                a.emit(mov(P(4), y));
+                store_at(a, d, P(4), 0);
+                a.emit(add(y, y, stride));
+            }
         });
         a.emit(add(b_unit, b_unit, b_step));
         a.emit(add(a_unit, a_unit, a_step));
@@ -1353,14 +1406,19 @@ fn rows(a: &mut Coder) {
     }
     let plain = a.label();
     a.emit(jz(int8, plain));
-    for (d, offset) in [(B, 0), (other, 4)] {
-        let (scalar, sum) = (R(9), Bm(3));
+    for (d, x, offset) in [(B, A, 0), (other, A2, 4)] {
+        let (scalar, sum) = (R(9), Bm(6));
         a.emit(lda(scalar, sums, offset));
         a.emit(vbcst32(X(10), scalar));
         a.emit(vmov_x(sum, X(10)));
-        a.emit(vsub(d, d, sum, MODE_ACC));
-        math::multiply(a, ENV, d, d, scale);
+        a.emit(vsub(x, d, sum, MODE_ACC));
     }
+    copy_acc(a, B, scale);
+    copy_acc(a, B2, scale);
+    let multiply = a.routines[Routine::Mul as usize];
+    a.emit(call_label(multiply));
+    copy_acc(a, B, D);
+    copy_acc(a, other, D2);
     a.bind(plain);
     a.emit(padda(sums, 8));
     token(a);
@@ -1514,7 +1572,8 @@ fn attention(a: &mut Coder) {
 
     // Softmax, a head at a time, from a maximum in `bf16`: close enough to
     // keep `exp` in range.
-    let (base, count, max, sum, total, inverse) = (score, rows, Bm(1), Bm(2), Bm(4), Bm(5));
+    // `inverse` is an argument of the routine that multiplies.
+    let (base, count, max, sum, total, inverse) = (score, rows, Bm(1), Bm(2), Bm(4), B);
     a.emit(movxm(base, local(memory::SCORES)));
     param(a, heads, 1);
     repeat(a, heads, |a| {
@@ -1563,10 +1622,11 @@ fn attention(a: &mut Coder) {
         a.emit(mov(P(0), base));
         a.emit(mov(P(3), base));
         param(a, count, 6);
+        let multiply = a.routines[Routine::Mul as usize];
         repeat(a, count, |a| {
-            load(a, Bm(0), P(0));
-            math::multiply(a, ENV, Bm(3), Bm(0), inverse);
-            store(a, Bm(3), P(3));
+            load(a, A, P(0));
+            a.emit(call_label(multiply));
+            store(a, D, P(3));
         });
         a.emit(add(base, base, stride));
     });

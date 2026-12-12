@@ -6,9 +6,11 @@
 //! lanes `i` and `i + 16` of its operands, so the parts are laid out to take
 //! two partial products per instruction.
 //!
-//! Values live in 512-bit accumulators. Routines use `X(0..11)`,
-//! `Bm(10..18)`, `R(17)`, `R(26)` and `P(4)` as scratch, and keep their
-//! inputs.
+//! Values live in 512-bit accumulators. Functions of one value at a time
+//! use `X(0..11)`, `Bm(10..18)`, `R(17)`, `R(26)` and `P(4)` as scratch,
+//! and keep their inputs. Those of several take the registers of a
+//! [`Chain`] for each, so that their chains of latency overlap, and the
+//! same scalars.
 
 use crate::aie2::{
     Assembler,
@@ -53,11 +55,27 @@ pub struct Left(pub [Reg; 3]);
 #[derive(Clone, Copy)]
 pub struct Right(pub [Reg; 2]);
 
+/// Registers of one of the values that a function takes together with
+/// others: parts of its factors, and accumulators, the first two for
+/// splits and the rest for what the function keeps between steps.
+#[derive(Clone, Copy)]
+pub struct Chain {
+    pub left: Left,
+    pub right: Right,
+    pub accs: [Reg; 5],
+}
+
 const L0: Left = Left([X(0), X(1), X(2)]);
 const L1: Left = Left([X(5), X(6), X(7)]);
 const R0: Right = Right([X(3), X(4)]);
 const K0: Right = Right([X(5), X(6)]);
 const SPLIT: [Reg; 2] = [Bm(16), Bm(17)];
+/// The registers of one value at a time.
+const CHAIN: Chain = Chain {
+    left: L0,
+    right: R0,
+    accs: [SPLIT[0], SPLIT[1], Bm(10), Bm(11), Bm(12)],
+};
 const COUNT: Reg = R(26);
 const MASK: Reg = R(17);
 const COEFFICIENT: Reg = P(4);
@@ -88,7 +106,18 @@ fn repeat(a: &mut Assembler, count: i32, body: impl FnOnce(&mut Assembler)) {
 
 /// Splits `v` into either layout, or both.
 pub fn split(a: &mut Assembler, e: Env, v: Reg, left: Option<Left>, right: Option<Right>) {
-    let [f, r] = SPLIT;
+    split_by(a, e, v, left, right, SPLIT);
+}
+
+/// [`split`] through the accumulators `temps`.
+fn split_by(
+    a: &mut Assembler,
+    e: Env,
+    v: Reg,
+    left: Option<Left>,
+    right: Option<Right>,
+    [f, r]: [Reg; 2],
+) {
     let (h, m, l) = match (left, right) {
         (Some(Left([a1, a2, a3])), _) => (low(a1), low(a2), high(a3)),
         (None, Some(Right([b1, b3]))) => (low(b1), high(b1), low(b3)),
@@ -144,9 +173,17 @@ pub fn product_sub(a: &mut Assembler, e: Env, d: Reg, acc: Reg, l: Left, r: Righ
 
 /// `d = x y`.
 pub fn multiply(a: &mut Assembler, e: Env, d: Reg, x: Reg, y: Reg) {
-    split_left(a, e, x, L0);
-    split_right(a, e, y, R0);
-    product(a, e, d, None, L0, R0);
+    multiplies(a, e, &[(CHAIN, d, x, y)]);
+}
+
+/// `d = x y` for each `(chain, d, x, y)`.
+pub fn multiplies(a: &mut Assembler, e: Env, values: &[(Chain, Reg, Reg, Reg)]) {
+    for &(c, d, x, y) in values {
+        let temps = [c.accs[0], c.accs[1]];
+        split_by(a, e, x, Some(c.left), None, temps);
+        split_by(a, e, y, None, Some(c.right), temps);
+        product(a, e, d, None, c.left, c.right);
+    }
 }
 
 /// `d = x x`.
@@ -157,9 +194,13 @@ pub fn square(a: &mut Assembler, e: Env, d: Reg, acc: Option<Reg>, x: Reg) {
 
 /// `d = v b` for `b` in `bf16`, as `[b|b]` and `[b|0]`.
 pub fn scale(a: &mut Assembler, e: Env, d: Reg, v: Reg, pair: Reg, single: Reg) {
-    split_left(a, e, v, L0);
-    a.emit(vmul(d, L0.0[2], pair, e.bf16));
-    a.emit(vmac(d, d, L0.0[1], single, e.bf16));
+    scale_by(a, e, CHAIN, d, v, [pair, single]);
+}
+
+fn scale_by(a: &mut Assembler, e: Env, c: Chain, d: Reg, v: Reg, [pair, single]: [Reg; 2]) {
+    split_by(a, e, v, Some(c.left), None, [c.accs[0], c.accs[1]]);
+    a.emit(vmul(d, c.left.0[2], pair, e.bf16));
+    a.emit(vmac(d, d, c.left.0[1], single, e.bf16));
 }
 
 pub fn load_acc(a: &mut Assembler, e: Env, d: Reg, offset: i32) {
@@ -179,76 +220,136 @@ fn load_right(a: &mut Assembler, e: Env, Right([b1, b3]): Right, offset: i32) {
 
 /// `d = exp(±x)`, for `x` clamped to `±80`.
 pub fn exp(a: &mut Assembler, e: Env, d: Reg, x: Reg, negate: bool) {
-    let (t, n, r, p, c, s) = (Bm(10), Bm(11), Bm(12), Bm(13), Bm(14), Bm(15));
-    let (bits, pair, single) = (X(7), X(8), X(9));
+    exps(a, e, &[(CHAIN, d, x)], negate, K0, Bm(13));
+}
+
+/// `d = exp(±x)` for each `(chain, d, x)`, with the parts `k` and the
+/// accumulator `c` for constants: none of the chains' first four
+/// accumulators, nor parts but the second of their right ones.
+pub fn exps(
+    a: &mut Assembler,
+    e: Env,
+    values: &[(Chain, Reg, Reg)],
+    negate: bool,
+    k: Right,
+    c: Reg,
+) {
     // Floats in order are signed integers in order when positive, and
     // unsigned ones in reverse when negative.
-    a.emit(vmov_x(pair, x));
-    if negate {
-        load_x(a, e, single, SIGN);
-        a.emit(vsub32(pair, pair, single));
+    for &(chain, _, x) in values {
+        let ([pair, single], r) = (chain.right.0, chain.accs[2]);
+        a.emit(vmov_x(pair, x));
+        if negate {
+            load_x(a, e, single, SIGN);
+            a.emit(vsub32(pair, pair, single));
+        }
+        load_x(a, e, single, HIGHEST);
+        a.emit(vmin(pair, MASK, pair, single, true));
+        load_x(a, e, single, LOWEST);
+        a.emit(vmin(pair, MASK, pair, single, false));
+        a.emit(vmov_x(r, pair));
     }
-    load_x(a, e, single, HIGHEST);
-    a.emit(vmin(pair, MASK, pair, single, true));
-    load_x(a, e, single, LOWEST);
-    a.emit(vmin(pair, MASK, pair, single, false));
-    a.emit(vmov_x(r, pair));
     // x = n ln(2) + r, with n an integer and |r| <= ln(2) / 2: ln(2) in
     // four parts, the first of which n times takes exactly.
-    load_right(a, e, K0, LOG2E);
-    split_left(a, e, r, L0);
-    product(a, e, t, None, L0, K0);
+    load_right(a, e, k, LOG2E);
     load_acc(a, e, c, MAGIC);
-    a.emit(vadd(n, t, c, e.f32));
-    a.emit(vsub(n, n, c, e.f32));
-    a.emit(vconv_bf16(low(bits), n));
-    a.emit(vmov(high(bits), low(bits)));
+    for &(chain, n, _) in values {
+        let (r, bits) = (chain.accs[2], chain.right.0[0]);
+        split_by(
+            a,
+            e,
+            r,
+            Some(chain.left),
+            None,
+            [chain.accs[0], chain.accs[1]],
+        );
+        product(a, e, n, None, chain.left, k);
+        a.emit(vadd(n, n, c, e.f32));
+        a.emit(vsub(n, n, c, e.f32));
+        a.emit(vconv_bf16(low(bits), n));
+        a.emit(vmov(high(bits), low(bits)));
+    }
     for part in LN2 {
-        load_x(a, e, K0.0[0], part);
-        a.emit(vmsc(r, r, bits, K0.0[0], e.bf16));
+        load_x(a, e, k.0[0], part);
+        for &(chain, _, _) in values {
+            let (r, bits) = (chain.accs[2], chain.right.0[0]);
+            a.emit(vmsc(r, r, bits, k.0[0], e.bf16));
+        }
     }
     // 2^n in bf16 is the low half of 1.5 * 2^23 + 127 * 128 + 128 n.
     load_acc(a, e, c, MAGIC_EXP);
-    load_x(a, e, K0.0[0], C128);
-    a.emit(vmac(s, c, bits, K0.0[0], e.bf16));
-    a.emit(vmov_x(bits, s));
-    a.emit(vshuffle(pair, bits, bits, e.even));
-    a.emit(vmov(low(single), low(pair)));
-    a.emit(vmov(high(single), low(e.zeros)));
+    load_x(a, e, k.0[0], C128);
+    for &(chain, _, _) in values {
+        let (s, bits) = (chain.accs[3], chain.right.0[0]);
+        a.emit(vmac(s, c, bits, k.0[0], e.bf16));
+    }
     // exp(r) by its polynomial, then times 2^n.
     let degree = EXP_COEFFICIENTS.len() as i32 - 1;
-    split_right(a, e, r, R0);
-    load_acc(a, e, p, EXP + 64 * degree);
+    for &(chain, p, _) in values {
+        let temps = [chain.accs[0], chain.accs[1]];
+        split_by(a, e, chain.accs[2], None, Some(chain.right), temps);
+        load_acc(a, e, p, EXP + 64 * degree);
+    }
     a.emit(mov(COEFFICIENT, e.constants));
     a.emit(padda(COEFFICIENT, EXP + 64 * (degree - 1) - 1024));
     repeat(a, degree, |a| {
-        split_left(a, e, p, L0);
         a.emit(vlda_acc(acc_low(c), COEFFICIENT, 0));
         a.emit(vlda_acc(acc_high(c), COEFFICIENT, 32));
         a.emit(padda(COEFFICIENT, -64));
-        product(a, e, p, Some(c), L0, R0);
+        for &(chain, p, _) in values {
+            split_by(
+                a,
+                e,
+                p,
+                Some(chain.left),
+                None,
+                [chain.accs[0], chain.accs[1]],
+            );
+            product(a, e, p, Some(c), chain.left, chain.right);
+        }
     });
-    scale(a, e, d, p, pair, single);
+    for &(chain, d, _) in values {
+        let [pair, single] = chain.right.0;
+        a.emit(vmov_x(single, chain.accs[3]));
+        a.emit(vshuffle(pair, single, single, e.even));
+        a.emit(vmov(low(single), low(pair)));
+        a.emit(vmov(high(single), low(e.zeros)));
+        scale_by(a, e, chain, d, d, [pair, single]);
+    }
 }
 
 /// `d = 1 / y`, by Newton's method from a guess out of the bits of `y`.
 pub fn reciprocal(a: &mut Assembler, e: Env, d: Reg, y: Reg) {
-    let (r, t, two) = (Bm(10), Bm(11), Bm(12));
-    a.emit(vmov_x(X(8), y));
-    load_x(a, e, X(9), RECIPROCAL_MAGIC);
-    a.emit(vsub32(X(8), X(9), X(8)));
-    a.emit(vmov_x(r, X(8)));
-    split_left(a, e, y, L0);
-    load_acc(a, e, two, TWO);
+    reciprocals(a, e, &[(CHAIN, d, y)]);
+}
+
+/// `d = 1 / y` for each `(chain, d, y)`.
+pub fn reciprocals(a: &mut Assembler, e: Env, values: &[(Chain, Reg, Reg)]) {
+    for &(chain, _, y) in values {
+        let ([bits, magic], r) = (chain.right.0, chain.accs[2]);
+        a.emit(vmov_x(bits, y));
+        load_x(a, e, magic, RECIPROCAL_MAGIC);
+        a.emit(vsub32(bits, magic, bits));
+        a.emit(vmov_x(r, bits));
+    }
     repeat(a, 3, |a| {
-        split_right(a, e, r, R0);
-        product(a, e, t, None, L0, R0);
-        a.emit(vsub(t, two, t, e.f32));
-        split_left(a, e, t, L1);
-        product(a, e, r, None, L1, R0);
+        for &(chain, _, y) in values {
+            let [split, _, r, t, two] = chain.accs;
+            split_by(a, e, y, Some(chain.left), None, [two, t]);
+            split_by(a, e, r, None, Some(chain.right), [split, chain.accs[1]]);
+            product(a, e, t, None, chain.left, chain.right);
+            load_acc(a, e, two, TWO);
+            a.emit(vsub(t, two, t, e.f32));
+            split_by(a, e, t, Some(chain.left), None, [split, chain.accs[1]]);
+            product(a, e, r, None, chain.left, chain.right);
+        }
     });
-    a.emit(vmov_x(X(8), r));
-    a.emit(vmov_x(d, X(8)));
+    for &(chain, d, _) in values {
+        if d != chain.accs[2] {
+            a.emit(vmov_x(chain.right.0[0], chain.accs[2]));
+            a.emit(vmov_x(d, chain.right.0[0]));
+        }
+    }
 }
 
 /// `d = 1 / sqrt(2 h)` for `h` the same in all lanes, by Newton's method

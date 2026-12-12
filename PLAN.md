@@ -27,7 +27,7 @@ Each core streams all of `x`: 62% of what it streams.
 
 What the cores do, counted by their own clocks (`SessionDesc::timing`, or
 `smollm2 --timing`), over the prompt of 512 tokens, per core: products 170 M
-cycles (about ms), the rows 115, the parts 42, idle between commands 28,
+cycles (about ms), the rows 79, the parts 42, idle between commands 28,
 waiting for the last output to go 7, waiting for the stream about 0. Marks
 take about 75 cycles a buffer, taken out of these; the prompt takes 0.49 s
 with them. So GEMMs are bound by the cores' work, not by the stream: the
@@ -56,8 +56,9 @@ from a load of whole rows; the cores split it in place in `IN[0]` and
 ### C. The cores
 
 In the order of what they take (counts above):
-- The rows, 115 ms: silu of two vectors at a time, as its chains are bound
-  by latency, and the rest of the pass.
+- The rows, 79 ms, were 115: silu takes two vectors at a time, its chains
+  bound by latency, which took the prompt from 0.44 s to 0.40. Silu is
+  still most of them.
 - The products, 170 ms: closer to the multiplier's peak. `x` in `bf16`
   alone would halve them and drop the parts, at a cost in precision: a
   choice for the descriptor, not made yet.
