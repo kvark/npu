@@ -1,8 +1,8 @@
 # npu
 
 Runs neural networks on NPUs: AMD XDNA (Ryzen AI) without a vendor runtime or
-compiler, the Apple Neural Engine without Core ML, and the Hexagon DSP of
-Qualcomm chips without the Hexagon SDK.
+compiler, the Apple Neural Engine on macOS and iOS without Core ML, and the
+Hexagon DSP of Qualcomm chips without the Hexagon SDK.
 
 Models are graphs of tensor operations in a small public [IR](src/ir.rs). A
 `Session` lowers a graph for the device it finds at run time. On XDNA, the
@@ -56,7 +56,8 @@ tokens/s, at the start and on average over 300 tokens:
 
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
-300 tokens: 179 tokens/s on average (the CPU: 124).
+300 tokens: 179 tokens/s on average (the CPU: 124). On an iPhone SE (3rd
+generation, A15), the same text comes at 83 tokens/s, as fast as its CPU (82).
 
 On a OnePlus 9 (Snapdragon 888), all of the model but the embedding lookup
 runs on the DSP, a call per token, and generates the same text as the CPU
@@ -112,6 +113,29 @@ rope angles come from the host. Values headed for a KV cache are attended to
 straight from the program, and written to the cache by the host after it.
 
 Tests compare the Neural Engine with the CPU: `cargo test --release`.
+
+### iOS
+
+On iOS, the same code runs inside an app, with no entitlements. `cargo run`
+and `cargo test` for `aarch64-apple-ios` run on a connected iPhone or iPad
+through [`tools/ios_runner.sh`](tools/ios_runner.sh), a copy of Blade's
+runner. It signs the executable as an app through Xcode, with automatic
+provisioning, then installs and launches it with `devicectl`. The runner
+needs an Apple ID in Xcode (a free team works), Developer Mode on the device,
+and the device unlocked. Without rustup's iOS target, the standard library
+builds from source:
+
+```sh
+RUSTC_BOOTSTRAP=1 cargo test --release --target aarch64-apple-ios -Zbuild-std=std,panic_abort --test ane
+```
+
+The process starts in a copy of the paths listed in `BLADE_IOS_RESOURCES`, so
+a model directory under the current one can go along; see the top of the
+runner.
+
+The system keeps compiled programs until the app is reinstalled. The runner
+reinstalls on every run, so each of its runs compiles anew: 8 to 12 s for
+SmolLM2, where a launch of the installed app starts in 0.4 s.
 
 ## Qualcomm Hexagon
 

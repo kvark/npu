@@ -3,8 +3,8 @@
 //! Models are expressed in an operation-based [IR](ir) and run by a
 //! [`Session`]. Neural processing units are driven without a vendor runtime:
 //! AMD XDNA through the `amdxdna` kernel driver on Linux, and the Apple
-//! Neural Engine through its system framework on macOS. The host CPU runs
-//! whatever a device cannot.
+//! Neural Engine through its system framework on macOS and iOS. The host CPU
+//! runs whatever a device cannot.
 //!
 //! Resources of the XDNA driver follow the
 //! [blade](https://github.com/kvark/blade) conventions: they are plain `Copy`
@@ -13,7 +13,7 @@
 pub mod aie2;
 #[cfg(target_os = "linux")]
 pub mod amdxdna;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod ane;
 mod cpu;
 // Generates code everywhere; runs it on Android.
@@ -25,7 +25,7 @@ mod session;
 mod xdna;
 
 // The NPU backend of the platform.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use ane as device;
 #[cfg(target_os = "android")]
 use hexagon as device;
@@ -52,9 +52,9 @@ pub struct Device {
 
 /// The NPU that [`Session::new`] runs on, or why sessions run on the CPU.
 pub fn device() -> Result<Device, NotSupportedError> {
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
     return device::device();
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
     Err(NotSupportedError::NoSupportedDeviceFound)
 }
 

@@ -79,7 +79,7 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
         details: vec![
             ("architecture".to_string(), info.architecture),
             ("cores".to_string(), info.cores.to_string()),
-            ("macOS build".to_string(), info.build),
+            ("system build".to_string(), info.build),
         ],
     })
 }

@@ -1,0 +1,4 @@
+# Runs `cargo run` and `cargo test` builds for iOS on a connected device. The
+# runner is a copy of Blade's `examples-ios/runner.sh`.
+[target.aarch64-apple-ios]
+runner = "tools/ios_runner.sh"
