@@ -64,9 +64,10 @@ In the order of what they take (counts above):
   rounds `x` to `bf16`, and streams it so: the host rounds what it makes
   (6 ms over the prompt) and the gate and up GEMMs write theirs, which
   only the down GEMM takes. The prompt takes 366 ms, the logits the same
-  bits as with `x` streamed in `f32`. The cores round toward minus
-  infinity, as nothing sets their mode: to the nearest would be better,
-  in both modes, and changes every result a little.
+  bits as with `x` streamed in `f32`. The cores round to the nearest, ties
+  to even, as the host does: rounding toward minus infinity, their
+  default, put logits of the prompt 0.13 below the CPU's in `bf16`, and
+  0.0003 in `f32`; now 0.01 and 0.00004.
 - The parts, 42 ms: the split of a chunk, unrolled, is 88 cycles of a
   bound of 64 (its conversions and stores share a slot), and took 3 ms off
   the prompt, half what the counts say: without marks the cores are near
