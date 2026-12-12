@@ -2,8 +2,10 @@
 //! `adsprpc` kernel driver.
 //!
 //! The library is public to apps (`/vendor/etc/public.libraries.txt`), but
-//! SELinux decides which processes may open the driver's node: where only
-//! the vendor's own apps may, every query fails.
+//! SELinux decides which processes may reach the driver. Since Android 12,
+//! apps and `adb shell` usually may not open its node themselves: the
+//! library gets it from the vendor's DSP service (`IDspService`), for the
+//! processes the vendor allows. Where none is allowed, every query fails.
 
 use std::{
     ffi::{CStr, c_int, c_void},

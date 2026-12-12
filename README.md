@@ -110,5 +110,8 @@ On Android, the compute DSP is reached through FastRPC, by the system's
 CPU for now. The plan is for the DSP to run code generated in Rust, as on
 XDNA, in an unsigned protection domain.
 
-The process must be allowed to open `/dev/adsprpc-smd`. On the Quest 3S, only
-Meta's own apps are, and there is no NNAPI driver: the DSP is out of reach.
+The process must be allowed to reach `/dev/adsprpc-smd`, directly or through
+the vendor's DSP service. On a OnePlus 9 (Snapdragon 888), apps and
+`adb shell` are: its DSP is a Hexagon v68 with 4 HVX contexts, 4 MiB of VTCM
+and HMX. On the Quest 3S, only Meta's own apps are, and there is no NNAPI
+driver: the DSP is out of reach.
