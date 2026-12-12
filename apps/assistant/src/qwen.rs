@@ -15,7 +15,7 @@ use crate::{
 /// Longest conversation the caches hold.
 pub const CONTEXT: usize = 512;
 /// Tokens of the prompt per run of the graph that reads it.
-const PROMPT: usize = 32;
+const PROMPT: usize = 16;
 
 struct Config {
     hidden: usize,
@@ -148,8 +148,16 @@ fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
 /// A model that answers.
 pub struct Chat {
     config: Config,
+    /// Reads the prompt, [`PROMPT`] tokens a run. On the NPU it writes the
+    /// answer too, a token a run: one session keeps one copy of the
+    /// weights, where a second session of one token would take 700 MB more
+    /// of the DSP's memory, more than an app may map, and HMX computes 16
+    /// rows at about the cost of one (with fewer, the matrix products leave
+    /// HMX).
     prompt: Session,
-    generate: Session,
+    /// Writes the answer, of one token a run, where the CPU runs the model:
+    /// its time grows with the rows.
+    answering: Option<Session>,
     pub tokenizer: Tokenizer,
     stops: Vec<u32>,
 }
@@ -161,7 +169,7 @@ pub const SYSTEM: &str = "You are a helpful voice assistant running on a phone. 
 impl Chat {
     /// Whether the NPU runs the model.
     pub fn on_npu(&self) -> bool {
-        self.prompt.has_npu() && self.generate.has_npu()
+        self.prompt.has_npu()
     }
 
     /// The model of `dir`, its matrices `int8` if `int8`. On the NPU unless
@@ -174,12 +182,19 @@ impl Chat {
             true => Session::new_cpu(g),
             false => Session::new(g),
         };
-        let mut prompt = new(build(&config, PROMPT, matrices, false));
-        let mut generate = new(build(&config, 1, matrices, true));
+        let mut prompt = new(build(&config, PROMPT, matrices, true));
+        let mut answering = None;
+        if !prompt.has_npu() {
+            // Its caches go to the session that answers.
+            prompt = new(build(&config, PROMPT, matrices, false));
+            answering = Some(new(build(&config, 1, matrices, true)));
+        }
         let mut weights = Weights::open(dir)?;
         let same = |name: &str| Some(name.to_string());
         weights.bind(&mut prompt, same)?;
-        weights.bind(&mut generate, same)?;
+        if let Some(answering) = &mut answering {
+            weights.bind(answering, same)?;
+        }
         let stops = ["<|im_end|>", "<|endoftext|>"]
             .iter()
             .filter_map(|s| tokenizer.id(s))
@@ -187,7 +202,7 @@ impl Chat {
         Ok(Self {
             config,
             prompt,
-            generate,
+            answering,
             tokenizer,
             stops,
         })
@@ -206,40 +221,49 @@ impl Chat {
             "<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n\
              <|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
+        // Room in the caches for the answer, and the rows past it of a run.
+        let max = max.min(CONTEXT / 2);
         let ids = self.tokenizer.encode(&template);
-        let ids = &ids[..ids.len().min(CONTEXT - max)];
-        // All but the last token in runs of many, whose caches the graph
-        // of one token takes; then it continues from the last.
-        // Caches need no reset: attention reads only rows written before.
-        let read = ids.len() - 1;
-        for start in (0..read).step_by(PROMPT) {
-            let mut chunk = ids[start..read.min(start + PROMPT)].to_vec();
-            chunk.resize(PROMPT, 0);
-            self.prompt.set("tokens", &chunk);
-            self.prompt.set("pos", &[start as u32]);
-            self.prompt.run();
-        }
-        let row = self.config.kv_heads * self.config.head_dim * 4;
-        for (i, name) in (0..self.config.layers)
-            .flat_map(|l| ["k", "v"].map(|p| format!("model.layers.{l}.{p}_cache")))
-            .enumerate()
-        {
-            let cache = self.prompt.output::<f32>(i);
-            let bytes =
-                unsafe { std::slice::from_raw_parts(cache.as_ptr() as *const u8, read * row) };
-            self.generate.set_bytes_at(&name, 0, bytes);
-        }
+        let ids = &ids[..ids.len().min(CONTEXT - max - PROMPT)];
+        // The prompt in runs of many tokens. Rows past its end write caches
+        // that later runs write again, and attention reads only rows
+        // before; caches need no reset either.
+        let mut token = if self.answering.is_none() {
+            let mut token = 0;
+            for start in (0..ids.len()).step_by(PROMPT) {
+                token = self.next(&ids[start..ids.len().min(start + PROMPT)], start);
+            }
+            token
+        } else {
+            // All but the last token, whose caches the session that
+            // answers takes; it continues from the last.
+            let read = ids.len() - 1;
+            for start in (0..read).step_by(PROMPT) {
+                let mut chunk = ids[start..read.min(start + PROMPT)].to_vec();
+                chunk.resize(PROMPT, 0);
+                self.prompt.set("tokens", &chunk);
+                self.prompt.set("pos", &[start as u32]);
+                self.prompt.run();
+            }
+            let answering = self.answering.as_mut().unwrap();
+            let row = self.config.kv_heads * self.config.head_dim * 4;
+            for (i, name) in (0..self.config.layers)
+                .flat_map(|l| ["k", "v"].map(|p| format!("model.layers.{l}.{p}_cache")))
+                .enumerate()
+            {
+                let cache = self.prompt.output::<f32>(i);
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(cache.as_ptr() as *const u8, read * row) };
+                answering.set_bytes_at(&name, 0, bytes);
+            }
+            self.next(&ids[read..], read)
+        };
         let mut utf8 = Utf8::default();
-        let mut token = ids[read];
         let mut generated = 0;
-        for pos in read..read + max {
-            self.generate.set("tokens", &[token]);
-            self.generate.set("pos", &[pos as u32]);
-            self.generate.run();
-            let logits = self.generate.output::<f32>(0);
-            token = (0..logits.len())
-                .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
-                .unwrap() as u32;
+        for pos in ids.len()..ids.len() + max {
+            if generated > 0 {
+                token = self.next(&[token], pos - 1);
+            }
             if self.stops.contains(&token) {
                 break;
             }
@@ -247,5 +271,23 @@ impl Chat {
             text(&utf8.push(&self.tokenizer.decode(token)));
         }
         (ids.len(), generated)
+    }
+
+    /// Runs `tokens` from `pos`, and returns the token after the last.
+    fn next(&mut self, tokens: &[u32], pos: usize) -> u32 {
+        let (session, rows) = match &mut self.answering {
+            Some(answering) => (answering, 1),
+            None => (&mut self.prompt, PROMPT),
+        };
+        let mut chunk = tokens.to_vec();
+        chunk.resize(rows, 0);
+        session.set("tokens", &chunk);
+        session.set("pos", &[pos as u32]);
+        session.run();
+        let (vocab, row) = (self.config.vocab, tokens.len() - 1);
+        let logits = &session.output::<f32>(0)[row * vocab..(row + 1) * vocab];
+        (0..vocab)
+            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+            .unwrap() as u32
     }
 }

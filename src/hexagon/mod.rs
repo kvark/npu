@@ -295,6 +295,7 @@ impl Backend {
             );
             return None;
         }
+        log::debug!("Hexagon: a pool of {} bytes", pool.size);
         let steps = std::mem::take(&mut plan.steps);
         let workers = Workers::new(module, count);
         let backend = Self {

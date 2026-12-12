@@ -10,7 +10,12 @@ pub mod wav;
 pub mod weights;
 pub mod whisper;
 
-#[cfg(target_os = "android")]
+pub mod worker;
+
+#[cfg(feature = "app")]
+pub mod app;
+
+#[cfg(all(target_os = "android", feature = "app"))]
 mod android;
 
 use std::{path::Path, time::Instant};

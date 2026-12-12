@@ -1,9 +1,10 @@
 # assistant
 
-A voice assistant that runs on the phone's NPU: hold a button and ask, and
+A voice assistant that runs on the NPU: hold a button and ask, and
 [Whisper](https://huggingface.co/openai/whisper-tiny.en) hears the question
-and [Qwen3](https://huggingface.co/Qwen/Qwen3-0.6B) answers it, on the
-Hexagon DSP through the `npu` crate. Nothing leaves the phone.
+and [Qwen3](https://huggingface.co/Qwen/Qwen3-0.6B) answers it, through the
+`npu` crate: on a phone's Hexagon DSP, or on the CPU where the crate reaches
+no NPU. Nothing leaves the device.
 
 Both models are graphs of the crate's IR, built from their Hugging Face
 checkpoints at load time ([`whisper`](src/whisper.rs), [`qwen`](src/qwen.rs)),
@@ -11,12 +12,13 @@ with the log-mel spectrogram, the byte-level BPE tokenizer and the chat
 template in plain Rust. Whisper hears up to 10 s; Qwen3 answers greedily,
 without thinking, with `int8` weights, and its answer shows as it comes.
 
-On a OnePlus 9 (Snapdragon 888), from the release of the button:
+On a OnePlus 9 (Snapdragon 888), from the release of the button, all on the
+DSP:
 
 | Step | Time |
 |---|---|
 | Hearing a question of 3 s (Whisper tiny.en) | 0.7–0.9 s |
-| Reading the prompt, to the first token (Qwen3 0.6B) | 0.4–0.5 s |
+| Reading the prompt, to the first token (Qwen3 0.6B) | 0.3–0.5 s |
 | Answering | 7 tokens/s |
 
 ## The models
@@ -42,31 +44,65 @@ cargo run --release -- [--cpu] [--int8] [--frames N] whisper-tiny.en Qwen3-0.6B 
 default, 512 in the app. `ASSISTANT_PROFILE=1` prints where Whisper's time
 goes.
 
-## The Android app
+## The app
 
-[`build.sh`](android/build.sh) builds it without Gradle, from the Android
-SDK (build tools, a platform, the NDK) and a JDK: the Rust library, then
-`javac`, `d8`, `aapt2`, `zipalign` and `apksigner`, with the debug key.
+One UI in Rust for every platform ([`app`](src/app/mod.rs)): `winit` for the
+window, `egui` drawn with `wgpu`, and `cpal` for the microphone. The models
+load and answer on a thread of their own ([`worker`](src/worker.rs)). Typed
+questions work too.
+
+### On a computer
+
+```sh
+cargo run --release --bin app -- <models>
+```
+
+`<models>` is the directory of `whisper-tiny.en` and `Qwen3-0.6B`, `models`
+by default. A second argument names a WAV file to ask on start, for tests.
+On Linux, `cpal` needs ALSA's headers (`libasound2-dev`). On a Mac the
+crate tries the Neural Engine, which has not run these models yet.
+
+### On Android
+
+[`build.sh`](android/build.sh) builds an APK without Gradle or Java, from the
+Android SDK (build tools, a platform, the NDK): the Rust library, then
+`aapt2`, `zipalign` and `apksigner`, with the debug key. The activity is the
+system's `NativeActivity`, over [the library](src/android.rs).
 
 ```sh
 bash android/build.sh
 adb install -r android/build/assistant.apk
-adb shell am start -n dev.npu.assistant/.MainActivity   # makes its directory
+adb shell am start -n dev.npu.assistant/android.app.NativeActivity   # makes its directory
 D=/sdcard/Android/data/dev.npu.assistant/files
 adb push whisper-tiny.en Qwen3-0.6B $D/
 ```
 
-The app asks for the microphone on its first start, and loads the models in
-about 10 s. Its UI is [one activity](android/java/dev/npu/assistant/MainActivity.java)
-over the [library](src/android.rs), which answers on a thread of its own,
-polled by the UI. It reaches the DSP through the vendor's `libcdsprpc.so`,
-which an app may load once its manifest names it (`<uses-native-library>`);
-without it, the models run on the CPU, slowly.
+The app asks for the microphone on the first press of the button, and loads
+the models in about 10 s. It reaches the DSP through the vendor's
+`libcdsprpc.so`, which an app without code may load only if it targets SDK
+30, as this one does; without it, the models run on the CPU, slowly.
 
-For tests, the app asks a WAV file instead of the microphone:
+For tests, the app asks a WAV file on start:
 
 ```sh
-adb shell am start -n dev.npu.assistant/.MainActivity --es wav $D/question.wav
+adb shell am start -n dev.npu.assistant/android.app.NativeActivity --es wav $D/question.wav
 ```
 
 The library's messages go to the system log, under `assistant`.
+
+### On iOS
+
+The `app` binary, in a bundle with [`Info.plist`](ios/Info.plist), which
+asks for the microphone and shows the app's documents in the Files app,
+where the two model directories go. iOS has no NPU the crate reaches, so the
+models run on the CPU. On a Mac with Xcode, for a device of a team of yours:
+
+```sh
+cargo build --release --target aarch64-apple-ios --bin app
+mkdir -p Assistant.app
+cp target/aarch64-apple-ios/release/app ios/Info.plist Assistant.app/
+codesign -s "Apple Development" Assistant.app   # with a provisioning profile as Assistant.app/embedded.mobileprovision
+xcrun devicectl device install app --device <device> Assistant.app
+```
+
+This path is untested: the code builds for iOS, but no iPhone has run it.

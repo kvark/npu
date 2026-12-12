@@ -7,13 +7,29 @@ license = "MIT"
 publish = false
 
 [lib]
-# The library of the Android app, and of the command line.
+# The Android app is the library; elsewhere, the `app` binary.
 crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["app"]
+# The app's window and microphone; without them, the command line alone.
+app = ["dep:cpal", "dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:pollster", "dep:winit"]
+
+[[bin]]
+name = "app"
+required-features = ["app"]
 
 [dependencies]
 npu = { path = "../.." }
+log = "0.4"
 serde_json = "1"
+cpal = { version = "0.18", optional = true }
+egui = { version = "0.38", optional = true, features = ["default_fonts"] }
+egui-wgpu = { version = "0.38", optional = true, features = ["winit"] }
+egui-winit = { version = "0.38", optional = true, default-features = false, features = ["links"] }
+pollster = { version = "0.4", optional = true }
+winit = { version = "0.30", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-log = "0.4"
+winit = { version = "0.30", optional = true, features = ["android-native-activity"] }

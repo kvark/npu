@@ -189,11 +189,14 @@ HVX):
 | `int8`, 128 | 1.13 ms | 49.1 ms |
 
 The process must be allowed to reach `/dev/adsprpc-smd`, directly or through
-the vendor's DSP service; an app loads `libcdsprpc.so` once its manifest
-names it in `<uses-native-library>`. On a OnePlus 9 (Snapdragon 888), apps
-and `adb shell` are: its DSP is a Hexagon v68 with 4 HVX contexts, 4 MiB of VTCM
-and HMX. On the Quest 3S, only Meta's own apps are, and there is no NNAPI
-driver: the DSP is out of reach.
+the vendor's DSP service; an app loads `libcdsprpc.so` if it targets SDK 30
+or below, or if its manifest names it in `<uses-native-library>`, which
+only apps with Java code get. On a OnePlus 9 (Snapdragon 888), apps
+and `adb shell` are allowed: its DSP is a Hexagon v68 with 4 HVX contexts,
+4 MiB of VTCM and HMX. An app maps less of the DSP's memory than `adb
+shell` does there: 1.8 GB in all, but not 2.2 GB. On the Quest 3S, only
+Meta's own apps are allowed, and there is no NNAPI driver: the DSP is out of
+reach.
 
 Tests compare the DSP with the CPU, on a phone that `adb` reaches, with
 [`android-run.sh`](tools/android-run.sh) as the runner:

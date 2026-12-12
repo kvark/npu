@@ -50,6 +50,13 @@ pub fn resample(samples: &[f32], rate: usize) -> Vec<f32> {
     if rate == RATE || samples.is_empty() {
         return samples.to_vec();
     }
+    // Microphones at 48 kHz: the mean of every 3, which filters too.
+    if rate.is_multiple_of(RATE) {
+        let n = rate / RATE;
+        return (samples.chunks_exact(n))
+            .map(|c| c.iter().sum::<f32>() / n as f32)
+            .collect();
+    }
     let count = samples.len() * RATE / rate;
     (0..count)
         .map(|i| {
