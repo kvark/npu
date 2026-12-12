@@ -42,9 +42,10 @@ pub mod memory {
     pub const END: u32 = 0x1_0000;
     /// Parts of a step of tokens of a [GEMM](super::command::GEMM): for
     /// each four tokens, by 8 columns, their high parts, then low ones.
-    pub const PARTS: u32 = X;
+    pub const PARTS: u32 = SCALES - 0x2000;
     /// Products of a GEMM, as 4 x 4 tiles of `f32`: for each block of rows
-    /// and four tokens, four rows by the tokens. The output follows.
+    /// and four tokens, four rows by the tokens. The output takes the place
+    /// of each unit's last block, or follows them if it has a residual.
     pub const ACCS: u32 = IN[0];
 }
 const _: () = assert!(memory::CONSTANTS + math::TABLE_BYTES <= memory::SUMS);
@@ -57,7 +58,7 @@ const _: () = assert!(MAX_TOKENS * 4 <= (memory::X - memory::SUMS) as usize);
 const RING: u32 = memory::W.len() as u32 * CHUNK_BYTES as u32;
 const _: () = assert!(RING.is_power_of_two() && memory::W[0].is_multiple_of(RING));
 /// Most tokens of a GEMM, by their parts.
-pub const GEMM_TOKENS: usize = (memory::TILES - memory::PARTS) as usize / (4 * CHUNK);
+pub const GEMM_TOKENS: usize = (memory::SCALES - memory::PARTS) as usize / (4 * CHUNK);
 /// Tokens of a GEMM go this many at a time, the last maybe in part.
 pub const GEMM_GROUP: usize = 16;
 /// Most `f32` values of an input buffer.
@@ -143,8 +144,9 @@ pub mod command {
     /// of `x` a step, blocks, blocks times tokens / 4, blocks per unit,
     /// units, the routine, chunks of scales a step for `int8` rows or 0,
     /// chunks of the residual, the address of the output, whether `A` is
-    /// the residual's row, bytes of the products of a block, bytes of a
-    /// row of the output.
+    /// the residual's row, bytes of the products of a block, bytes from a
+    /// token of the output to the next. See
+    /// [`gemm_output`](super::gemm_output).
     ///
     /// The residual streams first, into the output. Then every step: the
     /// step's columns of `x`, a row of each token after the other, the
@@ -264,13 +266,22 @@ pub fn output_address(columns: usize, tokens: usize) -> Option<u32> {
     (padded <= MAX_TOKENS).then(|| end.max(memory::Y as usize) as u32)
 }
 
-/// Where the output of a GEMM goes in core memory, past its products, if
-/// they fit: for `tokens` and units of `blocks` blocks of rows, the output
-/// taking a residual streamed in whole chunks.
-pub fn gemm_output(tokens: usize, units: usize, blocks: usize) -> Option<u32> {
-    let out = memory::ACCS as usize + tokens * units * blocks * BLOCK * 4;
-    let end = out + (tokens * units * BLOCK * 4).next_multiple_of(CHUNK_BYTES);
-    let fits = tokens <= GEMM_TOKENS && end <= memory::SCALES as usize;
+/// Where the output of a GEMM goes in core memory, if its products fit:
+/// for `tokens` and units of `blocks` blocks of rows. With a `residual`,
+/// streamed in whole chunks, it goes past the products, the rows of tokens
+/// after each other. Without, each unit's goes over its last block, so the
+/// units of a token are the tokens of its blocks apart.
+pub fn gemm_output(tokens: usize, units: usize, blocks: usize, residual: bool) -> Option<u32> {
+    let block = tokens * BLOCK * 4;
+    let products = memory::ACCS as usize + units * blocks * block;
+    let (out, end) = match residual {
+        true => (
+            products,
+            products + (units * block).next_multiple_of(CHUNK_BYTES),
+        ),
+        false => (memory::ACCS as usize + (blocks - 1) * block, products),
+    };
+    let fits = tokens <= GEMM_TOKENS && end <= memory::PARTS as usize;
     // Scales of `int8` rows take a chunk at most.
     (fits && units * blocks <= SCALED_BLOCKS).then_some(out as u32)
 }
@@ -676,6 +687,9 @@ fn gemm(a: &mut Assembler) {
     a.emit(vbcst16(ZEROS, ZERO));
     gemm_rows(a);
     a.emit(release(lock(lock::Y_FULL), ONE));
+    // The output may be where the next packets land: they wait for it to go.
+    a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
+    a.emit(release(lock(lock::Y_FREE), ONE));
 }
 
 /// Splits a step of `x` into [`memory::PARTS`]: two tokens of 8 columns
@@ -853,6 +867,7 @@ fn gemm_rows(a: &mut Assembler) {
     let [b_unit, a_unit, y_unit, s_unit] = [R(16), R(18), R(19), R(20)];
     let [b_step, a_step, a_token, stride] = [R(22), R(23), R(24), R(25)];
     let [units, blocks, residual, int8, routine] = [R(28), R(29), R(30), R(31), R(7)];
+    let y_step = R(6);
     let (scale_b, scale_a) = (Bm(8), Bm(9));
     // Scales of a unit split once, kept past the routine in memory.
     let (split, left, right) = (P(3), Left([X(0), X(1), X(2)]), Right([X(3), X(4)]));
@@ -887,15 +902,18 @@ fn gemm_rows(a: &mut Assembler) {
     a.bind(single);
     a.emit(add(b_step, b_step, a_step));
     // `A`: the block before, or the residual's row, which the output has.
+    // The output is over `B` otherwise.
     param(a, y_unit, 11);
     a.emit(movxm(a_unit, local(memory::ACCS)));
     a.emit(mov(a_step, b_step));
     a.emit(mov(a_token, row));
+    a.emit(mov(y_step, b_step));
     let paired = a.label();
     a.emit(jz(residual, paired));
     a.emit(mov(a_unit, y_unit));
     a.emit(mov(a_step, row));
     a.emit(mov(a_token, stride));
+    a.emit(mov(y_step, row));
     a.bind(paired);
     param(a, units, 7);
     repeat(a, units, |a| {
@@ -944,7 +962,7 @@ fn gemm_rows(a: &mut Assembler) {
         });
         a.emit(add(b_unit, b_unit, b_step));
         a.emit(add(a_unit, a_unit, a_step));
-        a.emit(add(y_unit, y_unit, row));
+        a.emit(add(y_unit, y_unit, y_step));
         a.emit(add(s_unit, s_unit, s_step));
     });
 }

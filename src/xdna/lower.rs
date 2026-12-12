@@ -64,6 +64,9 @@ pub(super) struct Task {
     pub inputs: Vec<Input>,
     /// Core memory that the output streams from.
     pub local: u32,
+    /// For rows whose units of 16 values are not after each other: words
+    /// from one to the next.
+    pub apart: Option<usize>,
     /// Byte offsets in the pool and lengths in words of the parts of the
     /// first row of the output.
     pub outputs: Vec<(usize, usize)>,
@@ -166,6 +169,7 @@ pub(super) fn load((offset, bytes): Range) -> Operation {
             command: vec![command::LOAD, chunks as u32],
             inputs: vec![input(ARG_POOL, offset + start, words * 4)],
             local: memory::Y,
+            apart: None,
             outputs: vec![(offset + start, words)],
         }
     };
@@ -558,16 +562,30 @@ impl Lowerer {
             let (tokens, each) = if tokens == 1 {
                 (1, each)
             } else if gemm {
-                // As many tokens at a time as a GEMM takes, in even groups,
-                // then as many units as fit with them.
-                let tokens = tokens.div_ceil(tokens.div_ceil(core::GEMM_TOKENS));
-                let padded = tokens.next_multiple_of(core::GEMM_GROUP);
-                let fits = |units: usize| {
-                    let bytes = padded * units * core::BLOCK * 4;
-                    core::gemm_output(padded, units, per_unit).is_some()
-                        && bytes * CORES / 2 <= MAX_SLOT
+                // In even groups of at most a GEMM's tokens, or of fewer,
+                // halving, while that takes fewer passes over the rows: `x`
+                // streams again for each pass. As many units as fit.
+                let residual = matches!(linear.end, End::Residual { .. });
+                let choice = |most: usize| {
+                    let tokens = tokens.div_ceil(tokens.div_ceil(most));
+                    let padded = tokens.next_multiple_of(core::GEMM_GROUP);
+                    let fits = |units: usize| {
+                        let bytes = padded * units * core::BLOCK * 4;
+                        core::gemm_output(padded, units, per_unit, residual).is_some()
+                            && bytes * CORES / 2 <= MAX_SLOT
+                    };
+                    (tokens, (1..=each).rev().find(|&u| fits(u)).unwrap())
                 };
-                (tokens, (1..=each).rev().find(|&u| fits(u)).unwrap())
+                let mut best = choice(core::GEMM_TOKENS);
+                let mut most = core::GEMM_TOKENS / 2;
+                while most >= core::GEMM_GROUP {
+                    let next = choice(most);
+                    if units.div_ceil(CORES * next.1) < units.div_ceil(CORES * best.1) {
+                        best = next;
+                    }
+                    most /= 2;
+                }
+                best
             } else {
                 let most = (1..=tokens.min(core::MAX_TOKENS))
                     .rev()
@@ -902,6 +920,7 @@ impl Context<'_> {
                     command,
                     inputs,
                     local: address,
+                    apart: None,
                     outputs,
                 }
             };
@@ -928,8 +947,14 @@ impl Context<'_> {
             let scales = (dtype == DType::Q8) as usize;
             let task = |share: &Share| {
                 let units = share.units;
-                let address = core::gemm_output(padded, units, blocks).unwrap();
+                let address = core::gemm_output(padded, units, blocks, residual.is_some()).unwrap();
                 let (start, row) = (share.first * core::BLOCK, units * core::BLOCK * 4);
+                // The output over the products: units apart, tokens together.
+                let block = padded * core::BLOCK * 4;
+                let (token, apart) = match residual {
+                    Some(_) => (row, None),
+                    None => (core::BLOCK * 4, (units > 1).then_some(blocks * block / 4)),
+                };
                 let mut inputs = Vec::new();
                 if let Some(residual) = residual {
                     let offset = self.offset(residual) + (first_token * total + start) * 4;
@@ -965,8 +990,8 @@ impl Context<'_> {
                     residual.map_or(0, |_| core::chunks(count * row)) as u32,
                     core::local(address),
                     residual.is_some() as u32,
-                    (quads * 256) as u32,
-                    row as u32,
+                    block as u32,
+                    token as u32,
                 ];
                 let end = start + units * core::BLOCK;
                 let outputs = (results.iter())
@@ -981,6 +1006,7 @@ impl Context<'_> {
                     command,
                     inputs,
                     local: address,
+                    apart,
                     outputs,
                 }
             };
@@ -1034,6 +1060,7 @@ impl Context<'_> {
                             ],
                             inputs: Vec::new(),
                             local: memory::Y,
+                            apart: None,
                             outputs: vec![(y + piece + start, vectors * 16)],
                         }
                     };
@@ -1069,6 +1096,7 @@ impl Context<'_> {
                         command,
                         inputs: vec![input(ARG_POOL, offset(1), length * 2)],
                         local: memory::Y,
+                        apart: None,
                         outputs: vec![(y + row * bytes, length)],
                     }
                 };
@@ -1098,6 +1126,7 @@ impl Context<'_> {
                     ],
                     inputs: vec![input(ARG_POOL, table, head)],
                     local: memory::Y,
+                    apart: None,
                     outputs: vec![(y + first * head, heads * dim)],
                 };
                 let heads = node.ty.shape[1];
@@ -1158,6 +1187,7 @@ impl Context<'_> {
                 ],
                 inputs: vec![rows_of(k), rows_of(v)],
                 local: memory::Y,
+                apart: None,
                 outputs: vec![(self.offset(id) + head * group * row, group * d)],
             }
         };
