@@ -1,14 +1,15 @@
 # npu
 
 Runs neural networks on NPUs: AMD XDNA (Ryzen AI) without a vendor runtime or
-compiler, and the Apple Neural Engine without Core ML. Support for the Hexagon
-DSP of Qualcomm chips has started.
+compiler, the Apple Neural Engine without Core ML, and the Hexagon DSP of
+Qualcomm chips without the Hexagon SDK.
 
 Models are graphs of tensor operations in a small public [IR](src/ir.rs). A
 `Session` lowers a graph for the device it finds at run time. On XDNA, the
 machine code of the cores, the array setup and every data transfer are
-generated in Rust, when the session is made; on the Neural Engine, programs
-are generated in Apple's MIL and compiled by the system. There is nothing to
+generated in Rust, when the session is made, and so is the DSP's shared
+object on Hexagon; on the Neural Engine, programs are generated in Apple's
+MIL and compiled by the system. There is nothing to
 build ahead for a device, and nothing to install but the kernel driver. The
 CPU runs what the device does not.
 
@@ -56,6 +57,15 @@ tokens/s, at the start and on average over 300 tokens:
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
 300 tokens: 179 tokens/s on average (the CPU: 124).
+
+On a OnePlus 9 (Snapdragon 888), all of the model but the embedding lookup
+runs on the DSP, a call per token, and generates the same text as the CPU
+over 300 tokens. In tokens/s, at the start and on average over 300 tokens:
+
+| | DSP | CPU |
+|---|---|---|
+| `bf16` | 36, 33 | 12, 11 |
+| `int8` | 31, 27 | 11, 11 |
 
 ## AMD XDNA
 
@@ -106,12 +116,36 @@ Tests compare the Neural Engine with the CPU: `cargo test --release`.
 ## Qualcomm Hexagon
 
 On Android, the compute DSP is reached through FastRPC, by the system's
-`libcdsprpc.so`: [`info`](examples/info.rs) describes it. Sessions run on the
-CPU for now. The plan is for the DSP to run code generated in Rust, as on
-XDNA, in an unsigned protection domain.
+`libcdsprpc.so`: [`info`](examples/info.rs) describes it. Its process runs
+in an unsigned protection domain, which loads shared objects that no one
+signed: a session writes one, generated in Rust with an instruction encoder
+for Hexagon v68 and its HVX vectors ([`hexagon`](src/hexagon)), and the
+DSP's loader takes it. A test checks every packet against LLVM's assembler,
+when there is one.
+
+Values live in one buffer that the host and the DSP share, coherent. A run of
+operations is one call per HVX context, four of them, each with the list of
+operations; the contexts split every operation and meet at a barrier between
+operations. Weights stay `bf16`, read straight from the checkpoint, or come as
+`int8` with a scale per row; matrix rows are fetched into L2 ahead of use.
+
+HVX on v68 computes `f32` in a format of its own, `qf32`, whose results are
+within a step of IEEE ones, so results follow the CPU's to about 1e-5 of
+their scale. It converts no integers to floats: `int8` weights become floats
+by a magic number. The host patches each run's position into the operations:
+rope tables and attention lengths.
 
 The process must be allowed to reach `/dev/adsprpc-smd`, directly or through
 the vendor's DSP service. On a OnePlus 9 (Snapdragon 888), apps and
 `adb shell` are: its DSP is a Hexagon v68 with 4 HVX contexts, 4 MiB of VTCM
 and HMX. On the Quest 3S, only Meta's own apps are, and there is no NNAPI
 driver: the DSP is out of reach.
+
+Tests compare the DSP with the CPU, on a phone that `adb` reaches, with
+[`android-run.sh`](tools/android-run.sh) as the runner:
+
+```sh
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=<ndk>/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android34-clang
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER="bash tools/android-run.sh"
+cargo test --release --target aarch64-linux-android
+```

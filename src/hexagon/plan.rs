@@ -1,0 +1,411 @@
+//! Which operations the DSP runs, and the commands it runs them by.
+//!
+//! Runs of consecutive operations the DSP supports are segments, each a
+//! list of commands for the [program](super::program). The pool holds, past
+//! the session's values, `f32` copies of `bf16` weights of RMS norms, the
+//! tables of rope angles, and every worker's scratch memory.
+//!
+//! What depends on the position of a run is filled in at the run, by
+//! [`Patch`]es.
+
+use super::{
+    kernels::{Kernel, Weights},
+    program::COMMAND_WORDS,
+};
+use crate::{
+    ir::{DType, Graph, NodeId, Op},
+    session::Step,
+};
+
+/// The pool's alignment past the session's values: a vector.
+const VECTOR: usize = 128;
+/// Bytes kernels may read past the end of a value.
+const OVERREAD: usize = 2 * VECTOR;
+
+pub(super) type Command = [u32; COMMAND_WORDS];
+
+/// A value of a command that depends on the position, a `u32` in the pool.
+pub(super) enum Patch {
+    /// Word `word` of command `command` becomes `base + position * scale`,
+    /// for a position up to `limit`.
+    Word {
+        command: usize,
+        word: usize,
+        position: usize,
+        base: u32,
+        scale: u32,
+        limit: u32,
+    },
+    /// The table of a rope: for rows `0..rows`, the cosines then the sines
+    /// of the angles of pairs `0..half`, at `position + row`.
+    Rope {
+        table: usize,
+        position: usize,
+        rows: usize,
+        half: usize,
+        theta: f32,
+    },
+}
+
+pub(super) struct Segment {
+    pub commands: Vec<Command>,
+    pub patches: Vec<Patch>,
+}
+
+/// A `bf16` parameter the DSP reads as `f32`, at `offset`.
+pub(super) struct Widened {
+    pub id: NodeId,
+    pub offset: usize,
+}
+
+pub(super) struct Plan {
+    pub steps: Vec<Step>,
+    pub segments: Vec<Segment>,
+    pub widened: Vec<Widened>,
+    /// Where the scratch memory of worker 0 is, and of each the size.
+    pub scratch: usize,
+    pub scratch_size: usize,
+    /// The size of the pool.
+    pub size: usize,
+}
+
+/// The node whose storage `id` has, through reshapes.
+fn root(graph: &Graph, mut id: NodeId) -> NodeId {
+    while graph.node(id).op == Op::Reshape {
+        id = graph.node(id).inputs[0];
+    }
+    id
+}
+
+/// Whether the DSP computes a node.
+fn supported(graph: &Graph, id: NodeId) -> bool {
+    let node = graph.node(id);
+    let i = &node.inputs;
+    let shape = |id: NodeId| &graph.node(id).ty.shape[..];
+    let dtype = |id: NodeId| graph.node(id).ty.dtype;
+    match node.op {
+        Op::MatMul { transpose_b } => {
+            let (&[_, k], n) = (shape(i[0]), shape(id)[1]) else {
+                return false;
+            };
+            // Rows of `b` are fetched ahead by 16-bit sizes.
+            match (transpose_b, dtype(i[1])) {
+                (true, DType::F32) => k % 32 == 0 && n % 32 == 0 && k < 1 << 14,
+                (true, DType::BF16) => k % 64 == 0 && n % 32 == 0 && k < 1 << 15,
+                (true, DType::Q8) => n % 32 == 0 && k < 1 << 16,
+                (false, DType::F32) => n % 32 == 0,
+                (false, DType::BF16) => n % 64 == 0,
+                _ => false,
+            }
+        }
+        Op::Add | Op::Mul | Op::Silu => true,
+        Op::RmsNorm { .. } => {
+            let d = *shape(id).last().unwrap();
+            let weight = graph.node(root(graph, i[1]));
+            d % 32 == 0
+                && match weight.ty.dtype {
+                    DType::F32 => true,
+                    DType::BF16 => matches!(weight.op, Op::Parameter { .. }),
+                    _ => false,
+                }
+        }
+        Op::Rope { .. } => shape(id)[2] % 64 == 0,
+        Op::Write => dtype(i[0]) == DType::F32,
+        Op::Attention => {
+            let (&[_, _, d], &[s, _, _]) = (shape(i[0]), shape(i[1])) else {
+                return false;
+            };
+            d % 32 == 0 && s % 32 == 0
+        }
+        _ => false,
+    }
+}
+
+fn bits(value: f32) -> u32 {
+    value.to_bits()
+}
+
+/// Units of `count` for each of `workers`.
+fn per(count: usize, workers: usize) -> u32 {
+    count.div_ceil(workers) as u32
+}
+
+impl Plan {
+    /// Plans the graph whose values take `size` bytes at `offsets`, for
+    /// `workers` workers. `None` if the DSP computes nothing.
+    pub fn new(graph: &Graph, offsets: &[usize], size: usize, workers: usize) -> Option<Self> {
+        let mut plan = Self {
+            steps: Vec::new(),
+            segments: Vec::new(),
+            widened: Vec::new(),
+            scratch: 0,
+            scratch_size: 0,
+            size: size.next_multiple_of(VECTOR),
+        };
+        let mut open = false;
+        for (id, node) in graph.nodes().iter().enumerate() {
+            let id = id as NodeId;
+            if !node.op.computes() {
+                continue;
+            }
+            if !supported(graph, id) {
+                plan.steps.push(Step::Cpu(id));
+                open = false;
+                continue;
+            }
+            if !open {
+                plan.steps.push(Step::Npu(plan.segments.len()));
+                plan.segments.push(Segment {
+                    commands: Vec::new(),
+                    patches: Vec::new(),
+                });
+                open = true;
+            }
+            plan.command(graph, offsets, id, workers);
+        }
+        if plan.segments.is_empty() {
+            return None;
+        }
+        plan.scratch = plan.size;
+        plan.scratch_size = plan.scratch_size.next_multiple_of(VECTOR);
+        plan.size += workers * plan.scratch_size + OVERREAD;
+        Some(plan)
+    }
+
+    /// Space in the pool for `bytes`, past the values.
+    fn allocate(&mut self, bytes: usize) -> usize {
+        let offset = self.size;
+        self.size += bytes.next_multiple_of(VECTOR);
+        offset
+    }
+
+    /// Adds the command of node `id` to the last segment.
+    fn command(&mut self, graph: &Graph, offsets: &[usize], id: NodeId, workers: usize) {
+        let node = graph.node(id);
+        let i = &node.inputs;
+        let shape = |id: NodeId| graph.node(id).ty.shape.clone();
+        let at = |id: NodeId| offsets[id as usize] as u32;
+        let segment = self.segments.len() - 1;
+        let index = self.segments[segment].commands.len();
+        let mut words: Vec<u32> = match node.op {
+            Op::Add | Op::Mul | Op::Silu => {
+                let kernel = match node.op {
+                    Op::Add => Kernel::Add,
+                    Op::Mul => Kernel::Mul,
+                    _ => Kernel::Silu,
+                };
+                let n = node.ty.num_elements();
+                let b = if node.op == Op::Silu { i[0] } else { i[1] };
+                vec![
+                    kernel as u32,
+                    at(i[0]),
+                    at(b),
+                    at(id),
+                    n as u32,
+                    per(n / 32, workers),
+                ]
+            }
+            Op::Write => {
+                let (state, value) = (shape(i[0]), shape(i[1]));
+                let n = graph.node(i[1]).ty.num_elements();
+                let row = (n / value[0] * 4) as u32;
+                self.segments[segment].patches.push(Patch::Word {
+                    command: index,
+                    word: 3,
+                    position: offsets[i[2] as usize],
+                    base: at(i[0]),
+                    scale: row,
+                    limit: (state[0] - value[0]) as u32,
+                });
+                let per = per(n / 32, workers);
+                vec![Kernel::Copy as u32, at(i[1]), at(i[1]), 0, n as u32, per]
+            }
+            Op::MatMul { transpose_b } => {
+                let (&[m, k], n) = (&shape(i[0])[..], shape(id)[1]) else {
+                    unreachable!()
+                };
+                let dtype = graph.node(i[1]).ty.dtype;
+                if transpose_b {
+                    let weights = match dtype {
+                        DType::F32 => Weights::F32,
+                        DType::BF16 => Weights::Bf16,
+                        _ => Weights::Q8,
+                    };
+                    let phases = weights.phases();
+                    let (kernel, row, values, scales) = match weights {
+                        Weights::F32 => (Kernel::MatMulF32, 4 * k, at(i[1]), 0),
+                        Weights::Bf16 => (Kernel::MatMulBf16, 2 * k, at(i[1]), 0),
+                        Weights::Q8 => (Kernel::MatMulQ8, k, at(i[1]) + 4 * n as u32, at(i[1])),
+                    };
+                    let vectors = k.div_ceil(32 * phases);
+                    // Prepared rows, and for int8 their sums.
+                    let sums = if weights == Weights::Q8 { m } else { 0 };
+                    let prepared = (m * vectors * phases + sums) * VECTOR;
+                    self.scratch_size = self.scratch_size.max(prepared);
+                    vec![
+                        kernel as u32,
+                        at(i[0]),
+                        values,
+                        at(id),
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        per(n / 32, workers),
+                        vectors as u32,
+                        row as u32,
+                        scales,
+                    ]
+                } else {
+                    let (kernel, row, block) = match dtype {
+                        DType::F32 => (Kernel::ProductF32, 4 * n, 32),
+                        _ => (Kernel::ProductBf16, 2 * n, 64),
+                    };
+                    vec![
+                        kernel as u32,
+                        at(i[0]),
+                        at(i[1]),
+                        at(id),
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        per(n / block, workers),
+                        row as u32,
+                    ]
+                }
+            }
+            Op::RmsNorm { eps } => {
+                let d = *node.ty.shape.last().unwrap();
+                let rows = node.ty.num_elements() / d;
+                let weight = root(graph, i[1]);
+                let weight_at = if graph.node(weight).ty.dtype == DType::BF16 {
+                    match self.widened.iter().find(|w| w.id == weight) {
+                        Some(w) => w.offset as u32,
+                        None => {
+                            let offset = self.allocate(d * 4);
+                            self.widened.push(Widened { id: weight, offset });
+                            offset as u32
+                        }
+                    }
+                } else {
+                    at(i[1])
+                };
+                vec![
+                    Kernel::RmsNorm as u32,
+                    at(i[0]),
+                    weight_at,
+                    at(id),
+                    rows as u32,
+                    d as u32,
+                    per(rows, workers),
+                    bits(1.0 / d as f32),
+                    bits(eps),
+                ]
+            }
+            Op::Rope { theta } => {
+                let &[t, h, d] = &shape(id)[..] else {
+                    unreachable!()
+                };
+                let table = self.allocate(t * d * 4);
+                self.segments[segment].patches.push(Patch::Rope {
+                    table,
+                    position: offsets[i[1] as usize],
+                    rows: t,
+                    half: d / 2,
+                    theta,
+                });
+                let words = [at(i[0]), table as u32, at(id), t as u32, h as u32];
+                [&[Kernel::Rope as u32][..], &words, &[d as u32 / 2]].concat()
+            }
+            Op::Attention => {
+                let (&[t, hq, d], &[s, hkv, _]) = (&shape(i[0])[..], &shape(i[1])[..]) else {
+                    unreachable!()
+                };
+                self.scratch_size = self.scratch_size.max(s * 4);
+                self.segments[segment].patches.push(Patch::Word {
+                    command: index,
+                    word: 8,
+                    position: offsets[i[3] as usize],
+                    base: 1,
+                    scale: 1,
+                    limit: (s - t) as u32,
+                });
+                vec![
+                    Kernel::Attention as u32,
+                    at(i[0]),
+                    at(i[1]),
+                    at(i[2]),
+                    at(id),
+                    d as u32,
+                    hq as u32,
+                    (hq / hkv) as u32,
+                    0,
+                    bits(1.0 / (d as f32).sqrt()),
+                    per(t * hq, workers),
+                    (hkv * d * 4) as u32,
+                    (t * hq) as u32,
+                ]
+            }
+            _ => unreachable!(),
+        };
+        assert!(words.len() <= COMMAND_WORDS);
+        words.resize(COMMAND_WORDS, 0);
+        self.segments[segment]
+            .commands
+            .push(words.try_into().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Plan;
+    use crate::{
+        ir::{DType, Graph, TensorType},
+        session::Step,
+    };
+
+    /// A layer of a Llama model plans as one segment, its embedding lookup
+    /// aside.
+    #[test]
+    fn llama_layer() {
+        let mut g = Graph::new();
+        let ids = g.input("ids", TensorType::new(&[1], DType::U32));
+        let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+        let embed = g.parameter("embed", TensorType::new(&[100, 576], DType::BF16));
+        let x = g.gather(embed, ids);
+        let w = g.parameter("norm", TensorType::new(&[576], DType::BF16));
+        let h = g.rms_norm(x, w, 1e-5);
+        let wq = g.parameter("q", TensorType::new(&[576, 576], DType::Q8));
+        let q = g.matmul_bt(h, wq);
+        let q = g.reshape(q, &[1, 9, 64]);
+        let q = g.rope(q, pos, 1e4);
+        let wk = g.parameter("k", TensorType::new(&[192, 576], DType::BF16));
+        let k = g.matmul_bt(h, wk);
+        let k = g.reshape(k, &[1, 3, 64]);
+        let k = g.rope(k, pos, 1e4);
+        let cache = g.state("cache", TensorType::f32(&[64, 3, 64]));
+        let k = g.write(cache, k, pos);
+        let a = g.attention(q, k, k, pos);
+        let a = g.reshape(a, &[1, 576]);
+        let y = g.silu(a);
+        let y = g.add(y, x);
+        g.set_outputs(&[y]);
+
+        let mut offsets = Vec::new();
+        let mut size = 0;
+        for node in g.nodes() {
+            match node.op.alias() {
+                Some(input) => offsets.push(offsets[node.inputs[input] as usize]),
+                None => {
+                    offsets.push(size);
+                    size += node.ty.size().next_multiple_of(64);
+                }
+            }
+        }
+        let plan = Plan::new(&g, &offsets, size, 4).unwrap();
+        assert!(matches!(plan.steps[..], [Step::Cpu(_), Step::Npu(0)]));
+        assert_eq!(plan.segments[0].commands.len(), 9);
+        assert_eq!(plan.segments[0].patches.len(), 4);
+        assert_eq!(plan.widened.len(), 1);
+        assert!(plan.size >= size + 4 * plan.scratch_size);
+    }
+}
