@@ -25,27 +25,27 @@ remain with no products, parts or rows: the streams, about 1.9 MB a core at
 3.8 GB/s, and commands. Products add 184 us, the rows 113, the parts 69.
 Each core streams all of `x`: 62% of what it streams.
 
-### B. `x` through the memory tiles
+### B. `x` through the memory tiles: tried, no gain
 
-`x` comes on chip once, and goes to every core by the packets of memory
-tile 1, on the cores' second channel; their first takes the weights alone.
-Estimated: streams of about 0.9 MB a core, under the cores' 290 us, so a
-GEMM of about 450 us with the loads, not 875.
+Built and correct (same text), then set aside, 2026-12-11. Each step of `x`
+went to every core in the packets of memory tile 1, two steps at a time,
+from a load of whole rows; the cores split it in place in `IN[0]` and
+`IN[1]`, and the weights had the shim channels to themselves.
 
-- `x` from host memory comes on chip by load operations, each core a part
-  of whole rows, so that the halves of the slot meet between tokens: a step
-  of `x` is then two pieces, one from each half. A load takes at most 31 KB
-  a core: `x` of 1536 columns takes two, and four pieces a step.
-- The packets of a GEMM: commands, a step, the next step; again for every
-  two steps, by the iteration of descriptors: three to nine descriptors, as
-  many runs as pairs of steps. The commands go again for the ring of the
-  cores' second channel: commands, `IN[0]`, `IN[1]`.
-- The cores split a step in place, in `IN[0]` or `IN[1]`, and free each
-  buffer for the next packets as they are done with it. Products go past
-  `IN[1]`, in 30 KB: fewer units, or tokens, a command.
-- Columns in an even number of steps, or a GEMM takes none of this.
-- Later: what gate and up make goes to down without host memory, once the
-  slots of their passes can be read by steps.
+- GEMMs of 64 tokens that share their `x`, so loaded once: 116 us each,
+  as before. Of 16 tokens: 36 us, not 49.
+- Each with its own `x`: 175 us. A load is an operation between GEMMs, and
+  costs about 59 us, not the 10 us its bytes take: the GEMM after it waits
+  for the one before to be done to be set up.
+- The prompt of 512 tokens: 0.53 s, not 0.44.
+- Without products a GEMM of 64 tokens took 60 us, with them 116: the
+  products, 46 us, overlapped none of the packets. Not the banks of core
+  memory (input buffers on banks of their own changed nothing); why is
+  open. Before B they overlap about half.
+
+What it would take: loads inside the GEMM, not between (each core copies
+its share of `x` out before its products), and products that overlap the
+packets. Until the second is understood, the first is not worth it.
 
 ### C. The cores
 
