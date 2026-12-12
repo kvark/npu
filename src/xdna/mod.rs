@@ -125,7 +125,7 @@ fn setup(code: &[u8]) -> Program {
         ];
         p.finish_on_tlast(tile, 1);
         for (channel, free, buffers) in rings {
-            let first = 1 + 3 * channel;
+            let first = 1 + channel * core::memory::W.len() as u8;
             for (i, &(address, bytes)) in buffers.iter().enumerate() {
                 let bd = BufferDescriptor {
                     address,
