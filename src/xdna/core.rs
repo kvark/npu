@@ -653,14 +653,22 @@ fn gemm(a: &mut Assembler) {
         }
         a.emit(padds(tiles, 256));
     });
+    let total = R(13);
     param(a, steps, 1);
+    a.emit(mov(total, steps));
     repeat(a, steps, |a| {
         gemm_parts(a);
-        let scaled = a.label();
+        // Every step has the scales, which the first takes.
+        let (scaled, again) = (a.label(), a.label());
         param(a, chunks, 9);
         a.emit(jz(chunks, scaled));
+        a.emit(sub(R(7), steps, total));
+        a.emit(jnz(R(7), again));
         a.emit(movxm(P(3), local(memory::SCALES)));
         copy_chunks(a, chunks, [P(0), P(3)], R(7));
+        a.emit(jump(scaled));
+        a.bind(again);
+        each_chunk(a, chunks, P(0), |_| {});
         a.bind(scaled);
         gemm_products(a);
     });
@@ -846,6 +854,17 @@ fn gemm_rows(a: &mut Assembler) {
     let [b_step, a_step, a_token, stride] = [R(22), R(23), R(24), R(25)];
     let [units, blocks, residual, int8, routine] = [R(28), R(29), R(30), R(31), R(7)];
     let (scale_b, scale_a) = (Bm(8), Bm(9));
+    // Scales of a unit split once, kept past the routine in memory.
+    let (split, left, right) = (P(3), Left([X(0), X(1), X(2)]), Right([X(3), X(4)]));
+    let scaled_by = |a: &mut Assembler, v: Reg, offset: i32| {
+        math::split_left(a, ENV, v, left);
+        for (i, &r) in right.0.iter().enumerate() {
+            a.emit(vlda(low(r), split, offset + 64 * i as i32));
+            a.emit(vlda(high(r), split, offset + 64 * i as i32 + 32));
+        }
+        math::product(a, ENV, v, None, left, right);
+    };
+    a.emit(movxm(split, local(memory::TILES)));
     param(a, stride, 14);
     param(a, blocks, 6);
     param(a, residual, 12);
@@ -888,6 +907,14 @@ fn gemm_rows(a: &mut Assembler) {
         a.emit(jz(int8, plain));
         load_at(a, scale_b, scales, 0);
         load_at(a, scale_a, scales, -64);
+        for (k, scale) in [scale_b, scale_a].into_iter().enumerate() {
+            math::split_right(a, ENV, scale, right);
+            for (i, &r) in right.0.iter().enumerate() {
+                let offset = 128 * k as i32 + 64 * i as i32;
+                a.emit(vst(low(r), split, offset));
+                a.emit(vst(high(r), split, offset + 32));
+            }
+        }
         a.bind(plain);
         param(a, tokens, 2);
         a.emit(mova(scalar, 2));
@@ -896,7 +923,7 @@ fn gemm_rows(a: &mut Assembler) {
             let (scaled, loaded, called) = (a.label(), a.label(), a.label());
             load(a, B, b);
             a.emit(jz(int8, scaled));
-            math::multiply(a, ENV, B, B, scale_b);
+            scaled_by(a, B, 0);
             a.bind(scaled);
             a.emit(add_imm(scalar, blocks, -1));
             a.emit(or(scalar, scalar, residual));
@@ -906,7 +933,7 @@ fn gemm_rows(a: &mut Assembler) {
             a.emit(add(at, at, a_token));
             a.emit(jnz(residual, loaded));
             a.emit(jz(int8, loaded));
-            math::multiply(a, ENV, A, A, scale_a);
+            scaled_by(a, A, 128);
             a.bind(loaded);
             a.bind(called);
             a.emit(mov(P(4), routine));
