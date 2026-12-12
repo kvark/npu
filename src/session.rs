@@ -39,6 +39,8 @@ pub struct Session {
     pool: Pool,
     base: *mut u8,
     plan: Vec<Step>,
+    /// Threads kept awake through each step, for the host's work after it.
+    awake: Vec<usize>,
     /// Inputs, parameters and states by name.
     names: HashMap<String, NodeId>,
 }
@@ -76,6 +78,14 @@ impl Session {
             }
         }
         let mut session = Self::with_pool(graph, offsets, size, names, npu);
+        // Through a segment, the threads that the host takes before the next.
+        let mut width = 1;
+        for (i, step) in session.plan.iter().enumerate().rev() {
+            match *step {
+                Step::Cpu(id) => width = width.max(cpu::width(&session.graph, id)),
+                Step::Npu(_) => session.awake[i] = std::mem::replace(&mut width, 1),
+            }
+        }
         for id in 0..session.graph.nodes().len() as NodeId {
             if let Op::Constant { ref data } = session.graph.node(id).op {
                 let data = data.clone();
@@ -102,6 +112,7 @@ impl Session {
                 offsets,
                 pool: Pool::Npu(Box::new(backend)),
                 base,
+                awake: vec![1; plan.len()],
                 plan,
                 names,
             };
@@ -109,7 +120,7 @@ impl Session {
         let _ = npu;
         let mut host = vec![[0; ALIGNMENT]; size / ALIGNMENT].into_boxed_slice();
         let base = host.as_mut_ptr() as *mut u8;
-        let plan = (0..graph.nodes().len() as NodeId)
+        let plan: Vec<_> = (0..graph.nodes().len() as NodeId)
             .filter(|&id| graph.node(id).op.computes())
             .map(Step::Cpu)
             .collect();
@@ -118,6 +129,7 @@ impl Session {
             offsets,
             pool: Pool::Host { _memory: host },
             base,
+            awake: vec![1; plan.len()],
             plan,
             names,
         }
@@ -234,7 +246,7 @@ impl Session {
             ty: &self.graph.node(id).ty,
         };
         let mut inputs = Vec::new();
-        for step in self.plan.iter() {
+        for (step, &awake) in self.plan.iter().zip(&self.awake) {
             match *step {
                 Step::Cpu(id) => {
                     let node = self.graph.node(id);
@@ -245,13 +257,13 @@ impl Session {
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Step::Npu(segment) => match self.pool {
-                    Pool::Npu(ref mut backend) => {
+                    Pool::Npu(ref mut backend) => cpu::awake(awake, || {
                         backend.run_segment(segment, &self.graph, &self.offsets)
-                    }
+                    }),
                     Pool::Host { .. } => unreachable!(),
                 },
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                Step::Npu(_) => unreachable!(),
+                Step::Npu(_) => unreachable!("{awake}"),
             }
         }
     }

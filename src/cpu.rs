@@ -5,7 +5,7 @@
 
 use std::f64::consts::FRAC_2_SQRT_PI;
 
-use crate::ir::{Bf16, DType, Node, Op, Reduce, TensorType, Unary};
+use crate::ir::{Bf16, DType, Graph, Node, NodeId, Op, Reduce, TensorType, Unary};
 
 /// A value as stored in memory, readable as `f32`.
 pub trait Scalar: Copy + Send + Sync {
@@ -434,6 +434,80 @@ fn threads() -> usize {
     *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
+/// Threads for `count` pieces of `work` multiply-adds in all.
+fn threads_for(count: usize, work: usize) -> usize {
+    threads().min(count).min(work / MIN_WORK_PER_THREAD).max(1)
+}
+
+/// Threads that node `id` takes on the host, at position 0 if it has one.
+pub(crate) fn width(graph: &Graph, id: NodeId) -> usize {
+    let node = graph.node(id);
+    let shape = |i: usize| &graph.node(node.inputs[i]).ty.shape[..];
+    let out = node.ty.num_elements();
+    match node.op {
+        Op::MatMul { transpose_b: true } => {
+            let rank = shape(0).len();
+            let [m, k] = [shape(0)[rank - 2], shape(0)[rank - 1]];
+            let n = node.ty.shape[rank - 1];
+            threads_for(n, m * k * n)
+        }
+        Op::RmsNorm { .. } => threads_for(out / shape(1)[0], 2 * out),
+        Op::Rope { .. } => {
+            let &[rows, heads, dim] = shape(0) else {
+                unreachable!()
+            };
+            threads_for(rows, rope_work(rows, heads, dim))
+        }
+        Op::Attention { causal } => {
+            let (&[rows, hq, d], &[s, ..]) = (shape(0), shape(1)) else {
+                unreachable!()
+            };
+            let length = if causal { rows.div_ceil(2) } else { s };
+            threads_for(rows, 2 * rows * length * hq * d)
+        }
+        Op::Conv { groups, .. } => {
+            let (&[_, c, ..], &[_, _, kh, kw]) = (shape(0), shape(1)) else {
+                unreachable!()
+            };
+            let planes = out / node.ty.shape[2..].iter().product::<usize>();
+            threads_for(planes, out * c / groups * kh * kw)
+        }
+        _ => 1,
+    }
+}
+
+/// Runs `f` while `count - 1` more threads take short naps, which keeps
+/// their cores in light sleep for the work after it: from deep sleep, a
+/// core wakes slowly, and at a low clock.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) fn awake<R>(count: usize, f: impl FnOnce() -> R) -> R {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const NAP: std::time::Duration = std::time::Duration::from_micros(20);
+    if count <= 1 {
+        return f();
+    }
+    let done = AtomicBool::new(false);
+    let nap = || {
+        while !done.load(Ordering::Relaxed) {
+            std::thread::sleep(NAP);
+        }
+    };
+    std::thread::scope(|scope| {
+        // One starts the rest, for `f` to start at once.
+        scope.spawn(|| {
+            std::thread::scope(|inner| {
+                for _ in 2..count {
+                    inner.spawn(nap);
+                }
+                nap();
+            })
+        });
+        let result = f();
+        done.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
 fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3], bt: bool) {
     if !bt {
         out.fill(0.0);
@@ -447,7 +521,7 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
         return;
     }
     // Split the columns between threads: each reads its part of `b` once.
-    let threads = threads().min(m * n * k / MIN_WORK_PER_THREAD).max(1);
+    let threads = threads_for(n, m * n * k);
     let columns = n.div_ceil(threads);
     let compute = |n0: usize, n1: usize, out: &mut [f32]| {
         for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
@@ -555,7 +629,7 @@ impl Windows {
 /// pieces of uneven work.
 fn parallel(out: &mut [f32], len: usize, work: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
     let count = out.len() / len;
-    let threads = threads().min(count).min(work / MIN_WORK_PER_THREAD);
+    let threads = threads_for(count, work);
     let pieces = std::sync::Mutex::new(out.chunks_exact_mut(len).enumerate());
     let work = || {
         loop {
@@ -618,11 +692,15 @@ pub(crate) fn rotation(position: f32, frequency: f32) -> (f32, f32) {
     (cos, sin)
 }
 
+/// Angles cost tens of multiply-adds.
+fn rope_work(rows: usize, heads: usize, dim: usize) -> usize {
+    rows * (heads * dim + dim / 2 * 32)
+}
+
 fn rope(x: &[f32], pos: u32, theta: f32, [heads, dim]: [usize; 2], out: &mut [f32]) {
     let half = dim / 2;
     let frequencies: Vec<f32> = (0..half).map(|i| frequency(i, theta, dim)).collect();
-    // Angles cost tens of multiply-adds.
-    let work = out.len() + out.len() / (heads * dim) * half * 32;
+    let work = rope_work(out.len() / (heads * dim), heads, dim);
     parallel(out, heads * dim, work, |t, out_row| {
         let row = &x[t * heads * dim..][..heads * dim];
         let position = (pos as usize + t) as f32;
