@@ -144,6 +144,7 @@ fn matrix_vector() {
             (960, 576, 16),
             (576, 1536, 37),
             (16384, 576, 20),
+            (960, 576, 150),
         ] {
             let mut g = Graph::new();
             let x = g.input("x", TensorType::f32(&[tokens, columns]));
@@ -305,6 +306,8 @@ fn fused() {
         (1, DType::Q8),
         (2, DType::Q8),
         (21, DType::Q8),
+        (70, DType::BF16),
+        (70, DType::Q8),
     ] {
         let mut g = Graph::new();
         let matrix = |g: &mut Graph, name: &str, rows, columns| {
