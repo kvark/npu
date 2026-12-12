@@ -262,7 +262,12 @@ impl Backend {
     /// The backend of `graph`, whose values take `size` bytes at `offsets`,
     /// and the steps of a run; `None` without a DSP, or if it would run
     /// nothing.
-    pub(crate) fn new(graph: &Graph, offsets: &[usize], size: usize) -> Option<(Self, Vec<Step>)> {
+    pub(crate) fn new(
+        graph: &Graph,
+        offsets: &[usize],
+        size: usize,
+        _desc: &crate::SessionDesc,
+    ) -> Option<(Self, Vec<Step>)> {
         found()?;
         let count = workers();
         let mut plan = Plan::new(graph, offsets, size, count, hmx())?;

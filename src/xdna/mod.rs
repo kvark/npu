@@ -267,6 +267,7 @@ impl Backend {
         graph: &Graph,
         offsets: &[usize],
         pool_size: usize,
+        _desc: &crate::SessionDesc,
     ) -> Option<(Self, Vec<Step>)> {
         let context = match Context::init(ContextDesc::default()) {
             Ok(context) => context,

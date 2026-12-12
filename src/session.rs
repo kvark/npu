@@ -4,7 +4,7 @@
 //! the pool, and the operations it supports run there; the CPU runs the
 //! rest.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 use crate::{
     cpu,
@@ -32,6 +32,31 @@ enum Pool {
     },
     #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
     Npu(Box<crate::device::Backend>),
+}
+
+/// How a session runs. Settings come only from here: the library reads no
+/// environment, which callers may read to fill this in.
+#[derive(Clone, Debug)]
+pub struct SessionDesc {
+    /// Whether to look for an NPU. The CPU runs what it does not.
+    pub npu: bool,
+    /// Where programs of the Neural Engine are kept, for its daemon to
+    /// compile and to find again: by default, in the user's temporary
+    /// directory as the system gives it.
+    pub programs: PathBuf,
+}
+
+impl Default for SessionDesc {
+    fn default() -> Self {
+        #[cfg(target_vendor = "apple")]
+        let programs = crate::ane::temporary().join("npu-ane");
+        #[cfg(not(target_vendor = "apple"))]
+        let programs = PathBuf::new();
+        Self {
+            npu: true,
+            programs,
+        }
+    }
 }
 
 /// A graph with storage for all of its values, ready to run.
@@ -74,15 +99,19 @@ fn layout(graph: &Graph, unstored: &[NodeId]) -> (Vec<usize>, usize) {
 impl Session {
     /// Runs on the NPU if there is one, on the CPU otherwise.
     pub fn new(graph: Graph) -> Self {
-        Self::with_npu(graph, true)
+        Self::with_desc(graph, &SessionDesc::default())
     }
 
     /// Runs on the CPU only.
     pub fn new_cpu(graph: Graph) -> Self {
-        Self::with_npu(graph, false)
+        let desc = SessionDesc {
+            npu: false,
+            ..SessionDesc::default()
+        };
+        Self::with_desc(graph, &desc)
     }
 
-    fn with_npu(graph: Graph, npu: bool) -> Self {
+    pub fn with_desc(graph: Graph, desc: &SessionDesc) -> Self {
         let mut names = HashMap::new();
         for (id, node) in graph.nodes().iter().enumerate() {
             if let Op::Input { ref name } | Op::Parameter { ref name } | Op::State { ref name } =
@@ -92,7 +121,7 @@ impl Session {
                 assert!(previous.is_none(), "Duplicate name '{name}'");
             }
         }
-        let mut session = Self::with_pool(graph, names, npu);
+        let mut session = Self::with_pool(graph, names, desc);
         // Through a segment, the threads that the host takes before the next.
         let mut width = 1;
         for (i, step) in session.plan.iter().enumerate().rev() {
@@ -110,12 +139,13 @@ impl Session {
         session
     }
 
-    fn with_pool(graph: Graph, names: HashMap<String, NodeId>, npu: bool) -> Self {
+    fn with_pool(graph: Graph, names: HashMap<String, NodeId>, desc: &SessionDesc) -> Self {
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
-        if npu {
+        if desc.npu {
             let unstored = crate::device::Backend::unstored(&graph);
             let (offsets, size) = layout(&graph, &unstored);
-            if let Some((backend, plan)) = crate::device::Backend::new(&graph, &offsets, size) {
+            if let Some((backend, plan)) = crate::device::Backend::new(&graph, &offsets, size, desc)
+            {
                 let base = backend.pool();
                 unsafe { base.write_bytes(0, size) };
                 backend.flush(0, size);
@@ -131,7 +161,7 @@ impl Session {
                 };
             }
         }
-        let _ = npu;
+        let _ = desc;
         let (offsets, size) = layout(&graph, &[]);
         let mut host = vec![[0; ALIGNMENT]; size / ALIGNMENT].into_boxed_slice();
         let base = host.as_mut_ptr() as *mut u8;
