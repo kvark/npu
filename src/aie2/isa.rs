@@ -518,6 +518,8 @@ pub mod shuffle {
     pub const ZIP_8_HIGH: i32 = 21;
     /// 128-bit lanes of `a` and `b` in turn, from the first two of each.
     pub const ZIP_128_LOW: i32 = 12;
+    /// 128-bit lanes of `a` and `b` in turn, from the last two of each.
+    pub const ZIP_128_HIGH: i32 = 13;
     /// The low half of `a`, then that of `b`.
     pub const ZIP_256_LOW: i32 = 10;
     /// The high half of `a`, then that of `b`.
