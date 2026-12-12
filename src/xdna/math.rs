@@ -215,12 +215,13 @@ pub fn exp(a: &mut Assembler, e: Env, d: Reg, x: Reg, negate: bool) {
     a.emit(vshuffle(pair, bits, bits, e.even));
     a.emit(vmov(low(single), low(pair)));
     a.emit(vmov(high(single), low(e.zeros)));
-    // exp(r) by its Taylor series, then times 2^n.
+    // exp(r) by its polynomial, then times 2^n.
+    let degree = EXP_COEFFICIENTS.len() as i32 - 1;
     split_right(a, e, r, R0);
-    load_acc(a, e, p, EXP + 64 * 7);
+    load_acc(a, e, p, EXP + 64 * degree);
     a.emit(mov(COEFFICIENT, e.constants));
-    a.emit(padda(COEFFICIENT, EXP + 64 * 6 - 1024));
-    repeat(a, 7, |a| {
+    a.emit(padda(COEFFICIENT, EXP + 64 * (degree - 1) - 1024));
+    repeat(a, degree, |a| {
         split_left(a, e, p, L0);
         a.emit(vlda_acc(acc_low(c), COEFFICIENT, 0));
         a.emit(vlda_acc(acc_high(c), COEFFICIENT, 32));
@@ -322,21 +323,30 @@ const THREE_HALVES: i32 = 3 * 64;
 const C128: i32 = 4 * 64;
 const RECIPROCAL_MAGIC: i32 = 5 * 64;
 pub const ONE: i32 = 6 * 64;
-/// Taylor coefficients of `exp`, from `r^0` to `r^7`.
+/// Coefficients of `exp(r)` for `|r| <= ln(2) / 2`, from `r^0` to `r^5`:
+/// its polynomial through 6 Chebyshev nodes, within `1.1e-7` of it.
 const EXP: i32 = 7 * 64;
-const SIGN: i32 = 15 * 64;
-const SCRATCH: i32 = 16 * 64;
-const RECIPROCAL_SQRT_MAGIC: i32 = 17 * 64;
-const HIGHEST: i32 = 18 * 64;
-const LOWEST: i32 = 19 * 64;
+const EXP_COEFFICIENTS: [f64; 6] = [
+    1.000_000_075_454_897,
+    1.000_000_010_771_57,
+    0.499_988_693_783_032,
+    0.166_665_052_604_085_5,
+    0.041_917_507_249_632_38,
+    0.008_369_148_490_818_804,
+];
+const SIGN: i32 = 13 * 64;
+const SCRATCH: i32 = 14 * 64;
+const RECIPROCAL_SQRT_MAGIC: i32 = 15 * 64;
+const HIGHEST: i32 = 16 * 64;
+const LOWEST: i32 = 17 * 64;
 /// `ln(2)` in `bf16` parts, as `[h|0]`, `[m|l]`, `[k|0]`.
-const LN2: [i32; 3] = [20 * 64, 21 * 64, 22 * 64];
+const LN2: [i32; 3] = [18 * 64, 19 * 64, 20 * 64];
 /// A right split, two entries.
-const LOG2E: i32 = 23 * 64;
+const LOG2E: i32 = 21 * 64;
 /// High bytes that make bytes below 16 into `bf16` numbers: `128 + n` for
 /// the first 32 lanes, `16 (128 + n)` for the last 32.
-pub const NIBBLES: i32 = 25 * 64;
-pub const TABLE_BYTES: u32 = 26 * 64;
+pub const NIBBLES: i32 = 23 * 64;
+pub const TABLE_BYTES: u32 = 24 * 64;
 
 /// The constant table, as words.
 pub fn table() -> Vec<u32> {
@@ -365,10 +375,8 @@ pub fn table() -> Vec<u32> {
     words.extend(bf16s(128.0, 0.0));
     words.extend([0x7EF3_11C3; 16]);
     words.extend(f32s(1.0));
-    let mut coefficient = 1.0;
-    for k in 0..8 {
-        words.extend(f32s(coefficient as f32));
-        coefficient /= (k + 1) as f64;
+    for c in EXP_COEFFICIENTS {
+        words.extend(f32s(c as f32));
     }
     words.extend([1 << 31; 16]);
     words.extend([0; 16]);
