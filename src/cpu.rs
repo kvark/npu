@@ -484,7 +484,7 @@ fn rms_norm<T: Scalar>(x: &[f32], weight: &[T], eps: f32, out: &mut [f32]) {
     let d = weight.len();
     parallel(out, d, 2 * out.len(), |r, out_row| {
         let row = &x[r * d..][..d];
-        let mean_square = row.iter().map(|v| v * v).sum::<f32>() / d as f32;
+        let mean_square = dot(row, row) / d as f32;
         let scale = 1.0 / (mean_square + eps).sqrt();
         for ((o, &v), &w) in out_row.iter_mut().zip(row).zip(weight) {
             *o = v * scale * w.to_f32();
