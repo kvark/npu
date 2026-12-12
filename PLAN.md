@@ -6,64 +6,46 @@ whether they are measured or estimated.
 
 | | Prompt of 512 tokens | Tokens/s: at the start, over 300 tokens, after the prompt |
 |---|---|---|
-| NPU `bf16` | 0.46 s | 79, 61, 38 |
-| NPU `int8` | 0.49 s | 116, 81, 45 |
+| NPU `bf16` | 0.44 s | 79, 61, 38 |
+| NPU `int8` | 0.46 s | 116, 81, 45 |
 | CPU `bf16` | 0.57 s | 89, 82, 69 |
 | CPU `int8` | 0.58 s | 152, 135, 103 |
 
 The NPU leads over a prompt, and the CPU as it generates.
 
-## 1. Commands of GEMMs over a prompt
+## 1. GEMMs over a prompt
 
-Of the 460 ms, the NPU takes 392. They overlap, so they do not add up:
+Done: GEMMs of up to 64 tokens, their output over their products, and a ring
+of eight input buffers. The prompt of 512 tokens takes 0.44 s (`int8` 0.46).
+Commands were not what cost: twice the tokens a command gained nothing.
 
-- **Commands.** 2400 of them, 80 a layer (QKV 16, O 16, gate and up 32, down
-  16), each about 24 us whatever it computes: 58 ms. Measured.
-- **Streams.** 3.3 GB of weights, read again for every 32 tokens, and 1.9 GB
-  of `x`, a copy for each of 8 cores: about 170 ms with every channel busy,
-  at 3.8 GB/s each. Computed from the sizes.
-- **The cores.** Products, 110 to 170 ms at their peak (estimated), silu 41 ms
-  and the pass over rows about 30 ms (measured).
-
-### A. Twice the tokens of a command
-
-The core's program and the lowering change, and nothing of the transport but
-the dimensions of a descriptor.
-
-- The parts of a step of `x` take 128 bytes a token, not 4 KB whatever the
-  tokens.
-- A GEMM with no residual (QKV, gate and up) leaves its output where its
-  accumulators are: rows of a token by unit, after the transposes. The
-  core's descriptor reads them a token at a time, in three dimensions: 16
-  words, units apart by their tokens, tokens apart by 16 words.
-- O and down keep an output of their own, which the residual streams into:
-  they have 5 units a core.
-
-| | Tokens | Core memory, of 51.7 KB | Commands a layer |
-|---|---|---|---|
-| QKV | 32 to 64 | 40.8 KB | 16 to 8 |
-| O | 32 to 64 | 49 KB | 16 to 8 |
-| gate and up | 32 to 48, 6 units, 2 passes | 42.9 KB | 32 to 22 |
-| down | 32 to 64 | 49 KB | 16 to 8 |
-
-That makes 1380 commands (24 ms less) and 2.0 GB of weights. The output of
-QKV takes all of `MAX_SLOT`. Estimated: 400 to 420 ms.
+What a GEMM of 512 tokens, 576 columns by 576 rows, takes now (measured by
+skipping each part, every chunk still streamed): 875 us. Of these, 588 us
+remain with no products, parts or rows: the streams, about 1.9 MB a core at
+3.8 GB/s, and commands. Products add 184 us, the rows 113, the parts 69.
+Each core streams all of `x`: 62% of what it streams.
 
 ### B. `x` through the memory tiles
 
-- A step of `x` comes by the second channel of the cores, into `IN[0]` and
-  `IN[1]` in turn (8 KB: 64 tokens), and splits in place. The commands go
-  again before every two steps, as the ring of that channel is commands,
-  then `IN[0]`, then `IN[1]`. Weights have the first channel to themselves.
-- What gate and up make goes to down on chip: 0.75 GB less up, and 94 MB
-  less down.
-- The transport needs: values of many rows read up from their slot, by
-  steps; the passes of a linear gathering in one slot; the halves of a slot
-  meeting at an even step, as they do for 1536 columns.
-- The accumulators then start past `IN[1]`, in 35 KB: down takes 48 tokens,
-  or its residual last, through the ring of weights.
-- `x` that the host has (QKV, O, gate and up) would take an operation to
-  load each group, which costs about what it saves. Measure before.
+`x` comes on chip once, and goes to every core by the packets of memory
+tile 1, on the cores' second channel; their first takes the weights alone.
+Estimated: streams of about 0.9 MB a core, under the cores' 290 us, so a
+GEMM of about 450 us with the loads, not 875.
+
+- `x` from host memory comes on chip by load operations, each core a part
+  of whole rows, so that the halves of the slot meet between tokens: a step
+  of `x` is then two pieces, one from each half. A load takes at most 31 KB
+  a core: `x` of 1536 columns takes two, and four pieces a step.
+- The packets of a GEMM: commands, a step, the next step; again for every
+  two steps, by the iteration of descriptors: three to nine descriptors, as
+  many runs as pairs of steps. The commands go again for the ring of the
+  cores' second channel: commands, `IN[0]`, `IN[1]`.
+- The cores split a step in place, in `IN[0]` or `IN[1]`, and free each
+  buffer for the next packets as they are done with it. Products go past
+  `IN[1]`, in 30 KB: fewer units, or tokens, a command.
+- Columns in an even number of steps, or a GEMM takes none of this.
+- Later: what gate and up make goes to down without host memory, once the
+  slots of their passes can be read by steps.
 
 ### C. The cores
 
