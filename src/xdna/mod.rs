@@ -301,7 +301,7 @@ impl Backend {
                 .unwrap()
         };
 
-        let core = core::program(desc.timing);
+        let core = core::program(desc);
         // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
         // tells which nodes depend on it.
         let lowerer = Lowerer::new(graph, pool_size, &core.routines);

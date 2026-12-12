@@ -47,6 +47,10 @@ pub struct SessionDesc {
     /// Whether the NPU's cores count the cycles of each phase of their
     /// work, for [`Session::timing`]. Takes some of their time.
     pub timing: bool,
+    /// Whether matrix products of many tokens round their activations to
+    /// `bf16`, as their weights are: faster on the NPU, and less precise.
+    /// Otherwise they are exact in `f32`. The CPU keeps `f32`.
+    pub bf16_activations: bool,
 }
 
 impl Default for SessionDesc {
@@ -59,6 +63,7 @@ impl Default for SessionDesc {
             npu: true,
             programs,
             timing: false,
+            bf16_activations: false,
         }
     }
 }

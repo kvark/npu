@@ -59,9 +59,14 @@ In the order of what they take (counts above):
 - The rows, 79 ms, were 115: silu takes two vectors at a time, its chains
   bound by latency, which took the prompt from 0.44 s to 0.40. Silu is
   still most of them.
-- The products, 170 ms: closer to the multiplier's peak. `x` in `bf16`
-  alone would halve them and drop the parts, at a cost in precision: a
-  choice for the descriptor, not made yet.
+- The products, 170 ms: their tiles now load as the first products take
+  them, 393 ms for the prompt, not 399. `SessionDesc::bf16_activations`
+  rounds `x` to `bf16`: half the products and less of the parts, yet the
+  prompt takes 385 ms, as the GEMMs are then bound by the stream, of which
+  `x` is 62%, still `f32`. Streamed as `bf16` it would take half: its
+  makers writing it so, the CPU's norms and attention, and the rows of
+  GEMMs whose output only GEMMs take; the cores laying it out as they do
+  its parts.
 - The parts, 42 ms: the split of a chunk, unrolled, is 88 cycles of a
   bound of 64 (its conversions and stores share a slot), and took 3 ms off
   the prompt, half what the counts say: without marks the cores are near
