@@ -28,15 +28,17 @@ pub mod memory {
     pub const TILES: u32 = 0x1800;
     /// A ring of buffers of streamed input, which takes its size from a
     /// boundary of its size.
-    pub const W: [u32; 4] = [0x2000, 0x2400, 0x2800, 0x2C00];
+    pub const W: [u32; 8] = [
+        0x2000, 0x2400, 0x2800, 0x2C00, 0x3000, 0x3400, 0x3800, 0x3C00,
+    ];
     /// Commands of all cores, [`COMMAND_WORDS`](super::COMMAND_WORDS) each.
-    pub const COMMANDS: u32 = 0x3000;
+    pub const COMMANDS: u32 = 0x4000;
     /// Buffers of the values a command takes. Rows of matrix products are
     /// split into `bf16` parts in place from the first, past it if need be.
-    pub const IN: [u32; 2] = [0x3200, 0x5200];
-    pub const Y: u32 = 0x7200;
+    pub const IN: [u32; 2] = [0x4200, 0x6200];
+    pub const Y: u32 = 0x8200;
     /// Scores of attention, whose output goes to `Y`.
-    pub const SCORES: u32 = 0x7A00;
+    pub const SCORES: u32 = 0x8A00;
     /// Scales of 16 blocks of rows of `int8` weights: a chunk.
     pub const SCALES: u32 = 0xFC00;
     pub const END: u32 = 0x1_0000;
