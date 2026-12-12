@@ -409,7 +409,8 @@ impl Backend {
                     for row in 0..rows {
                         for i in 0..half {
                             let angle = (position + row) as f32;
-                            let (cos, sin) = crate::cpu::rotation(angle, i, theta, 2 * half);
+                            let frequency = crate::cpu::frequency(i, theta, 2 * half);
+                            let (cos, sin) = crate::cpu::rotation(angle, frequency);
                             unsafe {
                                 out.add(row * 2 * half + i).write(cos);
                                 out.add(row * 2 * half + half + i).write(sin);
