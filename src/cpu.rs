@@ -123,14 +123,48 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 } else {
                     |x: f32, y: f32| x * y
                 };
-                for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
-                    *o = f(x, y);
+                // `b` repeats over the rows of `a`.
+                for (o_row, a_row) in out.chunks_exact_mut(b.len()).zip(a.chunks_exact(b.len())) {
+                    for ((o, &x), &y) in o_row.iter_mut().zip(a_row).zip(b) {
+                        *o = f(x, y);
+                    }
                 }
             }
             Op::Silu => {
                 for (o, &x) in out.iter_mut().zip(inputs[0].slice::<f32>()) {
                     *o = x / (1.0 + (-x).exp());
                 }
+            }
+            Op::Gelu => {
+                for (o, &x) in out.iter_mut().zip(inputs[0].slice::<f32>()) {
+                    *o = 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2));
+                }
+            }
+            Op::LayerNorm { eps } => {
+                assert!(dtype(1) == DType::F32 && dtype(2) == DType::F32);
+                let x = inputs[0].slice::<f32>();
+                let (w, b) = (inputs[1].slice::<f32>(), inputs[2].slice::<f32>());
+                layer_norm(x, w, b, eps, out);
+            }
+            Op::Im2col { kernel, stride } => {
+                let &[l, c] = shape(0) else { unreachable!() };
+                let x = inputs[0].slice::<f32>();
+                let pad = kernel / 2;
+                for (t, row) in out.chunks_exact_mut(kernel * c).enumerate() {
+                    for (k, window) in row.chunks_exact_mut(c).enumerate() {
+                        match (stride * t + k).checked_sub(pad).filter(|&i| i < l) {
+                            Some(i) => window.copy_from_slice(&x[i * c..][..c]),
+                            None => window.fill(0.0),
+                        }
+                    }
+                }
+            }
+            Op::FullAttention => {
+                let (&[_, hq, d], &[s, hkv, _]) = (shape(0), shape(1)) else {
+                    unreachable!()
+                };
+                let (q, k, v) = (inputs[0].slice(), inputs[1].slice(), inputs[2].slice());
+                attention(q, k, v, [s, hq, hkv, d], None, out);
             }
             Op::RmsNorm { eps } => {
                 let x = inputs[0].slice::<f32>();
@@ -158,7 +192,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 };
                 let (q, k, v) = (inputs[0].slice(), inputs[1].slice(), inputs[2].slice());
                 let pos = inputs[3].slice::<u32>()[0] as usize;
-                attention(q, k, v, [s, hq, hkv, d], pos, out);
+                attention(q, k, v, [s, hq, hkv, d], Some(pos), out);
             }
         }
     }
@@ -233,6 +267,40 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
     });
 }
 
+fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], eps: f32, out: &mut [f32]) {
+    let d = weight.len();
+    for (row, out_row) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+        let mean = row.iter().sum::<f32>() / d as f32;
+        let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
+        let scale = 1.0 / (variance + eps).sqrt();
+        for (((o, &v), &w), &b) in out_row.iter_mut().zip(row).zip(weight).zip(bias) {
+            *o = (v - mean) * scale * w + b;
+        }
+    }
+}
+
+/// The error function, from Numerical Recipes' approximation of `erfc`, of
+/// fractional error below 1.2e-7.
+pub(crate) fn erf(x: f32) -> f32 {
+    let z = (x as f64).abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let c = [
+        -1.26551223,
+        1.00002368,
+        0.37409196,
+        0.09678418,
+        -0.18628806,
+        0.27886807,
+        -1.13520398,
+        1.48851587,
+        -0.82215223,
+        0.17087277,
+    ];
+    let poly = c.iter().rev().fold(0.0, |acc, &c| acc * t + c);
+    let erfc = t * (poly - z * z).exp();
+    (if x >= 0.0 { 1.0 - erfc } else { erfc - 1.0 }) as f32
+}
+
 fn rms_norm<T: Scalar>(x: &[f32], weight: &[T], eps: f32, out: &mut [f32]) {
     let d = weight.len();
     for (row, out_row) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
@@ -275,7 +343,7 @@ fn attention(
     k: &[f32],
     v: &[f32],
     [s, hq, hkv, d]: [usize; 4],
-    pos: usize,
+    pos: Option<usize>,
     out: &mut [f32],
 ) {
     let scale = 1.0 / (d as f32).sqrt();
@@ -285,7 +353,8 @@ fn attention(
         .zip(out.chunks_exact_mut(hq * d))
         .enumerate()
     {
-        let len = pos + t + 1;
+        // Causal from `pos`, or over everything.
+        let len = pos.map_or(s, |pos| pos + t + 1);
         assert!(len <= s, "attention past the end of the cache");
         for h in 0..hq {
             let kv = h / (hq / hkv);

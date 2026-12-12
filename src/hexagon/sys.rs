@@ -29,9 +29,6 @@ const CONTROL_UNSIGNED_MODULE: u32 = 2;
 const HEAP_SYSTEM: c_int = 25;
 /// `RPCMEM_DEFAULT_FLAGS`: cached.
 const RPCMEM_CACHED: u32 = 1;
-/// `FASTRPC_MAP_FD`: a mapping in our process on the DSP, kept until
-/// unmapped, which calls that pass the buffer use.
-const MAP_FD: c_int = 2;
 
 /// Attributes of the DSP, from `enum remote_dsp_attributes`.
 #[derive(Clone, Copy, Debug)]
@@ -77,8 +74,6 @@ struct Library {
     alloc: unsafe extern "C" fn(c_int, u32, c_int) -> *mut c_void,
     free: unsafe extern "C" fn(*mut c_void),
     to_fd: unsafe extern "C" fn(*mut c_void) -> c_int,
-    mmap: unsafe extern "C" fn(c_int, c_int, *mut c_void, c_int, usize, c_int) -> c_int,
-    munmap: unsafe extern "C" fn(c_int, c_int, *mut c_void, usize) -> c_int,
     register: unsafe extern "C" fn(*mut c_void, c_int, c_int),
 }
 
@@ -89,6 +84,10 @@ fn library() -> Option<&'static Library> {
         .get_or_init(|| unsafe {
             let handle = libc::dlopen(c"libcdsprpc.so".as_ptr(), libc::RTLD_NOW);
             if handle.is_null() {
+                let error = libc::dlerror();
+                if !error.is_null() {
+                    log::warn!("Hexagon: {}", CStr::from_ptr(error).to_string_lossy());
+                }
                 return None;
             }
             // A function of the library, as the pointer type it is put in.
@@ -109,8 +108,6 @@ fn library() -> Option<&'static Library> {
                 alloc: function(symbol(c"rpcmem_alloc")?),
                 free: function(symbol(c"rpcmem_free")?),
                 to_fd: function(symbol(c"rpcmem_to_fd")?),
-                mmap: function(symbol(c"fastrpc_mmap")?),
-                munmap: function(symbol(c"fastrpc_munmap")?),
                 register: function(symbol(c"remote_register_buf")?),
             })
         })
@@ -223,12 +220,11 @@ impl Drop for Module {
     }
 }
 
-/// Host memory that the DSP maps too. Its address there is what a module
-/// sees when it is passed as an argument.
+/// Host memory that calls pass by its file, which the DSP maps for the
+/// call, not copied.
 pub(super) struct Shared {
     pub ptr: *mut u8,
     pub size: usize,
-    fd: c_int,
 }
 
 unsafe impl Send for Shared {}
@@ -244,17 +240,10 @@ impl Shared {
             return Err(format!("rpcmem_alloc of {size} bytes failed"));
         }
         let fd = unsafe { (library.to_fd)(ptr) };
-        // Calls pass the buffer by its file, not copied.
         unsafe { (library.register)(ptr, size as c_int, fd) };
-        let status = unsafe { (library.mmap)(CDSP as c_int, fd, ptr, 0, size, MAP_FD) };
-        if status != 0 {
-            unsafe { (library.free)(ptr) };
-            return Err(format!("fastrpc_mmap of {size} bytes: {status:#x}"));
-        }
         Ok(Self {
             ptr: ptr as *mut u8,
             size,
-            fd,
         })
     }
 }
@@ -263,7 +252,6 @@ impl Drop for Shared {
     fn drop(&mut self) {
         let library = library().unwrap();
         unsafe {
-            (library.munmap)(CDSP as c_int, self.fd, self.ptr as *mut c_void, self.size);
             (library.register)(self.ptr as *mut c_void, self.size as c_int, -1);
             (library.free)(self.ptr as *mut c_void);
         }

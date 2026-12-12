@@ -1,0 +1,38 @@
+[package]
+name = "assistant"
+version = "0.1.0"
+edition = "2024"
+description = "Voice questions answered on the NPU: Whisper hears them, Qwen3 answers"
+license = "MIT"
+publish = false
+
+[lib]
+# The Android app is the library; elsewhere, the `app` binary.
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["app"]
+# The app's window and microphone; without them, the command line alone.
+app = ["dep:blade-egui", "dep:blade-graphics", "dep:cpal", "dep:egui", "dep:egui-winit", "dep:winit"]
+
+[[bin]]
+name = "app"
+required-features = ["app"]
+
+[dependencies]
+npu = { path = "../.." }
+log = "0.4"
+serde_json = "1"
+# Blade's main, with its GLES fix for Android (kvark/blade#436).
+blade-egui = { version = "0.9", git = "https://github.com/kvark/blade", rev = "63377ffaf9a199c8f1afad256413f0fb93b19dd3", optional = true }
+blade-graphics = { version = "0.9", git = "https://github.com/kvark/blade", rev = "63377ffaf9a199c8f1afad256413f0fb93b19dd3", optional = true }
+cpal = { version = "0.18", optional = true }
+# The egui of blade-egui.
+egui = { version = "0.34", optional = true, features = ["default_fonts"] }
+egui-winit = { version = "0.34", optional = true, default-features = false, features = ["links"] }
+winit = { version = "0.30", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+winit = { version = "0.30", optional = true, features = ["android-native-activity"] }
+

@@ -288,10 +288,18 @@ pub(super) enum Kernel {
     /// query, scale, (t, head) pairs per worker, bytes per row of k,
     /// (t, head) pairs`.
     Attention,
+    /// `gelu(x)`, of erf: `x, x, out, n, vectors per worker`.
+    Gelu,
+    /// `x [rows, D]` normalized to mean 0 and variance 1, times `weight
+    /// [D]`, plus `bias [D]`: `x, weight, bias, out, rows, D, rows per
+    /// worker, 1 / D, eps`.
+    LayerNorm,
+    /// `x [rows, N] + b [N]`: `x, b, out, rows, N, rows per worker`.
+    AddRows,
 }
 
 impl Kernel {
-    pub const ALL: [Kernel; 13] = [
+    pub const ALL: [Kernel; 16] = [
         Kernel::Add,
         Kernel::Mul,
         Kernel::Silu,
@@ -305,6 +313,9 @@ impl Kernel {
         Kernel::Rope,
         Kernel::MatMulHmx,
         Kernel::Attention,
+        Kernel::Gelu,
+        Kernel::LayerNorm,
+        Kernel::AddRows,
     ];
 
     /// The kernel's code. `lanes` is the address of a vector of the lane
@@ -338,6 +349,9 @@ impl Kernel {
             Self::Rope => rope(a),
             Self::MatMulHmx => super::matmul_hmx::emit(a),
             Self::Attention => attention(a, lanes),
+            Self::Gelu => gelu(a, lanes),
+            Self::LayerNorm => layer_norm(a),
+            Self::AddRows => add_rows(a),
         }
         a.jumpr(LR).end();
     }
@@ -426,6 +440,92 @@ fn silu(a: &mut Asm, lanes: Label) {
         }
         a.vmpy_sf_sf(v(2), v(0), v(4)).end();
         a.vconv_sf_qf(v(2), v(2)).end();
+    });
+}
+
+/// `gelu(x) = x (1 + erf(x / sqrt 2)) / 2`, with `erf(z) = 1 - p(t)
+/// exp(-z^2)` for `z >= 0` and `t = 1 / (1 + 0.3275911 z)`, a polynomial
+/// of Abramowitz and Stegun's (7.1.26), to within 1.5e-7. Then with `h = x
+/// p(t) exp(-z^2) / 2`, of the sign of `x`, `gelu(x)` is `x - h` if `x` is
+/// positive, `h` otherwise.
+fn gelu(a: &mut Asm, lanes: Label) {
+    const K: ExpConstants = ExpConstants { base: 16 };
+    const P: f32 = 0.327_591_1;
+    const A: [f32; 5] = [
+        0.254_829_6,
+        -0.284_496_74,
+        1.421_413_8,
+        -1.453_152,
+        1.061_405_4,
+    ];
+    let (magnitude, two, guess) = (v(29), v(30), v(31));
+    // r19: 1 / sqrt 2; r20: P; r21 to r25: A; r26: 1 / 2; r27: the sign.
+    let coefficient = |i: usize| r(21 + i as u8);
+    map(a, lanes, |a, setup| {
+        if setup {
+            ExpConstants::load(a, K.base, r(28));
+            splat(a, magnitude, 0x7FFF_FFFF, r(28));
+            splat(a, two, TWO, r(28));
+            splat(a, guess, 0x7EF3_11C3, r(28));
+            a.tfrx(r(19), std::f32::consts::FRAC_1_SQRT_2.to_bits())
+                .end();
+            a.tfrx(r(20), P.to_bits()).end();
+            for (i, c) in A.iter().enumerate() {
+                a.tfrx(coefficient(i), c.to_bits()).end();
+            }
+            a.tfrx(r(26), 0.5f32.to_bits()).end();
+            a.tfrx(r(27), 0x8000_0000).end();
+            return;
+        }
+        // v3: z = |x| / sqrt 2.
+        a.vand(v(3), v(0), magnitude).end();
+        a.vsplat(v(4), r(19)).end();
+        a.vmpy_sf_sf(v(3), v(3), v(4)).end();
+        a.vconv_sf_qf(v(3), v(3)).end();
+        // v6: t, the reciprocal of v5 = 1 + P z, by Newton's method.
+        a.vsplat(v(4), r(20)).end();
+        a.vmpy_sf_sf(v(5), v(3), v(4)).end();
+        a.vadd_qf_sf(v(5), v(5), K.one()).end();
+        a.vconv_sf_qf(v(5), v(5)).end();
+        a.vsub_w(v(6), guess, v(5)).end();
+        for _ in 0..3 {
+            a.vmpy_sf_sf(v(7), v(5), v(6)).end();
+            a.vconv_sf_qf(v(7), v(7)).end();
+            a.vsub_sf_sf(v(7), two, v(7)).end();
+            a.vconv_sf_qf(v(7), v(7)).end();
+            a.vmpy_sf_sf(v(6), v(6), v(7)).end();
+            a.vconv_sf_qf(v(6), v(6)).end();
+        }
+        // v8: p(t), by Horner's rule.
+        a.vsplat(v(8), coefficient(4)).end();
+        for i in (0..4).rev() {
+            a.vmpy_sf_sf(v(8), v(8), v(6)).end();
+            a.vsplat(v(9), coefficient(i)).end();
+            a.vadd_qf_sf(v(8), v(8), v(9)).end();
+            a.vconv_sf_qf(v(8), v(8)).end();
+        }
+        a.vmpy_sf_sf(v(8), v(8), v(6)).end();
+        a.vconv_sf_qf(v(8), v(8)).end();
+        // v10: exp(-z^2).
+        a.vmpy_sf_sf(v(10), v(3), v(3)).end();
+        a.vconv_sf_qf(v(10), v(10)).end();
+        a.vsplat(v(15), r(27)).end();
+        a.vxor(v(10), v(10), v(15)).end();
+        exp(a, K, v(10), v(10), [v(11), v(12), v(13), v(14)]);
+        // v8: h; v9: x - h.
+        a.vmpy_sf_sf(v(8), v(8), v(10)).end();
+        a.vconv_sf_qf(v(8), v(8)).end();
+        a.vmpy_sf_sf(v(8), v(8), v(0)).end();
+        a.vconv_sf_qf(v(8), v(8)).end();
+        a.vsplat(v(4), r(26)).end();
+        a.vmpy_sf_sf(v(8), v(8), v(4)).end();
+        a.vconv_sf_qf(v(8), v(8)).end();
+        a.vsub_sf_sf(v(9), v(0), v(8)).end();
+        a.vconv_sf_qf(v(9), v(9)).end();
+        // Positive floats are positive integers, negative ones negative.
+        zero(a, v(15));
+        a.vcmp_gt_w(Q0, v(0), v(15)).end();
+        a.vmux(v(2), Q0, v(9), v(8)).end();
     });
 }
 
@@ -842,6 +942,112 @@ fn rms_norm(a: &mut Asm) {
     });
 }
 
+/// Rows normalized by their mean and variance, each row by one worker in
+/// three passes: the mean, the variance (of differences, in `sf` before
+/// they are squared), the output.
+fn layer_norm(a: &mut Asm) {
+    // r5: x; r6: weight; r7: bias; r8: out; r9: rows; r10: D; r12: rows
+    // per worker; r13: 1 / D; r14: eps.
+    address(a, r(5), 1);
+    address(a, r(6), 2);
+    address(a, r(7), 3);
+    address(a, r(8), 4);
+    field(a, r(9), 5);
+    field(a, r(10), 6);
+    field(a, r(12), 7);
+    field(a, r(13), 8);
+    field(a, r(14), 9);
+    range(a, r(16), r(17), r(9), r(12));
+    a.asli(r(27), r(10), 2).end(); // bytes per row
+    a.mpyi(r(28), r(16), r(27)).end();
+    a.add(r(18), r(5), r(28)).end();
+    a.add(r(19), r(8), r(28)).end();
+    a.lsri(r(15), r(10), 5).end(); // vectors per row
+    a.tfri(r(26), 0).end();
+    repeat(a, r(17), |a| {
+        // v6: the mean.
+        a.tfr(r(20), r(18)).end();
+        zero(a, v(4));
+        hardware_loop(a, r(15), |a| {
+            a.vmemu_pi(v(0), r(20), 1).end();
+            a.vadd_qf_sf(v(4), v(4), v(0));
+        });
+        sum_lanes(a, v(4), v(5), r(28));
+        a.vconv_sf_qf(v(4), v(4)).end();
+        a.vextract(r(21), v(4), r(26)).end();
+        a.sfmpy(r(21), r(21), r(13)).end();
+        a.vsplat(v(6), r(21)).end();
+        // v7: 1 / the standard deviation.
+        a.tfr(r(20), r(18)).end();
+        zero(a, v(4));
+        hardware_loop(a, r(15), |a| {
+            a.vmemu_pi(v(0), r(20), 1).end();
+            a.vsub_sf_sf(v(1), v(0), v(6)).end();
+            a.vconv_sf_qf(v(1), v(1)).end();
+            a.vmpy_sf_sf(v(1), v(1), v(1)).end();
+            a.vadd_qf_qf(v(4), v(4), v(1));
+        });
+        sum_lanes(a, v(4), v(5), r(28));
+        a.vconv_sf_qf(v(4), v(4)).end();
+        a.vextract(r(21), v(4), r(26)).end();
+        a.sfmpy(r(21), r(21), r(13)).end();
+        a.sfadd(r(21), r(21), r(14)).end();
+        rsqrt(a, r(22), r(21), [r(23), r(24), r(25)]);
+        a.vsplat(v(7), r(22)).end();
+        a.tfr(r(20), r(18)).end();
+        a.tfr(r(23), r(6)).end();
+        a.tfr(r(25), r(7)).end();
+        a.tfr(r(24), r(19)).end();
+        hardware_loop(a, r(15), |a| {
+            a.vmemu_pi(v(0), r(20), 1).end();
+            a.vmemu_pi(v(1), r(23), 1).end();
+            a.vmemu_pi(v(3), r(25), 1).end();
+            a.vsub_sf_sf(v(2), v(0), v(6)).end();
+            a.vconv_sf_qf(v(2), v(2)).end();
+            a.vmpy_sf_sf(v(2), v(2), v(7)).end();
+            a.vconv_sf_qf(v(2), v(2)).end();
+            a.vmpy_sf_sf(v(2), v(2), v(1)).end();
+            a.vconv_sf_qf(v(2), v(2)).end();
+            a.vadd_sf_sf(v(2), v(2), v(3)).end();
+            a.vconv_sf_qf(v(2), v(2)).end();
+            a.addi(r(24), r(24), 128).vmemu_st(r(24), 0, v(2));
+        });
+        a.add(r(18), r(18), r(27)).end();
+        a.add(r(19), r(19), r(27)).end();
+    });
+}
+
+/// `b` added to every row of `x`, rows split between the workers.
+fn add_rows(a: &mut Asm) {
+    // r5: x; r6: b; r8: out; r9: rows; r10: N; r12: rows per worker.
+    address(a, r(5), 1);
+    address(a, r(6), 2);
+    address(a, r(8), 3);
+    field(a, r(9), 4);
+    field(a, r(10), 5);
+    field(a, r(12), 6);
+    range(a, r(16), r(17), r(9), r(12));
+    a.asli(r(27), r(10), 2).end(); // bytes per row
+    a.mpyi(r(28), r(16), r(27)).end();
+    a.add(r(18), r(5), r(28)).end();
+    a.add(r(19), r(8), r(28)).end();
+    a.lsri(r(15), r(10), 5).end(); // vectors per row
+    repeat(a, r(17), |a| {
+        a.tfr(r(20), r(18)).end();
+        a.tfr(r(23), r(6)).end();
+        a.tfr(r(24), r(19)).end();
+        hardware_loop(a, r(15), |a| {
+            a.vmemu_pi(v(0), r(20), 1).end();
+            a.vmemu_pi(v(1), r(23), 1).end();
+            a.vadd_sf_sf(v(2), v(0), v(1)).end();
+            a.vconv_sf_qf(v(2), v(2)).end();
+            a.addi(r(24), r(24), 128).vmemu_st(r(24), 0, v(2));
+        });
+        a.add(r(18), r(18), r(27)).end();
+        a.add(r(19), r(19), r(27)).end();
+    });
+}
+
 /// `x1 cos - x2 sin` and `x2 cos + x1 sin`, for the halves `x1` and `x2`
 /// of every head. Worker 0 does it all.
 fn rope(a: &mut Asm) {
@@ -898,11 +1104,12 @@ fn rope(a: &mut Asm) {
 
 /// For every (t, head) pair of this worker: the scores of the rows it sees,
 /// 32 at a time by a [`Tree`], those past the end masked; their softmax,
-/// in the scratch memory; and the sum of the rows of `v` they weigh.
+/// in the scratch memory; and the sum of the rows of `v` they weigh. Query
+/// `t` sees rows to `rows + t`, or to `rows` if attention is full.
 fn attention(a: &mut Asm, lanes: Label) {
     // r5: q; r6: k; r8: v; r9: out; r10: D; r11: Hq; r12: heads per group;
-    // r13: rows seen at t = 0; r14: scale; r15: pairs per worker; r27:
-    // bytes per row of k and v.
+    // r13: rows seen at t = 0; r14: scale, then 1 if causal; r15: pairs per
+    // worker; r27: bytes per row of k and v.
     address(a, r(5), 1);
     address(a, r(6), 2);
     address(a, r(8), 3);
@@ -922,6 +1129,7 @@ fn attention(a: &mut Asm, lanes: Label) {
     a.vmem(v(5), r(28), 0).end();
     splat(a, v(29), LOWEST, r(28));
     a.vsplat(v(30), r(14)).end();
+    field(a, r(14), 13);
     // This worker's pairs, from the first: r16: pair; r17: how many.
     // T is the number of pairs over Hq: the range gives the count.
     let pairs = r(28);
@@ -960,7 +1168,8 @@ fn attention(a: &mut Asm, lanes: Label) {
         a.bind(group_done);
         // r21: rows seen; r22: groups of 32 of them; r23: q of the pair;
         // r24: k of the kv head.
-        a.add(r(21), r(13), r(18)).end();
+        a.mpyi(r(21), r(18), r(14)).end();
+        a.add(r(21), r(21), r(13)).end();
         a.addi(r(22), r(21), 31).end();
         a.lsri(r(22), r(22), 5).end();
         a.mpyi(r(23), r(16), r(26)).end();

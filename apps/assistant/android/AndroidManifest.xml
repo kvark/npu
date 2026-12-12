@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.npu.assistant"
+    android:versionCode="1"
+    android:versionName="0.1">
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- The app is the Rust library, run by the system's NativeActivity.
+         Vendor libraries, as libcdsprpc.so for the DSP, are open to apps
+         of target SDK 30 and below; past it, only through
+         uses-native-library, which apps without code do not get. -->
+    <application
+        android:label="NPU Assistant"
+        android:hasCode="false"
+        android:extractNativeLibs="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|density|uiMode"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="assistant" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

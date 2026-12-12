@@ -252,6 +252,12 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
 }
 
 impl Backend {
+    /// Parameters the device keeps elsewhere, which need no space in the
+    /// pool: none.
+    pub(crate) fn unstored(_graph: &Graph) -> Vec<NodeId> {
+        Vec::new()
+    }
+
     /// Sets up the NPU for a graph whose values are at `offsets` in a pool
     /// of `pool_size` bytes, or `None` if there is no NPU.
     pub(crate) fn new(

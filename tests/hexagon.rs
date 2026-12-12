@@ -158,6 +158,55 @@ fn silu_ranges() {
     }
 }
 
+/// GELU over a wide range, value by value: within 1e-6 of erf's, where the
+/// CPU computes it in `f64`.
+#[test]
+fn gelu_ranges() {
+    let count = 4096;
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, count]));
+    let y = g.gelu(x);
+    g.set_outputs(&[y]);
+    let Some(mut dsp) = on_dsp(g.clone()) else {
+        return;
+    };
+    assert_eq!(dsp.cpu_nodes(), 0);
+    let mut cpu = Session::new_cpu(g);
+    for amplitude in [1e-3, 1.0, 5.0, 30.0, 200.0] {
+        let x: Vec<f32> = (0..count)
+            .map(|i| amplitude * (2.0 * i as f32 / count as f32 - 1.0))
+            .collect();
+        dsp.set("x", &x);
+        cpu.set("x", &x);
+        dsp.run();
+        cpu.run();
+        for (i, (a, b)) in dsp
+            .output::<f32>(0)
+            .iter()
+            .zip(cpu.output::<f32>(0))
+            .enumerate()
+        {
+            let error = (a - b).abs() / x[i].abs().max(1e-3);
+            assert!(error <= 1e-6, "gelu({}) = {a}, not {b}", x[i]);
+        }
+    }
+}
+
+/// A bias for every row, and layer norms, as in Whisper.
+#[test]
+fn biases_and_layer_norms() {
+    for (rows, length) in [(1, 384), (3, 1536), (750, 384), (5, 32)] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[rows, length]));
+        let b = g.parameter("b", TensorType::f32(&[length]));
+        let w = g.parameter("w", TensorType::f32(&[length]));
+        let biased = g.add_bias(x, b);
+        let y = g.layer_norm(biased, w, b, 1e-5);
+        g.set_outputs(&[biased, y]);
+        compare(g, 0, 1e-5);
+    }
+}
+
 #[test]
 fn rms_norm() {
     for dtype in [DType::F32, DType::BF16] {
@@ -287,6 +336,21 @@ fn attention() {
     }
 }
 
+/// Attention over all rows, as in Whisper's encoder and its decoder's
+/// attention to it.
+#[test]
+fn full_attention() {
+    for (tokens, rows, heads, dim) in [(1, 64, 6, 64), (32, 96, 4, 32), (3, 32, 2, 128)] {
+        let mut g = Graph::new();
+        let q = g.input("q", TensorType::f32(&[tokens, heads, dim]));
+        let k = g.input("k", TensorType::f32(&[rows, heads, dim]));
+        let v = g.input("v", TensorType::f32(&[rows, heads, dim]));
+        let a = g.full_attention(q, k, v);
+        g.set_outputs(&[a]);
+        compare(g, 0, 1e-5);
+    }
+}
+
 /// A layer of a Llama model, as in SmolLM2: one segment after the lookup.
 #[test]
 fn layer() {
@@ -337,6 +401,65 @@ fn layer() {
         let x = g.add(x, down);
         g.set_outputs(&[x]);
         compare_at(g, 1, 1e-4, &[0, 1, 5, 20]);
+    }
+}
+
+/// A layer of Qwen3: heads of 128 normalized per head, the prompt's 32
+/// tokens on HMX.
+#[test]
+fn qwen_layer() {
+    for (tokens, dtype) in [(32, DType::BF16), (1, DType::BF16), (32, DType::Q8)] {
+        let (hidden, heads, kv_heads, dim, intermediate) = (1024, 16, 8, 128, 3072);
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[tokens, hidden]));
+        let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+        let weight = |g: &mut Graph, name: &str, rows: usize, columns: usize| {
+            g.parameter(name, TensorType::new(&[rows, columns], dtype))
+        };
+        let vector = |g: &mut Graph, name: &str, n: usize| {
+            g.parameter(name, TensorType::new(&[n], DType::BF16))
+        };
+        let norm = vector(&mut g, "norm1", hidden);
+        let h = g.rms_norm(x, norm, 1e-6);
+        let wq = weight(&mut g, "q", heads * dim, hidden);
+        let wk = weight(&mut g, "k", kv_heads * dim, hidden);
+        let wv = weight(&mut g, "v", kv_heads * dim, hidden);
+        let q = g.matmul_bt(h, wq);
+        let k = g.matmul_bt(h, wk);
+        let v = g.matmul_bt(h, wv);
+        let q = g.reshape(q, &[tokens, heads, dim]);
+        let k = g.reshape(k, &[tokens, kv_heads, dim]);
+        let v = g.reshape(v, &[tokens, kv_heads, dim]);
+        let qn = vector(&mut g, "q_norm", dim);
+        let kn = vector(&mut g, "k_norm", dim);
+        let q = g.rms_norm(q, qn, 1e-6);
+        let k = g.rms_norm(k, kn, 1e-6);
+        let q = g.rope(q, pos, 1e6);
+        let k = g.rope(k, pos, 1e6);
+        let cache = TensorType::f32(&[128, kv_heads, dim]);
+        let k_cache = g.state("k_cache", cache.clone());
+        let v_cache = g.state("v_cache", cache);
+        let k = g.write(k_cache, k, pos);
+        let v = g.write(v_cache, v, pos);
+        let a = g.attention(q, k, v, pos);
+        let a = g.reshape(a, &[tokens, heads * dim]);
+        let wo = weight(&mut g, "o", hidden, heads * dim);
+        let o = g.matmul_bt(a, wo);
+        let x = g.add(x, o);
+        let norm = vector(&mut g, "norm2", hidden);
+        let h = g.rms_norm(x, norm, 1e-6);
+        let gate = weight(&mut g, "gate", intermediate, hidden);
+        let up = weight(&mut g, "up", intermediate, hidden);
+        let gate = g.matmul_bt(h, gate);
+        let up = g.matmul_bt(h, up);
+        let gate = g.silu(gate);
+        let h = g.mul(gate, up);
+        let down = weight(&mut g, "down", hidden, intermediate);
+        let down = g.matmul_bt(h, down);
+        let x = g.add(x, down);
+        g.set_outputs(&[x, k]);
+        eprintln!("{tokens} tokens of {dtype:?}");
+        compare_at(g, 0, 1e-4, &[0, 32, 64]);
     }
 }
 

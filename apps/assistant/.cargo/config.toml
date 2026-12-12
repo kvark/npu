@@ -1,0 +1,5 @@
+# Blade draws the app with GLES on Android: GLES reaches phones whose Vulkan
+# lacks dynamic rendering, which Blade needs to draw, such as Adreno 6xx.
+# Elsewhere it draws with Vulkan, or with Metal on Apple's systems.
+[target.'cfg(target_os = "android")']
+rustflags = ["--cfg", "gles"]

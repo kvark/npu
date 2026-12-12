@@ -117,7 +117,10 @@ fn supported(graph: &Graph, id: NodeId, absorbed: &[bool]) -> bool {
         Op::MatMul { .. } => value(i[0]) && (parameter(i[1]) || value(i[1]) && fits(graph, id)),
         Op::Add | Op::Mul => {
             let operand = |id| value(id) || parameter(id);
-            operand(i[0]) && operand(i[1]) && (value(i[0]) || value(i[1]))
+            operand(i[0])
+                && operand(i[1])
+                && (value(i[0]) || value(i[1]))
+                && shape(i[0]) == shape(i[1])
         }
         Op::Silu => value(i[0]),
         Op::RmsNorm { .. } => value(i[0]) && parameter(i[1]),
@@ -303,6 +306,12 @@ fn store(text: &str, weights: &[u8]) -> PathBuf {
 }
 
 impl Backend {
+    /// Parameters the device keeps elsewhere, which need no space in the
+    /// pool: none.
+    pub(crate) fn unstored(_graph: &Graph) -> Vec<NodeId> {
+        Vec::new()
+    }
+
     /// Plans a graph whose values are at `offsets` in a pool of `pool_size`
     /// bytes, or `None` if there is no Neural Engine or nothing for it.
     pub(crate) fn new(

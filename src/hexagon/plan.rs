@@ -117,6 +117,30 @@ fn on_hmx(graph: &Graph, id: NodeId, vtcm: Option<usize>, workers: usize) -> boo
         && matmul_hmx::layout(m, k).1 <= vtcm
 }
 
+/// Parameters that only matrix products on HMX read, from packed copies.
+pub(super) fn hmx_only(graph: &Graph, vtcm: Option<usize>, workers: usize) -> Vec<NodeId> {
+    let mut users = vec![Vec::new(); graph.nodes().len()];
+    for (id, node) in graph.nodes().iter().enumerate() {
+        for &input in &node.inputs {
+            users[input as usize].push(id as NodeId);
+        }
+    }
+    (0..graph.nodes().len() as NodeId)
+        .filter(|&id| {
+            let node = graph.node(id);
+            let users = &users[id as usize];
+            matches!(node.op, Op::Parameter { .. })
+                && !users.is_empty()
+                && !graph.outputs().contains(&id)
+                && users.iter().all(|&user| {
+                    graph.node(user).inputs[1] == id
+                        && graph.node(user).inputs[0] != id
+                        && on_hmx(graph, user, vtcm, workers)
+                })
+        })
+        .collect()
+}
+
 /// Whether the DSP computes a node.
 fn supported(graph: &Graph, id: NodeId) -> bool {
     let node = graph.node(id);
@@ -138,7 +162,17 @@ fn supported(graph: &Graph, id: NodeId) -> bool {
                 _ => false,
             }
         }
-        Op::Add | Op::Mul | Op::Silu => true,
+        Op::Add | Op::Mul if shape(i[0]) == shape(i[1]) => true,
+        // A bias, added to every row.
+        Op::Add => {
+            let n = *shape(id).last().unwrap();
+            shape(i[1]) == [n] && n % 32 == 0 && dtype(i[1]) == DType::F32
+        }
+        Op::Silu | Op::Gelu => true,
+        Op::LayerNorm { .. } => {
+            let d = *shape(id).last().unwrap();
+            d % 32 == 0 && dtype(i[1]) == DType::F32 && dtype(i[2]) == DType::F32
+        }
         Op::RmsNorm { .. } => {
             let d = *shape(id).last().unwrap();
             let weight = graph.node(root(graph, i[1]));
@@ -151,7 +185,7 @@ fn supported(graph: &Graph, id: NodeId) -> bool {
         }
         Op::Rope { .. } => shape(id)[2] % 64 == 0,
         Op::Write => dtype(i[0]) == DType::F32,
-        Op::Attention => {
+        Op::Attention | Op::FullAttention => {
             let (&[_, _, d], &[s, _, _]) = (shape(i[0]), shape(i[1])) else {
                 return false;
             };
@@ -245,14 +279,48 @@ impl Plan {
         let segment = self.segments.len() - 1;
         let index = self.segments[segment].commands.len();
         let mut words: Vec<u32> = match node.op {
-            Op::Add | Op::Mul | Op::Silu => {
+            Op::Add if shape(i[0]) != shape(i[1]) => {
+                let n = *node.ty.shape.last().unwrap();
+                let rows = node.ty.num_elements() / n;
+                vec![
+                    Kernel::AddRows as u32,
+                    at(i[0]),
+                    at(i[1]),
+                    at(id),
+                    rows as u32,
+                    n as u32,
+                    per(rows, workers),
+                ]
+            }
+            Op::LayerNorm { eps } => {
+                let d = *node.ty.shape.last().unwrap();
+                let rows = node.ty.num_elements() / d;
+                vec![
+                    Kernel::LayerNorm as u32,
+                    at(i[0]),
+                    at(i[1]),
+                    at(i[2]),
+                    at(id),
+                    rows as u32,
+                    d as u32,
+                    per(rows, workers),
+                    bits(1.0 / d as f32),
+                    bits(eps),
+                ]
+            }
+            Op::Add | Op::Mul | Op::Silu | Op::Gelu => {
                 let kernel = match node.op {
                     Op::Add => Kernel::Add,
                     Op::Mul => Kernel::Mul,
-                    _ => Kernel::Silu,
+                    Op::Silu => Kernel::Silu,
+                    _ => Kernel::Gelu,
                 };
                 let n = node.ty.num_elements();
-                let b = if node.op == Op::Silu { i[0] } else { i[1] };
+                let b = if matches!(node.op, Op::Silu | Op::Gelu) {
+                    i[0]
+                } else {
+                    i[1]
+                };
                 vec![
                     kernel as u32,
                     at(i[0]),
@@ -406,19 +474,22 @@ impl Plan {
                 let words = [at(i[0]), table as u32, at(id), t as u32, h as u32];
                 [&[Kernel::Rope as u32][..], &words, &[d as u32 / 2]].concat()
             }
-            Op::Attention => {
+            Op::Attention | Op::FullAttention => {
                 let (&[t, hq, d], &[s, hkv, _]) = (&shape(i[0])[..], &shape(i[1])[..]) else {
                     unreachable!()
                 };
                 self.scratch_size = self.scratch_size.max(s * 4);
-                self.segments[segment].patches.push(Patch::Word {
-                    command: index,
-                    word: 8,
-                    position: offsets[i[3] as usize],
-                    base: 1,
-                    scale: 1,
-                    limit: (s - t) as u32,
-                });
+                let causal = node.op == Op::Attention;
+                if causal {
+                    self.segments[segment].patches.push(Patch::Word {
+                        command: index,
+                        word: 8,
+                        position: offsets[i[3] as usize],
+                        base: 1,
+                        scale: 1,
+                        limit: (s - t) as u32,
+                    });
+                }
                 vec![
                     Kernel::Attention as u32,
                     at(i[0]),
@@ -428,11 +499,13 @@ impl Plan {
                     d as u32,
                     hq as u32,
                     (hq / hkv) as u32,
-                    0,
+                    // Rows seen at t = 0: patched for each run if causal.
+                    if causal { 0 } else { s as u32 },
                     bits(1.0 / (d as f32).sqrt()),
                     per(t * hq, workers),
                     (hkv * d * 4) as u32,
                     (t * hq) as u32,
+                    causal as u32,
                 ]
             }
             _ => unreachable!(),

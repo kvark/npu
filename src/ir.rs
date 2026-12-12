@@ -119,44 +119,47 @@ impl fmt::Display for TensorType {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     /// Data provided for every run.
-    Input {
-        name: String,
-    },
+    Input { name: String },
     /// Weights, bound once.
-    Parameter {
-        name: String,
-    },
+    Parameter { name: String },
     /// Persistent, zero-initialized tensor that keeps its value between runs.
-    State {
-        name: String,
-    },
+    State { name: String },
     /// Same data, different shape.
     Reshape,
     /// Rows of `table [V, D]` at `ids [N]`, giving `[N, D]`.
     Gather,
     /// `a [M, K]` times `b [K, N]`, or `b [N, K]` transposed.
-    MatMul {
-        transpose_b: bool,
-    },
+    MatMul { transpose_b: bool },
+    /// `a + b`, where `b` has the shape of `a` or of its last dimensions,
+    /// repeated: a bias.
     Add,
+    /// `a * b`, shaped as for [`Op::Add`].
     Mul,
     /// `x * sigmoid(x)`.
     Silu,
+    /// `x * Φ(x)`, of the normal distribution's `Φ`, by `erf`.
+    Gelu,
     /// `x [.., D]` normalized by its root mean square, scaled by `weight [D]`.
-    RmsNorm {
-        eps: f32,
-    },
+    RmsNorm { eps: f32 },
+    /// `x [.., D]` less its mean, divided by its standard deviation, scaled
+    /// by `weight [D]` and offset by `bias [D]`.
+    LayerNorm { eps: f32 },
+    /// Windows of `x [L, C]` for a convolution along `L`: row `t` of the
+    /// result `[L', kernel C]` holds rows `stride t - kernel / 2 ..` of `x`,
+    /// zeros past its ends, one after another. A convolution is then a
+    /// matrix product, by weights `[C', kernel, C]`.
+    Im2col { kernel: usize, stride: usize },
     /// Rotary position embedding of `x [T, H, D]` in the "rotate half" form,
     /// for positions `pos[0] + t`.
-    Rope {
-        theta: f32,
-    },
+    Rope { theta: f32 },
     /// Stores `value [T, ..]` into rows `pos[0]..` of `state [S, ..]`.
     /// The result is the updated state.
     Write,
     /// Causal attention of `q [T, Hq, D]` over `k, v [S, Hkv, D]`: query `t`
     /// sees rows `0..=pos[0] + t`. Heads are grouped when `Hkv < Hq`.
     Attention,
+    /// Attention of `q [T, Hq, D]` over all rows of `k, v [S, Hkv, D]`.
+    FullAttention,
 }
 
 impl Op {
@@ -298,6 +301,52 @@ impl Graph {
         assert_eq!(self.shape(a), self.shape(b), "{op:?} shapes differ");
         let ty = TensorType::f32(self.shape(a));
         self.add_node(op, &[a, b], ty)
+    }
+
+    /// `a + b`, where `b [..]` is repeated over the leading dimensions of
+    /// `a`: a bias.
+    #[track_caller]
+    pub fn add_bias(&mut self, a: NodeId, b: NodeId) -> NodeId {
+        let (sa, sb) = (self.shape(a), self.shape(b));
+        assert!(sa.ends_with(sb), "bias {sb:?} of {sa:?}");
+        let ty = TensorType::f32(sa);
+        self.add_node(Op::Add, &[a, b], ty)
+    }
+
+    pub fn gelu(&mut self, x: NodeId) -> NodeId {
+        let ty = TensorType::f32(self.shape(x));
+        self.add_node(Op::Gelu, &[x], ty)
+    }
+
+    #[track_caller]
+    pub fn layer_norm(&mut self, x: NodeId, weight: NodeId, bias: NodeId, eps: f32) -> NodeId {
+        assert_eq!(self.shape(x).last(), self.shape(weight).last());
+        assert_eq!(self.shape(weight), self.shape(bias));
+        let ty = TensorType::f32(self.shape(x));
+        self.add_node(Op::LayerNorm { eps }, &[x, weight, bias], ty)
+    }
+
+    /// See [`Op::Im2col`].
+    #[track_caller]
+    pub fn im2col(&mut self, x: NodeId, kernel: usize, stride: usize) -> NodeId {
+        let &[l, c] = self.shape(x) else {
+            panic!("im2col input must be [L, C]")
+        };
+        let rows = (l + 2 * (kernel / 2) - kernel) / stride + 1;
+        let ty = TensorType::f32(&[rows, kernel * c]);
+        self.add_node(Op::Im2col { kernel, stride }, &[x], ty)
+    }
+
+    /// See [`Op::FullAttention`].
+    #[track_caller]
+    pub fn full_attention(&mut self, q: NodeId, k: NodeId, v: NodeId) -> NodeId {
+        let (&[_, hq, d], &[_, hkv, dk]) = (self.shape(q), self.shape(k)) else {
+            panic!("attention q must be [T, Hq, D] and k [S, Hkv, D]")
+        };
+        assert_eq!(self.shape(k), self.shape(v));
+        assert!(d == dk && hq % hkv == 0, "attention head shapes mismatch");
+        let ty = TensorType::f32(self.shape(q));
+        self.add_node(Op::FullAttention, &[q, k, v], ty)
     }
 
     pub fn add(&mut self, a: NodeId, b: NodeId) -> NodeId {
