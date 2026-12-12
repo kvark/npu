@@ -692,27 +692,57 @@ pub(crate) fn rotation(position: f32, frequency: f32) -> (f32, f32) {
     (cos, sin)
 }
 
-/// Angles cost tens of multiply-adds.
 fn rope_work(rows: usize, heads: usize, dim: usize) -> usize {
-    rows * (heads * dim + dim / 2 * 32)
+    rows * heads * dim
+}
+
+/// Rotations of `rows` from position `pos`, each row's cosines then sines,
+/// kept for the next rope at the same positions: of `q` and `k`, in every
+/// layer.
+fn rotations(pos: u32, rows: usize, theta: f32, dim: usize) -> std::sync::Arc<[f32]> {
+    type Table = ((u32, usize, u32, usize), std::sync::Arc<[f32]>);
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Table>> = const { std::cell::RefCell::new(None) };
+    }
+    let key = (pos, rows, theta.to_bits(), dim);
+    LAST.with_borrow_mut(|last| match last {
+        Some((k, table)) if *k == key => table.clone(),
+        _ => {
+            let half = dim / 2;
+            let frequencies: Vec<f32> = (0..half).map(|i| frequency(i, theta, dim)).collect();
+            let table: std::sync::Arc<[_]> = (0..rows)
+                .flat_map(|t| {
+                    let position = (pos as usize + t) as f32;
+                    let (cos, sin): (Vec<_>, Vec<_>) =
+                        frequencies.iter().map(|&f| rotation(position, f)).unzip();
+                    [cos, sin].concat()
+                })
+                .collect();
+            *last = Some((key, table.clone()));
+            table
+        }
+    })
 }
 
 fn rope(x: &[f32], pos: u32, theta: f32, [heads, dim]: [usize; 2], out: &mut [f32]) {
-    let half = dim / 2;
-    let frequencies: Vec<f32> = (0..half).map(|i| frequency(i, theta, dim)).collect();
-    let work = rope_work(out.len() / (heads * dim), heads, dim);
-    parallel(out, heads * dim, work, |t, out_row| {
-        let row = &x[t * heads * dim..][..heads * dim];
-        let position = (pos as usize + t) as f32;
-        for (i, &frequency) in frequencies.iter().enumerate() {
-            let (cos, sin) = rotation(position, frequency);
-            for h in 0..heads {
-                let (x1, x2) = (row[h * dim + i], row[h * dim + half + i]);
-                out_row[h * dim + i] = x1 * cos - x2 * sin;
-                out_row[h * dim + half + i] = x2 * cos + x1 * sin;
+    let (half, rows) = (dim / 2, out.len() / (heads * dim));
+    let table = rotations(pos, rows, theta, dim);
+    parallel(
+        out,
+        heads * dim,
+        rope_work(rows, heads, dim),
+        |t, out_row| {
+            let (cos, sin) = table[t * dim..][..dim].split_at(half);
+            let heads = x[t * heads * dim..][..heads * dim].chunks_exact(dim);
+            for (head, out) in heads.zip(out_row.chunks_exact_mut(dim)) {
+                let ((x1, x2), (o1, o2)) = (head.split_at(half), out.split_at_mut(half));
+                for i in 0..half {
+                    o1[i] = x1[i] * cos[i] - x2[i] * sin[i];
+                    o2[i] = x2[i] * cos[i] + x1[i] * sin[i];
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 fn attention(
