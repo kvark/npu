@@ -111,7 +111,8 @@ entitlements. A run of operations becomes one program in MIL text, with the
 parameters it reads as constants; programs are compiled at the first run,
 once parameters are bound. The daemon keeps compiled programs, so the next
 session with the same weights starts in a fraction of a second instead of
-seconds. Their sources stay in `$TMPDIR/npu-ane`.
+seconds. Their sources stay in `SessionDesc::programs`: by default, in the
+user's temporary directory.
 
 The Neural Engine computes in `fp16`, so results follow the CPU's to about
 1e-3 of their scale. Weights become `fp16`: `bf16` ones exactly unless out of

@@ -6,8 +6,9 @@
 //! autorelease pool of its own.
 
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
-    path::Path,
+    ffi::{CStr, CString, OsStr, c_char, c_void},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
     ptr,
     sync::OnceLock,
 };
@@ -59,6 +60,23 @@ macro_rules! send {
 
 /// `QOS_CLASS_USER_INITIATED`.
 const QOS: u32 = 0x19;
+
+/// The user's temporary directory, as the system gives it.
+pub(crate) fn temporary() -> PathBuf {
+    let mut buffer = [0u8; 1024];
+    let length = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr() as *mut c_char,
+            buffer.len(),
+        )
+    };
+    assert!(
+        length > 1 && length <= buffer.len(),
+        "No temporary directory"
+    );
+    PathBuf::from(OsStr::from_bytes(&buffer[..length - 1]))
+}
 
 /// Loads the framework, once. Whether it is there, with a Neural Engine.
 pub(super) fn available() -> bool {

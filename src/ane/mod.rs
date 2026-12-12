@@ -20,7 +20,7 @@ use std::{
     collections::HashSet,
     hash::{Hash as _, Hasher as _},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use crate::{
@@ -29,6 +29,7 @@ use crate::{
     session::Step,
 };
 use lower::{MASKED, MAX_WIDTH, Segment, Source, root, split};
+pub(crate) use sys::temporary;
 use sys::{Layout, Model, Request, Surface};
 
 /// Values are aligned to cache lines, as in the session's own pool.
@@ -64,6 +65,8 @@ pub(crate) struct Backend {
     constants: HashSet<NodeId>,
     /// Programs of the segments, if compiled with the current parameters.
     compiled: Vec<Compiled>,
+    /// Where programs are kept.
+    programs: PathBuf,
 }
 
 /// The Neural Engine that sessions run on.
@@ -286,12 +289,12 @@ fn download(surface: &Surface, layout: &Layout, data: &mut [f32], columns: &Rang
 }
 
 /// Writes a program where the daemon reads it, unless it is there: a
-/// directory named by the content, with the program and its weights.
-fn store(text: &str, weights: &[u8]) -> PathBuf {
+/// directory of `base` named by the content, with the program and its
+/// weights.
+fn store(base: &Path, text: &str, weights: &[u8]) -> PathBuf {
     let mut hasher = std::hash::DefaultHasher::new();
     text.hash(&mut hasher);
     weights.hash(&mut hasher);
-    let base = std::env::temp_dir().join("npu-ane");
     let dir = base.join(format!("{:016x}", hasher.finish()));
     if dir.join("model.mil").exists() {
         return dir;
@@ -321,6 +324,7 @@ impl Backend {
         graph: &Graph,
         offsets: &[usize],
         pool_size: usize,
+        desc: &crate::SessionDesc,
     ) -> Option<(Self, Vec<Step>)> {
         if !sys::available() {
             log::info!("No Neural Engine");
@@ -367,6 +371,7 @@ impl Backend {
             states,
             constants,
             compiled: Vec::new(),
+            programs: desc.programs.clone(),
         };
         Some((backend, plan))
     }
@@ -449,7 +454,7 @@ impl Backend {
         for (index, segment) in self.segments.iter().enumerate() {
             let parameter = |id| self.parameter(graph, offsets, id);
             let program = lower::lower(graph, segment, &parameter);
-            let dir = store(&program.text, &program.weights);
+            let dir = store(&self.programs, &program.text, &program.weights);
             let model = Model::load(&dir)
                 .unwrap_or_else(|e| panic!("Neural Engine program {}: {e}", dir.display()));
             // Inputs in the order of the model: states read their copies.
