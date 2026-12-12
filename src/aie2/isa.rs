@@ -311,6 +311,15 @@ pub fn mov(d: Reg, s: Reg) -> Inst {
     let inst = Inst::new(Slot::Mv, bits).def(d, 1).uses(&[s], 1);
     inst.port(write_port(d, false), 0, 1).port(port::P_RM, 0, 1)
 }
+/// The 64-bit cycle counter of the tile, into `R(n + 1)` and `R(n)` for an
+/// even `n` from 16. It keeps its place among memory accesses and locks.
+pub fn mov_cycles(d: Reg) -> Inst {
+    let R(n) = d else { panic!("{d:?} for cycles") };
+    assert!(n >= 16 && n.is_multiple_of(2), "R({n}) for cycles");
+    let bits = field((n as i64 - 16) / 2, 3, 15) | 0x132;
+    let inst = Inst::new(Slot::Mv, bits).def(d, 1).def(R(n + 1), 1);
+    inst.port(write_port(d, false), 0, 1).kind(Kind::Lock)
+}
 
 // Scalar memory. Offsets are in bytes.
 
@@ -621,6 +630,10 @@ pub fn done() -> Inst {
 pub fn jump(target: super::Label) -> Inst {
     Inst::new(Slot::Lng, 0b10).kind(Kind::Jump(Some(target)))
 }
+/// Calls the routine at `target`, which [`ret`] leaves.
+pub fn call_label(target: super::Label) -> Inst {
+    Inst::new(Slot::Lng, 0b100).kind(Kind::Jump(Some(target)))
+}
 /// Calls the routine at the address in `target`, which [`ret`] leaves.
 /// Calls don't nest.
 pub fn call(target: Reg) -> Inst {
@@ -734,5 +747,9 @@ mod tests {
             [0x79, 0x00, 0x40, 0x1c]
         );
         assert_eq!(sized(&[vmov_x(X(0), Bm(3))], 4), [0xd9, 0x86, 0x01, 0x18]);
+        assert_eq!(sized(&[mov_cycles(R(24))], 4), [0x59, 0x26, 0x40, 0x18]);
+        let mut call = call_label(crate::aie2::Assembler::default().label());
+        call.bits = set_target(call.bits, 0x1230);
+        assert_eq!(sized(&[call], 6), [0x15, 0x01, 0x00, 0x18, 0x09, 0x00]);
     }
 }

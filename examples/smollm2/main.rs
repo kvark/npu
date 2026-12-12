@@ -11,7 +11,7 @@ mod tokenizer;
 
 use std::{io::Write as _, path::Path, time::Instant};
 
-use npu::{Bf16, DType, Graph, Op, Session, TensorType, Unary};
+use npu::{Bf16, DType, Graph, Op, Session, SessionDesc, TensorType, Unary};
 use serde_json::Value;
 
 /// Longest sequence the KV cache holds.
@@ -121,13 +121,30 @@ fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
 
 /// A session of `graph` with the model's weights, on the CPU or wherever it
 /// runs best.
-fn session(graph: Graph, cpu: bool, weights: &Path) -> Session {
-    let mut session = match cpu {
-        true => Session::new_cpu(graph),
-        false => Session::new(graph),
-    };
+fn session(graph: Graph, desc: &SessionDesc, weights: &Path) -> Session {
+    let mut session = Session::with_desc(graph, desc);
     load_weights(&mut session, weights);
     session
+}
+
+/// Cycles of the NPU's cores in each phase since `before`, if they counted
+/// them: millions, the mean over cores and the most.
+fn report(what: &str, session: &Session, before: &[(String, Vec<u64>)]) {
+    let after = session.timing();
+    if after.is_empty() {
+        return;
+    }
+    eprintln!("{what}: Mcycles of the NPU's cores, mean and most");
+    for ((name, cycles), (_, earlier)) in after.iter().zip(before) {
+        let deltas: Vec<f64> = (cycles.iter().zip(earlier))
+            .map(|(c, e)| (c - e) as f64 * 1e-6)
+            .collect();
+        let mean = deltas.iter().sum::<f64>() / deltas.len() as f64;
+        let most = deltas.iter().cloned().fold(0.0, f64::max);
+        if most > 0.0 {
+            eprintln!("  {name:20} {mean:8.3} {most:8.3}");
+        }
+    }
 }
 
 fn argmax(logits: &[f32]) -> u32 {
@@ -171,9 +188,14 @@ fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| all.iter().any(|a| a == name);
     let (cpu, int8) = (flag("--cpu"), flag("--int8"));
+    let desc = SessionDesc {
+        npu: !cpu,
+        timing: flag("--timing"),
+        ..SessionDesc::default()
+    };
     let mut args = all.iter().filter(|a| !a.starts_with("--")).cloned();
     let Some(dir) = args.next() else {
-        eprintln!("Usage: smollm2 [--cpu] [--int8] <model-dir> [prompt] [max-tokens]");
+        eprintln!("Usage: smollm2 [--cpu] [--int8] [--timing] <model-dir> [prompt] [max-tokens]");
         std::process::exit(2);
     };
     let dir = Path::new(&dir);
@@ -191,25 +213,28 @@ fn main() {
 
     // The prompt in one run, then a token at a time, with the caches it
     // filled. Sessions take the whole NPU, one at a time.
-    let mut prefill = session(build(&config, prompt_ids.len(), matrices), cpu, &weights);
+    let mut prefill = session(build(&config, prompt_ids.len(), matrices), &desc, &weights);
     describe(&prefill);
     let start = Instant::now();
     prefill.set("tokens", prompt_ids);
     prefill.set("pos", &[0u32]);
+    let before = prefill.timing();
     prefill.run();
     let prompt_time = start.elapsed();
+    report("Prompt", &prefill, &before);
     let mut token = argmax(prefill.output(0));
     let caches: Vec<Vec<f32>> = (1..prefill.graph().outputs().len())
         .map(|i| prefill.output::<f32>(i).to_vec())
         .collect();
     drop(prefill);
-    let mut decode = session(build(&config, 1, matrices), cpu, &weights);
+    let mut decode = session(build(&config, 1, matrices), &desc, &weights);
     for (i, cache) in caches.iter().enumerate() {
         let name = format!("model.layers.{}.{}_cache", i / 2, ["k", "v"][i % 2]);
         decode.set(&name, cache);
     }
 
     print!("{prompt}");
+    let before = decode.timing();
     let start = Instant::now();
     let (mut runs, mut pending) = (0, Vec::new()); // bytes of an incomplete character
     for pos in prompt_ids.len()..CONTEXT {
@@ -239,6 +264,7 @@ fn main() {
         runs + 1,
         runs as f64 / start.elapsed().as_secs_f64()
     );
+    report("Decode", &decode, &before);
 }
 
 /// Where a session runs, and alike operations it leaves to the CPU,

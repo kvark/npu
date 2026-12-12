@@ -320,6 +320,11 @@ impl Backend {
     /// Nothing to do: the DSP sees the host's writes.
     pub(crate) fn flush(&self, _offset: usize, _size: usize) {}
 
+    /// The DSP counts no cycles.
+    pub(crate) fn timing(&self) -> Vec<(String, Vec<u64>)> {
+        Vec::new()
+    }
+
     /// Why the DSP does not take a node.
     pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
         plan::refusal(graph, id).into()

@@ -79,6 +79,16 @@ pub(crate) struct Backend {
     receipt: usize,
     lowerer: Lowerer,
     segments: Vec<Segment>,
+    timing: Option<Timing>,
+}
+
+/// Cycles the cores counted, see [`core::timing`].
+struct Timing {
+    /// Where the cores' counts land in the pool after each segment.
+    offset: usize,
+    /// The counts last read, and the cycles since the session started.
+    last: Vec<u32>,
+    cycles: Vec<u64>,
 }
 
 fn core_tile(index: usize) -> Tile {
@@ -267,7 +277,7 @@ impl Backend {
         graph: &Graph,
         offsets: &[usize],
         pool_size: usize,
-        _desc: &crate::SessionDesc,
+        desc: &crate::SessionDesc,
     ) -> Option<(Self, Vec<Step>)> {
         let context = match Context::init(ContextDesc::default()) {
             Ok(context) => context,
@@ -291,7 +301,7 @@ impl Backend {
                 .unwrap()
         };
 
-        let core = core::program();
+        let core = core::program(desc.timing);
         // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
         // tells which nodes depend on it.
         let lowerer = Lowerer::new(graph, pool_size, &core.routines);
@@ -315,6 +325,19 @@ impl Backend {
                 Lowered::Cpu | Lowered::Absorbed => {}
             }
         }
+        // Vectors are read in whole chunks, past their end, then receipts,
+        // then counts of time.
+        let receipt = lowerer.pool_size + core::CHUNK_BYTES;
+        let timing = desc.timing.then(|| Timing {
+            offset: receipt + 64,
+            last: vec![0; CORES * core::timing::WORDS],
+            cycles: vec![0; CORES * core::timing::WORDS],
+        });
+        let counts = timing.as_ref().map(|t| (t.offset, t.last.len() * 4));
+        for segment in segments.iter_mut() {
+            let times = counts.map(|(offset, _)| lower::times(offset));
+            segment.extend(times.map(|operation| (0, false, vec![operation])));
+        }
         // Values the host writes for a run, and those it reads: inputs, and
         // what goes in and out of CPU steps. Sessions make other values the
         // host writes visible as it sets them.
@@ -330,6 +353,7 @@ impl Backend {
             .flat_map(|id| graph.node(id).inputs.clone())
             .chain(graph.outputs().iter().copied())
             .map(range)
+            .chain(counts)
             .collect();
         // Those of `values` that `ranges` overlap.
         let overlapping = |values: &[Range], ranges: &[Range]| {
@@ -370,9 +394,8 @@ impl Backend {
                 hw_context: hw,
             })
             .unwrap();
-        // Vectors are read in whole chunks, past their end, then receipts.
-        let receipt = lowerer.pool_size + core::CHUNK_BYTES;
-        let pool = buffer("pool", receipt + 64, Memory::Shared);
+        let end = counts.map_or(receipt + 64, |(offset, size)| offset + size);
+        let pool = buffer("pool", end, Memory::Shared);
         let weights = buffer("weights", weights_size, Memory::Shared);
         let host = Host {
             buffers: [pool, weights],
@@ -437,6 +460,7 @@ impl Backend {
             receipt,
             lowerer,
             segments,
+            timing,
         };
         backend.submit(instructions, words);
         backend.context.destroy_buffer(instructions);
@@ -638,6 +662,37 @@ impl Backend {
                 .unwrap();
         };
         segment.invalidated.iter().for_each(sync);
+        if let Some(ref mut timing) = self.timing {
+            let counts = unsafe { pool.add(timing.offset) } as *const u32;
+            let counts = unsafe { std::slice::from_raw_parts(counts, timing.last.len()) };
+            for ((last, cycles), &count) in
+                timing.last.iter_mut().zip(&mut timing.cycles).zip(counts)
+            {
+                *cycles += count.wrapping_sub(*last) as u64;
+                *last = count;
+            }
+        }
+    }
+
+    /// Cycles the cores counted since the session started, if it asked: in
+    /// each phase, then waiting in each, by core.
+    pub(crate) fn timing(&self) -> Vec<(String, Vec<u64>)> {
+        let Some(ref timing) = self.timing else {
+            return Vec::new();
+        };
+        let phases = core::timing::PHASES.iter().map(|phase| phase.to_string());
+        let waits = core::timing::PHASES
+            .iter()
+            .map(|phase| format!("{phase} wait"));
+        let by_core = |index| {
+            let words = timing.cycles.chunks(core::timing::WORDS);
+            words.map(|counts: &[u64]| counts[index]).collect()
+        };
+        phases
+            .chain(waits)
+            .enumerate()
+            .map(|(i, name)| (name, by_core(i)))
+            .collect()
     }
 }
 
