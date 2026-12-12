@@ -41,7 +41,7 @@ const PARTITION: Partition = Partition {
 /// Buffer arguments of every transaction.
 const ARG_POOL: u8 = 0;
 const ARG_WEIGHTS: u8 = 1;
-const TIMEOUT_MS: u32 = 10_000;
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Byte ranges of the pool.
 type Range = (usize, usize);
@@ -563,8 +563,12 @@ impl Backend {
         let arguments = [self.pool, self.weights];
         (self.encoder).transaction(instructions, words, &arguments);
         let sync_point = self.context.submit(&mut self.encoder).unwrap();
-        let done = self.context.wait_for(&sync_point, TIMEOUT_MS).unwrap();
-        assert!(done, "NPU timed out");
+        // Spin rather than sleep: a core that sleeps through the NPU's work
+        // wakes at a low clock for the host's work after it.
+        let start = std::time::Instant::now();
+        while !self.context.wait_for(&sync_point, 0).unwrap() {
+            assert!(start.elapsed() < TIMEOUT, "NPU timed out");
+        }
     }
 
     /// Runs a segment of the plan, at the positions the pool holds.
