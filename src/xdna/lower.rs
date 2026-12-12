@@ -686,10 +686,10 @@ impl Context<'_> {
             let task = |(core, first, units): (usize, usize, usize)| {
                 let mut inputs = Vec::new();
                 let mut command = vec![
-                    command::MATRIX_VECTOR,
+                    command::MATRIX,
                     (block_bytes / core::CHUNK_BYTES) as u32,
                     (columns / 16) as u32,
-                    0,
+                    1,
                 ];
                 match norm {
                     Some((weight, words)) => {
@@ -701,11 +701,14 @@ impl Context<'_> {
                 }
                 command.push(self.lowerer.routines[routine as usize]);
                 let (start, end) = (first * core::BLOCK, (first + units) * core::BLOCK);
-                command.push(match residual {
-                    Some(_) => input_address(1, start * 4),
-                    None => 0,
+                let output = core::local(memory::Y);
+                command.push(match (residual, blocks) {
+                    (Some(_), _) => input_address(1, start * 4),
+                    (None, 2) => output,
+                    (None, _) => 0,
                 });
                 command.extend([units as u32, blocks as u32, (dtype == DType::Q8) as u32]);
+                command.extend([0, 0, output]);
                 let (weights, bytes) = linear.shares[core];
                 inputs.push(input(ARG_WEIGHTS, weights, bytes));
                 let outputs = (parts.iter())

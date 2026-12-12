@@ -484,8 +484,10 @@ impl Backend {
                         [data[at], data[at + 1]]
                     };
                     let weights = target(placement.offset, block * 2);
+                    // Tiles of 8 columns by 4 rows, a column at a time.
                     for (i, value) in weights.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                        *value = source(i % core::BLOCK, i / core::BLOCK);
+                        let (group, tile, lane) = (i / 128, i / 32 % 4, i % 32);
+                        *value = source(4 * tile + lane % 4, 8 * group + lane / 4);
                     }
                     sync(placement.offset, block * 2);
                 }
