@@ -11,7 +11,10 @@
 //! the host passes the routine's address in the command.
 
 use super::math::{self, Env, Left, Right, high, low};
-use crate::aie2::{Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, Label, isa::Reg::*, isa::*};
+use crate::{
+    SessionDesc,
+    aie2::{Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, Label, isa::Reg::*, isa::*},
+};
 
 /// Core memory.
 pub mod memory {
@@ -254,6 +257,8 @@ struct Coder {
     routines: [Label; ROUTINES],
     /// Normalizes rows, see [`normalize`].
     normalize: Label,
+    /// Parts of `x` that GEMMs take: 1 to round it to `bf16`, or 2.
+    parts: i32,
 }
 
 impl std::ops::Deref for Coder {
@@ -456,8 +461,8 @@ pub fn input_address(index: usize, offset: usize) -> u32 {
     local(memory::IN[index]) + offset as u32
 }
 
-/// The program, which counts time if `timing`.
-pub fn program(timing: bool) -> Core {
+/// The program, for the settings of a session.
+pub fn program(desc: &SessionDesc) -> Core {
     let mut assembler = Assembler::default();
     let routines = [(); ROUTINES].map(|_| assembler.label());
     let normalize_rows = assembler.label();
@@ -466,7 +471,9 @@ pub fn program(timing: bool) -> Core {
         marks: None,
         routines,
         normalize: normalize_rows,
+        parts: if desc.bf16_activations { 1 } else { 2 },
     };
+    let timing = desc.timing;
     if timing {
         let (open, acquire) = (a.label(), a.label());
         a.marks = Some(Marks { open, acquire });
@@ -920,7 +927,7 @@ fn gemm(a: &mut Coder) {
 
 /// Splits a step of `x` into [`memory::PARTS`]: two tokens of 8 columns
 /// make the lanes of an accumulator, and their high or low parts half of
-/// the rows of a matrix operand.
+/// the rows of a matrix operand. Rounded to `bf16`, the high parts alone.
 fn gemm_parts(a: &mut Coder) {
     let chunks = R(6);
     let (x, parts) = (P(0), P(1));
@@ -945,11 +952,14 @@ fn gemm_parts(a: &mut Coder) {
                     let [high_part, low_part] =
                         [high_parts, low_parts].map(|p| [low(p), high(p)][i]);
                     a.emit(vconv_bf16(high_part, pair));
-                    a.emit(vconv_f32(back, high_part));
-                    a.emit(vsub(rest, pair, back, MODE_ACC));
-                    a.emit(vconv_bf16(low_part, rest));
+                    if a.parts == 2 {
+                        a.emit(vconv_f32(back, high_part));
+                        a.emit(vsub(rest, pair, back, MODE_ACC));
+                        a.emit(vconv_bf16(low_part, rest));
+                    }
                 }
-                for (i, part) in [high_parts, low_parts].into_iter().enumerate() {
+                let parts_of_x = [high_parts, low_parts];
+                for (i, &part) in parts_of_x[..a.parts as usize].iter().enumerate() {
                     let offset = 128 * (CHUNK as i32 / 8) * quad + 128 * g as i32 + 64 * i as i32;
                     a.emit(vst(low(part), parts, offset));
                     a.emit(vst(high(part), parts, offset + 32));
@@ -994,13 +1004,8 @@ fn gemm_products(a: &mut Coder) {
                     a.emit(vldb_post(low(X(tile)), walk, 32));
                     a.emit(vldb_post(high(X(tile)), walk, 32));
                 }
-                for part in 0..2 {
-                    if half + part == 0 {
-                        for (k, &acc) in accs.iter().flatten().enumerate() {
-                            load_at(a, acc, tiles, 64 * k as i32);
-                        }
-                    }
-                    let last = half + part == 2;
+                for part in 0..a.parts {
+                    let last = half == 1 && part + 1 == a.parts;
                     for two in 0..2 {
                         for quad in 0..2 {
                             for g in 0..2 {
@@ -1019,6 +1024,12 @@ fn gemm_products(a: &mut Coder) {
                         // the multiplier takes four cycles to add on.
                         for (quad, g) in order {
                             let at = 2 * two + quad;
+                            // Tiles in as the first products take them.
+                            if half + part == 0 && g == 0 {
+                                for (j, &acc) in accs[at].iter().enumerate() {
+                                    load_at(a, acc, tiles, 256 * at as i32 + 64 * j as i32);
+                                }
+                            }
                             for (j, &acc) in accs[at].iter().enumerate() {
                                 let (x, w) = (X(8 + 2 * quad as u8 + g), X(4 * g + j as u8));
                                 a.emit(vmac(acc, acc, x, w, MODE_MATRIX));
@@ -1672,7 +1683,12 @@ mod tests {
     /// Assembling checks registers, and that the code fits.
     #[test]
     fn assembles() {
-        super::program(false);
-        super::program(true);
+        for (timing, bf16_activations) in [(false, false), (true, false), (true, true)] {
+            super::program(&crate::SessionDesc {
+                timing,
+                bf16_activations,
+                ..Default::default()
+            });
+        }
     }
 }

@@ -50,7 +50,9 @@ cargo run --release --example smollm2 -- --cpu ~/models/SmolLM2-135M "The capita
 
 `--int8` quantizes the matrices to `int8`, with a scale per row. `--timing`
 has the NPU's cores count the cycles of each phase of their work
-(`SessionDesc::timing`), and prints them.
+(`SessionDesc::timing`), and prints them. `--bf16-activations` rounds the
+inputs of the prompt's matrix products to `bf16`
+(`SessionDesc::bf16_activations`), for speed.
 
 On a Ryzen 7 7840HS, all of the model but the embedding lookup runs on the
 NPU as it generates, a submission per token. Over a prompt, the NPU runs the
