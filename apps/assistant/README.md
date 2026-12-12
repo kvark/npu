@@ -99,8 +99,9 @@ The library's messages go to the system log, under `assistant`.
 
 The `app` binary, in a bundle with [`Info.plist`](ios/Info.plist), which
 asks for the microphone and shows the app's documents in the Files app,
-where the two model directories go. iOS has no NPU the crate reaches, so the
-models run on the CPU. On a Mac with Xcode, for a device of a team of yours:
+where the two model directories go. The crate tries the Neural Engine there,
+as on a Mac; neither has run these models yet. On a Mac with Xcode, for a
+device of a team of yours:
 
 ```sh
 cargo build --release --target aarch64-apple-ios --bin app
