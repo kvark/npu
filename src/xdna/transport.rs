@@ -58,6 +58,7 @@ const CHAIN: u8 = 5;
 const INPUT_BDS: [[u8; 3]; DEPTH] = [[0, 1, 2], [3, 4, 5]];
 /// Core descriptors of the output, by place, past those of the input.
 const OUTPUT_BDS: [u8; DEPTH] = [8, 9];
+const _: () = assert!(core::memory::W.len() + 3 < OUTPUT_BDS[0] as usize);
 /// Shim descriptors of the writes down, in the column of the place's memory
 /// tile.
 const SHIM_WRITER_BDS: [u8; 4] = [6, 7, 14, 15];

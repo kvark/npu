@@ -26,8 +26,9 @@ pub mod memory {
     /// Products of matrix products of the current block, as 4 x 4 tiles of
     /// `f32` for each pair of tokens.
     pub const TILES: u32 = 0x1800;
-    /// Buffers of streamed input.
-    pub const W: [u32; 2] = [0x2800, 0x2C00];
+    /// A ring of buffers of streamed input, which takes its size from a
+    /// boundary of its size.
+    pub const W: [u32; 4] = [0x2000, 0x2400, 0x2800, 0x2C00];
     /// Commands of all cores, [`COMMAND_WORDS`](super::COMMAND_WORDS) each.
     pub const COMMANDS: u32 = 0x3000;
     /// Buffers of the values a command takes. Rows of matrix products are
@@ -50,8 +51,11 @@ const _: () = assert!(memory::CONSTANTS + math::TABLE_BYTES <= memory::SUMS);
 /// Longest row of a matrix product, by the weights of its RMS norm.
 pub const MAX_COLUMNS: usize = (memory::TILES - memory::X) as usize / 2;
 /// Most tokens of a matrix product, by their sums and tiles.
-pub const MAX_TOKENS: usize = (memory::X - memory::SUMS) as usize / 4;
-const _: () = assert!(MAX_TOKENS * 128 <= (memory::W[0] - memory::TILES) as usize);
+pub const MAX_TOKENS: usize = (memory::W[0] - memory::TILES) as usize / 128;
+const _: () = assert!(MAX_TOKENS * 4 <= (memory::X - memory::SUMS) as usize);
+/// Bytes of the ring of input buffers.
+const RING: u32 = memory::W.len() as u32 * CHUNK_BYTES as u32;
+const _: () = assert!(RING.is_power_of_two() && memory::W[0].is_multiple_of(RING));
 /// Most tokens of a GEMM, by their parts.
 pub const GEMM_TOKENS: usize = (memory::TILES - memory::PARTS) as usize / (4 * CHUNK);
 /// Most `f32` values of an input buffer.
@@ -73,7 +77,7 @@ pub mod lock {
     pub const IN_FREE: u8 = 4;
     pub const IN_FULL: u8 = 5;
     pub const INITIAL: [(u8, u8); 6] = [
-        (W_FREE, 2),
+        (W_FREE, super::memory::W.len() as u8),
         (W_FULL, 0),
         (Y_FREE, 1),
         (Y_FULL, 0),
@@ -370,16 +374,24 @@ fn copy_acc(a: &mut Assembler, d: Reg, s: Reg) {
 /// Runs `body` on each of `chunks` chunks of input, which must not be zero,
 /// `p` pointing at it.
 fn each_chunk(a: &mut Assembler, chunks: Reg, p: Reg, body: impl FnOnce(&mut Assembler)) {
-    let (count, sum) = (R(23), R(25));
+    let (count, scalar) = (R(23), R(25));
     a.emit(mov(count, chunks));
-    a.emit(movxm(sum, local(memory::W[0]) + local(memory::W[1])));
     let top = a.label();
     a.bind(top);
     a.emit(acquire(lock(lock::W_FULL), MINUS_ONE));
     a.emit(mov(p, NEXT));
     body(a);
     a.emit(release(lock(lock::W_FREE), ONE));
-    a.emit(sub(NEXT, sum, NEXT));
+    // The next buffer: its offset in the ring is the low bits.
+    let shift = RING.leading_zeros() as i32 + 1;
+    a.emit(mova(scalar, -(CHUNK_BYTES as i32)));
+    a.emit(sub(NEXT, NEXT, scalar));
+    a.emit(mova(scalar, shift));
+    a.emit(lshl(NEXT, NEXT, scalar));
+    a.emit(mova(scalar, -shift));
+    a.emit(lshl(NEXT, NEXT, scalar));
+    a.emit(movxm(scalar, local(memory::W[0])));
+    a.emit(or(NEXT, NEXT, scalar));
     a.emit(add_imm(count, count, -1));
     a.emit(jnz(count, top));
 }
