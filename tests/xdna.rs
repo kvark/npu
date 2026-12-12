@@ -44,7 +44,12 @@ fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
     let Some(mut npu) = on_npu(g.clone()) else {
         return;
     };
-    assert_eq!(npu.cpu_nodes(), cpu_nodes, "Operations on the CPU");
+    assert_eq!(
+        npu.cpu_nodes(),
+        cpu_nodes,
+        "Operations on the CPU: {:?}",
+        npu.cpu_operations()
+    );
     let mut cpu = Session::new_cpu(g);
     let nodes = cpu.graph().nodes().to_vec();
     for (seed, node) in nodes.iter().enumerate() {
@@ -113,15 +118,15 @@ fn refusals() {
     let y = g.matmul_bt(x, w);
     let z = g.unary(Unary::Silu, y);
     let x = g.input("tokens", TensorType::f32(&[5, 576]));
-    let w = g.parameter("v", TensorType::new(&[64, 576], DType::BF16));
-    let v = g.matmul_bt(x, w);
+    let w = g.parameter("v", TensorType::new(&[576, 64], DType::BF16));
+    let v = g.matmul(x, w);
     g.set_outputs(&[z, v]);
     let Some(session) = on_npu(g) else {
         return;
     };
     let refusals = [
         (y, "4096 columns, over 2048".to_string()),
-        (v, "5 tokens, over 4 operations".to_string()),
+        (v, "a product by a matrix not transposed".to_string()),
     ];
     assert_eq!(session.cpu_operations(), refusals);
 }
@@ -135,6 +140,10 @@ fn matrix_vector() {
             (1536, 576, 2),
             (576, 1536, 1),
             (8192, 576, 1),
+            (64, 64, 5),
+            (960, 576, 16),
+            (576, 1536, 37),
+            (16384, 576, 20),
         ] {
             let mut g = Graph::new();
             let x = g.input("x", TensorType::f32(&[tokens, columns]));
@@ -292,8 +301,10 @@ fn fused() {
     for (tokens, dtype) in [
         (1, DType::BF16),
         (3, DType::BF16),
+        (21, DType::BF16),
         (1, DType::Q8),
         (2, DType::Q8),
+        (21, DType::Q8),
     ] {
         let mut g = Graph::new();
         let matrix = |g: &mut Graph, name: &str, rows, columns| {
@@ -321,7 +332,9 @@ fn fused() {
         let down = g.matmul_bt(m, wd);
         let x = g.add(x, down);
         g.set_outputs(&[k, v, x]);
-        compare(g, 0, 1e-4);
+        // GEMMs, past two tokens, take no norm: norms of many rows go to
+        // the CPU.
+        compare(g, if tokens > 12 { 2 } else { 0 }, 1e-4);
     }
 }
 

@@ -51,7 +51,8 @@ impl Config {
 }
 
 /// The Llama architecture, for `tokens` new tokens per run, its matrices
-/// of `matrices` type.
+/// of `matrices` type. Outputs the logits of the last token, then the
+/// caches.
 fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
     let mut g = Graph::new();
     let head_dim = c.hidden / c.heads;
@@ -63,6 +64,7 @@ fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
     let pos = g.input("pos", TensorType::new(&[1], DType::U32));
     let embed = weight(&mut g, "model.embed_tokens.weight", &[c.vocab, c.hidden]);
     let mut x = g.gather(embed, ids);
+    let mut caches = Vec::new();
     for layer in 0..c.layers {
         let p = format!("model.layers.{layer}.");
         let linear = |g: &mut Graph, x, name: &str, outputs: usize, inputs: usize| {
@@ -85,6 +87,7 @@ fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
         let v_cache = g.state(&format!("{p}v_cache"), cache_ty);
         let k = g.write(k_cache, k, pos);
         let v = g.write(v_cache, v, pos);
+        caches.extend([k, v]);
         let a = g.attention(q, k, v, Some(pos));
         let a = g.reshape(a, &[tokens, c.hidden]);
         let o = linear(&mut g, a, "self_attn.o_proj", c.hidden, c.hidden);
@@ -103,6 +106,7 @@ fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
         let down = linear(&mut g, h, "mlp.down_proj", c.hidden, c.intermediate);
         x = g.add(x, down);
     }
+    let x = g.slice(x, 0, tokens - 1, 1);
     let norm_weight = weight(&mut g, "model.norm.weight", &[c.hidden]);
     let x = g.rms_norm(x, norm_weight, c.eps);
     let head = if c.tied_embeddings {
@@ -111,8 +115,25 @@ fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
         weight(&mut g, "lm_head.weight", &[c.vocab, c.hidden])
     };
     let logits = g.matmul_bt(x, head);
-    g.set_outputs(&[logits]);
+    g.set_outputs(&[&[logits][..], &caches].concat());
     g
+}
+
+/// A session of `graph` with the model's weights, on the CPU or wherever it
+/// runs best.
+fn session(graph: Graph, cpu: bool, weights: &Path) -> Session {
+    let mut session = match cpu {
+        true => Session::new_cpu(graph),
+        false => Session::new(graph),
+    };
+    load_weights(&mut session, weights);
+    session
+}
+
+fn argmax(logits: &[f32]) -> u32 {
+    (0..logits.len())
+        .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+        .unwrap() as u32
 }
 
 /// Binds every parameter of the session from a safetensors file of `bf16`
@@ -163,59 +184,35 @@ fn main() {
 
     let config = Config::load(&dir.join("config.json"));
     let tokenizer = tokenizer::Tokenizer::load(&dir.join("tokenizer.json"));
-    let graph = build(&config, 1, if int8 { DType::Q8 } else { DType::BF16 });
-    let mut session = match cpu {
-        true => Session::new_cpu(graph),
-        false => Session::new(graph),
-    };
-    match session.has_npu() {
-        true => {
-            // Alike operations on the CPU, counted.
-            let mut alike = Vec::<(String, usize)>::new();
-            for (id, why) in session.cpu_operations() {
-                let node = session.graph().node(id);
-                let line = format!("{:?} {:?}: {why}", node.op, node.ty.shape);
-                match alike.iter_mut().find(|(l, _)| *l == line) {
-                    Some((_, count)) => *count += 1,
-                    None => alike.push((line, 1)),
-                }
-            }
-            let count: usize = alike.iter().map(|&(_, count)| count).sum();
-            eprintln!("Running on the NPU, {count} operations on the CPU");
-            for (line, count) in alike {
-                eprintln!("  {count} x {line}");
-            }
-        }
-        false => eprintln!("Running on the CPU"),
-    }
-    load_weights(&mut session, &dir.join("model.safetensors"));
-
+    let matrices = if int8 { DType::Q8 } else { DType::BF16 };
+    let weights = dir.join("model.safetensors");
     let prompt_ids = tokenizer.encode(&prompt);
-    print!("{prompt}");
-    std::io::stdout().flush().unwrap();
+    let prompt_ids = &prompt_ids[..prompt_ids.len().min(CONTEXT - 1)];
+
+    // The prompt in one run, then a token at a time, with the caches it
+    // filled. Sessions take the whole NPU, one at a time.
+    let mut prefill = session(build(&config, prompt_ids.len(), matrices), cpu, &weights);
+    describe(&prefill);
     let start = Instant::now();
-    let mut generation_start = start;
-    let (mut token, mut generated) = (prompt_ids[0], 0);
-    let mut pending = Vec::new(); // bytes of an incomplete character
-    for pos in 0..(prompt_ids.len() + max_tokens - 1).min(CONTEXT) {
-        session.set("tokens", &[token]);
-        session.set("pos", &[pos as u32]);
-        session.run();
-        if let Some(&next) = prompt_ids.get(pos + 1) {
-            token = next;
-            continue;
-        }
-        if generated == 0 {
-            generation_start = Instant::now();
-        }
-        let logits = session.output::<f32>(0);
-        token = (0..logits.len())
-            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
-            .unwrap() as u32;
-        if token == config.eos {
-            break;
-        }
-        generated += 1;
+    prefill.set("tokens", prompt_ids);
+    prefill.set("pos", &[0u32]);
+    prefill.run();
+    let prompt_time = start.elapsed();
+    let mut token = argmax(prefill.output(0));
+    let caches: Vec<Vec<f32>> = (1..prefill.graph().outputs().len())
+        .map(|i| prefill.output::<f32>(i).to_vec())
+        .collect();
+    drop(prefill);
+    let mut decode = session(build(&config, 1, matrices), cpu, &weights);
+    for (i, cache) in caches.iter().enumerate() {
+        let name = format!("model.layers.{}.{}_cache", i / 2, ["k", "v"][i % 2]);
+        decode.set(&name, cache);
+    }
+
+    print!("{prompt}");
+    let start = Instant::now();
+    let (mut runs, mut pending) = (0, Vec::new()); // bytes of an incomplete character
+    for pos in prompt_ids.len()..CONTEXT {
         pending.extend(tokenizer.decode(token));
         let valid = match std::str::from_utf8(&pending) {
             Ok(text) => text.len(),
@@ -224,12 +221,45 @@ fn main() {
         print!("{}", std::str::from_utf8(&pending[..valid]).unwrap());
         std::io::stdout().flush().unwrap();
         pending.drain(..valid);
+        if runs + 1 == max_tokens {
+            break;
+        }
+        decode.set("tokens", &[token]);
+        decode.set("pos", &[pos as u32]);
+        decode.run();
+        runs += 1;
+        token = argmax(decode.output(0));
+        if token == config.eos {
+            break;
+        }
     }
-    let elapsed = generation_start.elapsed();
     println!(
-        "\n\n{} prompt tokens in {:.2?}, {generated} generated at {:.1} tokens/s",
+        "\n\n{} prompt tokens in {prompt_time:.2?}, {} generated at {:.1} tokens/s",
         prompt_ids.len(),
-        generation_start - start,
-        generated as f64 / elapsed.as_secs_f64()
+        runs + 1,
+        runs as f64 / start.elapsed().as_secs_f64()
     );
+}
+
+/// Where a session runs, and alike operations it leaves to the CPU,
+/// counted.
+fn describe(session: &Session) {
+    if !session.has_npu() {
+        eprintln!("Running on the CPU");
+        return;
+    }
+    let mut alike = Vec::<(String, usize)>::new();
+    for (id, why) in session.cpu_operations() {
+        let node = session.graph().node(id);
+        let line = format!("{:?} {:?}: {why}", node.op, node.ty.shape);
+        match alike.iter_mut().find(|(l, _)| *l == line) {
+            Some((_, count)) => *count += 1,
+            None => alike.push((line, 1)),
+        }
+    }
+    let count: usize = alike.iter().map(|&(_, count)| count).sum();
+    eprintln!("Running on the NPU, {count} operations on the CPU");
+    for (line, count) in alike {
+        eprintln!("  {count} x {line}");
+    }
 }

@@ -21,7 +21,7 @@ mod transport;
 use std::{cell::Cell, ops::Range as Words};
 
 use crate::{
-    ArrayInfo, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, DType, Device,
+    ArrayInfo, Bf16, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, DType, Device,
     HwContextDesc, Memory, NotSupportedError, SyncDirection,
     aie2::{BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
     amdxdna::{Buffer, CommandEncoder, Context, HwContext},
@@ -176,12 +176,15 @@ fn setup(code: &[u8]) -> Program {
         }
         p.connect(high, Port::South(4), Port::Dma(1));
     }
-    let (shim, memory) = (Tile::new(1, 0), Tile::new(1, 1));
-    p.connect(memory, Port::Dma(0), Port::North(4));
-    p.connect(memory, Port::Dma(1), Port::South(3));
-    let output = p.shim_dma_port(shim, Direction::S2MM, 0);
-    p.connect(shim, Port::North(3), output);
-    p.enable_tokens(shim, Direction::S2MM, 0);
+    p.connect(Tile::new(1, 1), Port::Dma(0), Port::North(4));
+    // Down to host memory from memory tiles 1 and 2 in turn.
+    for column in transport::HALVES {
+        let (shim, memory) = (Tile::new(column, 0), Tile::new(column, 1));
+        p.connect(memory, Port::Dma(1), Port::South(3));
+        let output = p.shim_dma_port(shim, Direction::S2MM, 0);
+        p.connect(shim, Port::North(3), output);
+        p.enable_tokens(shim, Direction::S2MM, 0);
+    }
     p
 }
 
@@ -388,11 +391,11 @@ impl Backend {
                         let loads = planned.loads.iter().map(|(load, _)| load);
                         for task in loads.chain([operation]).flat_map(|o| &o.tasks) {
                             let inputs = task.inputs.iter().filter(|i| i.arg == ARG_POOL);
-                            touched.extend(inputs.map(|i| (i.offset, i.bytes)));
+                            touched.extend(inputs.map(|i| i.span()));
                         }
                         for task in &operation.tasks {
                             let outputs = task.outputs.iter();
-                            written.extend(outputs.map(|&(offset, words)| (offset, words * 4)));
+                            written.extend(outputs.map(|&part| operation.span(part)));
                         }
                     }
                     if depends {
@@ -451,14 +454,14 @@ impl Backend {
             .unwrap();
     }
 
-    /// Updates the NPU's copies of a parameter: blocks of 16 rows,
-    /// transposed. `int8` ones go as nibbles, see `core::int8_block`, with
-    /// their scales.
     /// Why the NPU does not take a node.
     pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
         self.lowerer.refusal(graph, id)
     }
 
+    /// Updates the NPU's copies of a parameter: blocks of 16 rows, in tiles
+    /// of 8 columns by 4 rows. `int8` ones go as nibbles, see
+    /// `core::products`, with their scales.
     pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
         let Some(placements) = self.lowerer.placements.get(&id) else {
             return;
@@ -466,8 +469,12 @@ impl Backend {
         let ty = &graph.node(id).ty;
         let (rows, columns) = (ty.shape[0], ty.shape[1]);
         let block = core::BLOCK * columns;
-        let target = |offset: usize, bytes: usize| unsafe {
-            std::slice::from_raw_parts_mut(self.weights.data().add(offset), bytes)
+        let target = |offset: usize, bytes: usize| {
+            assert!(
+                offset + bytes <= self.weights.size() as usize,
+                "Past the weights"
+            );
+            unsafe { std::slice::from_raw_parts_mut(self.weights.data().add(offset), bytes) }
         };
         let sync = |offset: usize, bytes: usize| {
             let piece = self.weights.at(offset as u64);
@@ -477,6 +484,39 @@ impl Backend {
         };
         for placement in placements {
             let first = placement.block * core::BLOCK;
+            if let Some(stride) = placement.stride {
+                // Tiles in `bf16` as below, a chunk a step, and the scales of
+                // `int8` rows in every step.
+                let source = |row: usize, column: usize| match ty.dtype {
+                    DType::BF16 => {
+                        let at = 2 * ((first + row) * columns + column);
+                        [data[at], data[at + 1]]
+                    }
+                    _ => {
+                        let at = rows * 4 + (first + row) * columns + column;
+                        Bf16::from_f32(data[at] as i8 as f32).0.to_le_bytes()
+                    }
+                };
+                let tiles: Vec<[u8; 2]> = (0..block)
+                    .map(|i| {
+                        let (group, tile, lane) = (i / 128, i / 32 % 4, i % 32);
+                        source(4 * tile + lane % 4, 8 * group + lane / 4)
+                    })
+                    .collect();
+                let chunks = tiles.as_flattened().chunks(core::CHUNK_BYTES);
+                let scales = &data[first * 4..][..core::BLOCK * 4];
+                for (step, chunk) in chunks.enumerate() {
+                    let at = placement.offset + step * stride;
+                    target(at, chunk.len()).copy_from_slice(chunk);
+                    sync(at, chunk.len());
+                    if ty.dtype == DType::Q8 {
+                        let at = placement.scales + step * stride;
+                        target(at, scales.len()).copy_from_slice(scales);
+                        sync(at, scales.len());
+                    }
+                }
+                continue;
+            }
             match ty.dtype {
                 DType::BF16 => {
                     let source = |row: usize, column: usize| {
