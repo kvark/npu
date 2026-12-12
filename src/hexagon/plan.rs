@@ -142,6 +142,22 @@ pub(super) fn hmx_only(graph: &Graph, vtcm: Option<usize>, workers: usize) -> Ve
 }
 
 /// Whether the DSP computes a node.
+/// Why the DSP does not take a node.
+pub(super) fn refusal(graph: &Graph, id: NodeId) -> &'static str {
+    match graph.node(id).op {
+        Op::MatMul { .. }
+        | Op::Add
+        | Op::Mul
+        | Op::Unary(Unary::Silu | Unary::Gelu)
+        | Op::LayerNorm { .. }
+        | Op::RmsNorm { .. }
+        | Op::Rope { .. }
+        | Op::Write
+        | Op::Attention { .. } => "shapes or types the DSP does not take",
+        _ => "no DSP kernel",
+    }
+}
+
 fn supported(graph: &Graph, id: NodeId) -> bool {
     let node = graph.node(id);
     let i = &node.inputs;
