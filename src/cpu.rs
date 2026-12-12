@@ -365,6 +365,12 @@ fn dot<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
 /// Multiply-adds per thread worth splitting a matrix product for.
 const MIN_WORK_PER_THREAD: usize = 1 << 20;
 
+/// Threads the machine runs at once. Asking reads files of the system.
+fn threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
 fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3], bt: bool) {
     if !bt {
         out.fill(0.0);
@@ -378,8 +384,7 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
         return;
     }
     // Split the columns between threads: each reads its part of `b` once.
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let threads = threads.min(m * n * k / MIN_WORK_PER_THREAD).max(1);
+    let threads = threads().min(m * n * k / MIN_WORK_PER_THREAD).max(1);
     let columns = n.div_ceil(threads);
     let compute = |n0: usize, n1: usize, out: &mut [f32]| {
         for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
@@ -414,13 +419,14 @@ fn batched<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3]
 
 fn rms_norm<T: Scalar>(x: &[f32], weight: &[T], eps: f32, out: &mut [f32]) {
     let d = weight.len();
-    for (row, out_row) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+    parallel(out, d, 2 * out.len(), |r, out_row| {
+        let row = &x[r * d..][..d];
         let mean_square = row.iter().map(|v| v * v).sum::<f32>() / d as f32;
         let scale = 1.0 / (mean_square + eps).sqrt();
         for ((o, &v), &w) in out_row.iter_mut().zip(row).zip(weight) {
             *o = v * scale * w.to_f32();
         }
-    }
+    });
 }
 
 fn layer_norm<T: Scalar>(x: &[f32], [weight, bias]: [&[T]; 2], eps: f32, out: &mut [f32]) {
@@ -481,11 +487,12 @@ impl Windows {
     }
 }
 
-/// Runs `f` on each `len`-long piece of `out`, with its index, on threads:
-/// each takes the next piece when free, for pieces of uneven work.
-fn parallel(out: &mut [f32], len: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+/// Runs `f` on each `len`-long piece of `out`, with its index, on threads
+/// for `work` multiply-adds in all: each takes the next piece when free, for
+/// pieces of uneven work.
+fn parallel(out: &mut [f32], len: usize, work: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
     let count = out.len() / len;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = threads().min(count).min(work / MIN_WORK_PER_THREAD);
     let pieces = std::sync::Mutex::new(out.chunks_exact_mut(len).enumerate());
     let work = || {
         loop {
@@ -495,11 +502,11 @@ fn parallel(out: &mut [f32], len: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
             f(i, piece);
         }
     };
-    if count <= 1 {
+    if threads <= 1 {
         return work();
     }
     std::thread::scope(|scope| {
-        for _ in 0..threads.min(count) {
+        for _ in 0..threads {
             scope.spawn(work);
         }
     });
@@ -517,7 +524,8 @@ fn conv<T: Scalar>(
     let ([h, wide], [oh, ow], [kh, kw]) = (windows.input, windows.output, windows.size);
     let per_group = c / groups;
     // A plane of the output for each channel of each image.
-    parallel(out, oh * ow, |index, plane| {
+    let work = out.len() * per_group * kh * kw;
+    parallel(out, oh * ow, work, |index, plane| {
         let (n, channel) = (index / o, index % o);
         let first = channel / (o / groups) * per_group;
         plane.fill(0.0);
@@ -536,30 +544,34 @@ fn conv<T: Scalar>(
     });
 }
 
+/// The frequency of pair `i` of a rope of heads of `dim`.
+fn frequency(i: usize, theta: f32, dim: usize) -> f32 {
+    theta.powf(-2.0 * i as f32 / dim as f32)
+}
+
 /// Cosine and sine of the angle of pair `i` of a rope of heads of `dim`.
 pub(crate) fn rotation(position: f32, i: usize, theta: f32, dim: usize) -> (f32, f32) {
-    let frequency = theta.powf(-2.0 * i as f32 / dim as f32);
-    let (sin, cos) = (position * frequency).sin_cos();
+    let (sin, cos) = (position * frequency(i, theta, dim)).sin_cos();
     (cos, sin)
 }
 
 fn rope(x: &[f32], pos: u32, theta: f32, [heads, dim]: [usize; 2], out: &mut [f32]) {
     let half = dim / 2;
-    for (t, (row, out_row)) in x
-        .chunks_exact(heads * dim)
-        .zip(out.chunks_exact_mut(heads * dim))
-        .enumerate()
-    {
+    let frequencies: Vec<f32> = (0..half).map(|i| frequency(i, theta, dim)).collect();
+    // Angles cost tens of multiply-adds.
+    let work = out.len() + out.len() / (heads * dim) * half * 32;
+    parallel(out, heads * dim, work, |t, out_row| {
+        let row = &x[t * heads * dim..][..heads * dim];
         let position = (pos as usize + t) as f32;
-        for i in 0..half {
-            let (cos, sin) = rotation(position, i, theta, dim);
+        for (i, &frequency) in frequencies.iter().enumerate() {
+            let (sin, cos) = (position * frequency).sin_cos();
             for h in 0..heads {
                 let (x1, x2) = (row[h * dim + i], row[h * dim + half + i]);
                 out_row[h * dim + i] = x1 * cos - x2 * sin;
                 out_row[h * dim + half + i] = x2 * cos + x1 * sin;
             }
         }
-    }
+    });
 }
 
 fn attention(
@@ -571,7 +583,9 @@ fn attention(
     out: &mut [f32],
 ) {
     let scale = 1.0 / (d as f32).sqrt();
-    parallel(out, hq * d, |t, out_row| {
+    let rows = out.len() / (hq * d);
+    let length = pos.map_or(s, |pos| pos + rows.div_ceil(2));
+    parallel(out, hq * d, 2 * rows * length * hq * d, |t, out_row| {
         let q_row = &q[t * hq * d..][..hq * d];
         let len = pos.map_or(s, |pos| pos + t + 1);
         assert!(len <= s, "attention past the end of the cache");
