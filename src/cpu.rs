@@ -375,7 +375,15 @@ fn dot_any<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
         .zip(b_tail)
         .map(|(&x, &y)| x * y.to_f32())
         .sum();
-    acc.iter().sum::<f32>() + tail
+    // Halves at a time, for a few adds in a row rather than a lane each.
+    let mut width = LANES;
+    while width > 1 {
+        width /= 2;
+        for i in 0..width {
+            acc[i] += acc[i + width];
+        }
+    }
+    acc[0] + tail
 }
 
 /// Multiply-adds per thread worth splitting a matrix product for.
