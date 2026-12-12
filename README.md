@@ -31,6 +31,8 @@ let y: &[f32] = session.output(0);
 The examples run on whichever NPU there is: [`info`](examples/info.rs) prints
 it, [`gemv`](examples/gemv.rs) times a matrix-vector product on it against
 the CPU, and [`bench`](examples/bench.rs) times operations in chains.
+[`assistant`](apps/assistant) is an Android app that hears questions with
+Whisper and answers them with Qwen3, on the phone's DSP.
 
 ## SmolLM2
 
@@ -150,7 +152,10 @@ when there is one.
 Values live in one buffer that the host and the DSP share, coherent. A run of
 operations is one call per HVX context, four of them, each with the list of
 operations; the contexts split every operation and meet at a barrier between
-operations. Weights stay `bf16`, read straight from the checkpoint, or come as
+operations. Only the first call passes the buffer, which FastRPC maps again
+for each call at once; the others find it where the first leaves it, so a
+buffer may take about 1.5 GB of the DSP's 3.5 GB of addresses. Weights that
+only HMX reads stay out of it, in their packed copies. Weights stay `bf16`, read straight from the checkpoint, or come as
 `int8` with a scale per row; matrix rows are fetched into L2 ahead of use.
 
 HVX on v68 computes `f32` in a format of its own, `qf32`, whose results are
@@ -184,8 +189,9 @@ HVX):
 | `int8`, 128 | 1.13 ms | 49.1 ms |
 
 The process must be allowed to reach `/dev/adsprpc-smd`, directly or through
-the vendor's DSP service. On a OnePlus 9 (Snapdragon 888), apps and
-`adb shell` are: its DSP is a Hexagon v68 with 4 HVX contexts, 4 MiB of VTCM
+the vendor's DSP service; an app loads `libcdsprpc.so` once its manifest
+names it in `<uses-native-library>`. On a OnePlus 9 (Snapdragon 888), apps
+and `adb shell` are: its DSP is a Hexagon v68 with 4 HVX contexts, 4 MiB of VTCM
 and HMX. On the Quest 3S, only Meta's own apps are, and there is no NNAPI
 driver: the DSP is out of reach.
 

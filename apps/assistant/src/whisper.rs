@@ -1,0 +1,376 @@
+//! Whisper, in the npu IR: an encoder of the spectrogram, and a decoder
+//! of text that attends to it, one token per run.
+
+use std::path::Path;
+
+use npu::{DType, Graph, NodeId, Session, TensorType};
+use serde_json::Value;
+
+use crate::{mel::Mel, tokenizer::Tokenizer, weights::Weights};
+
+struct Config {
+    width: usize,
+    heads: usize,
+    ffn: usize,
+    encoder_layers: usize,
+    decoder_layers: usize,
+    bands: usize,
+    vocab: usize,
+    /// Rows of text the decoder's positions cover.
+    context: usize,
+    start: u32,
+    forced: Vec<u32>,
+    eos: u32,
+    suppress: Vec<u32>,
+    begin_suppress: Vec<u32>,
+}
+
+impl Config {
+    fn load(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path:?}: {e}"))?;
+        let json: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let int = |key: &str| {
+            json[key]
+                .as_u64()
+                .map(|v| v as usize)
+                .ok_or(key.to_string())
+        };
+        let ids = |key: &str| -> Vec<u32> {
+            (json[key].as_array().into_iter().flatten())
+                .filter_map(|v| v.as_u64().map(|v| v as u32))
+                .collect()
+        };
+        // Tokens forced after the start: language, task, no timestamps.
+        let mut forced: Vec<(u64, u32)> = (json["forced_decoder_ids"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((p[0].as_u64()?, p[1].as_u64()? as u32)))
+            .collect();
+        forced.sort();
+        Ok(Self {
+            width: int("d_model")?,
+            heads: int("encoder_attention_heads")?,
+            ffn: int("encoder_ffn_dim")?,
+            encoder_layers: int("encoder_layers")?,
+            decoder_layers: int("decoder_layers")?,
+            bands: int("num_mel_bins")?,
+            vocab: int("vocab_size")?,
+            context: int("max_target_positions")?,
+            start: int("decoder_start_token_id")? as u32,
+            forced: forced.into_iter().map(|(_, id)| id).collect(),
+            eos: int("eos_token_id")? as u32,
+            suppress: ids("suppress_tokens"),
+            begin_suppress: ids("begin_suppress_tokens"),
+        })
+    }
+}
+
+const EPS: f32 = 1e-5;
+
+/// Parameters of a graph, by their names in the checkpoint; matrices of
+/// `matrices` type.
+struct Builder {
+    g: Graph,
+    matrices: DType,
+}
+
+impl Builder {
+    fn vector(&mut self, name: &str, n: usize) -> NodeId {
+        self.g.parameter(name, TensorType::f32(&[n]))
+    }
+
+    fn norm(&mut self, x: NodeId, name: &str, width: usize) -> NodeId {
+        let w = self.vector(&format!("{name}.weight"), width);
+        let b = self.vector(&format!("{name}.bias"), width);
+        self.g.layer_norm(x, w, b, EPS)
+    }
+
+    /// `x W^T + b`, of `[outputs, inputs]` weights, with a bias if `bias`.
+    fn linear(&mut self, x: NodeId, name: &str, outputs: usize, bias: bool) -> NodeId {
+        let inputs = *self.g.node(x).ty.shape.last().unwrap();
+        let ty = TensorType::new(&[outputs, inputs], self.matrices);
+        let w = self.g.parameter(&format!("{name}.weight"), ty);
+        let y = self.g.matmul_bt(x, w);
+        match bias {
+            true => {
+                let b = self.vector(&format!("{name}.bias"), outputs);
+                self.g.add_bias(y, b)
+            }
+            false => y,
+        }
+    }
+
+    fn heads(&mut self, x: NodeId, heads: usize) -> NodeId {
+        let &[t, width] = &self.g.node(x).ty.shape[..] else {
+            unreachable!()
+        };
+        self.g.reshape(x, &[t, heads, width / heads])
+    }
+
+    fn rows(&mut self, x: NodeId) -> NodeId {
+        let shape = self.g.node(x).ty.shape.clone();
+        self.g.reshape(x, &[shape[0], shape[1] * shape[2]])
+    }
+
+    fn mlp(&mut self, x: NodeId, p: &str, c: &Config) -> NodeId {
+        let h = self.norm(x, &format!("{p}final_layer_norm"), c.width);
+        let h = self.linear(h, &format!("{p}fc1"), c.ffn, true);
+        let h = self.g.gelu(h);
+        let h = self.linear(h, &format!("{p}fc2"), c.width, true);
+        self.g.add(x, h)
+    }
+}
+
+/// The encoder, of `frames` positions (1500 for 30 s): from the
+/// spectrogram `[2 frames, bands]` to the keys and values of the
+/// decoder's attention to it, two outputs per decoder layer.
+fn encoder(c: &Config, frames: usize, matrices: DType) -> Graph {
+    let mut b = Builder {
+        g: Graph::new(),
+        matrices,
+    };
+    let mel = b.g.input("mel", TensorType::f32(&[2 * frames, c.bands]));
+    let x = b.g.im2col(mel, 3, 1);
+    let x = b.linear(x, "model.encoder.conv1", c.width, true);
+    let x = b.g.gelu(x);
+    let x = b.g.im2col(x, 3, 2);
+    let x = b.linear(x, "model.encoder.conv2", c.width, true);
+    let x = b.g.gelu(x);
+    let positions = b.g.input("positions", TensorType::f32(&[frames, c.width]));
+    let mut x = b.g.add(x, positions);
+    for layer in 0..c.encoder_layers {
+        let p = format!("model.encoder.layers.{layer}.");
+        let h = b.norm(x, &format!("{p}self_attn_layer_norm"), c.width);
+        let q = b.linear(h, &format!("{p}self_attn.q_proj"), c.width, true);
+        let k = b.linear(h, &format!("{p}self_attn.k_proj"), c.width, false);
+        let v = b.linear(h, &format!("{p}self_attn.v_proj"), c.width, true);
+        let (q, k, v) = (
+            b.heads(q, c.heads),
+            b.heads(k, c.heads),
+            b.heads(v, c.heads),
+        );
+        let a = b.g.full_attention(q, k, v);
+        let a = b.rows(a);
+        let o = b.linear(a, &format!("{p}self_attn.out_proj"), c.width, true);
+        x = b.g.add(x, o);
+        x = b.mlp(x, &p, c);
+    }
+    let x = b.norm(x, "model.encoder.layer_norm", c.width);
+    let mut outputs = Vec::new();
+    for layer in 0..c.decoder_layers {
+        let p = format!("model.decoder.layers.{layer}.encoder_attn.");
+        outputs.push(b.linear(x, &format!("{p}k_proj"), c.width, false));
+        outputs.push(b.linear(x, &format!("{p}v_proj"), c.width, true));
+    }
+    b.g.set_outputs(&outputs);
+    b.g
+}
+
+/// The decoder, a token per run at position `pos`, attending to the
+/// encoder's keys and values, `cross.{layer}.k` and `.v`: the logits of
+/// the next token.
+fn decoder(c: &Config, frames: usize, matrices: DType) -> Graph {
+    let mut b = Builder {
+        g: Graph::new(),
+        matrices,
+    };
+    let head = c.width / c.heads;
+    let token = b.g.input("token", TensorType::new(&[1], DType::U32));
+    let pos = b.g.input("pos", TensorType::new(&[1], DType::U32));
+    let embed = b.g.parameter(
+        "model.decoder.embed_tokens.weight",
+        TensorType::new(&[c.vocab, c.width], DType::BF16),
+    );
+    let positions = b.g.parameter(
+        "model.decoder.embed_positions.weight",
+        TensorType::f32(&[c.context, c.width]),
+    );
+    let x = b.g.gather(embed, token);
+    let at = b.g.gather(positions, pos);
+    let mut x = b.g.add(x, at);
+    for layer in 0..c.decoder_layers {
+        let p = format!("model.decoder.layers.{layer}.");
+        let h = b.norm(x, &format!("{p}self_attn_layer_norm"), c.width);
+        let q = b.linear(h, &format!("{p}self_attn.q_proj"), c.width, true);
+        let k = b.linear(h, &format!("{p}self_attn.k_proj"), c.width, false);
+        let v = b.linear(h, &format!("{p}self_attn.v_proj"), c.width, true);
+        let (q, k, v) = (
+            b.heads(q, c.heads),
+            b.heads(k, c.heads),
+            b.heads(v, c.heads),
+        );
+        let cache = TensorType::f32(&[c.context, c.heads, head]);
+        let k_cache = b.g.state(&format!("{p}k_cache"), cache.clone());
+        let v_cache = b.g.state(&format!("{p}v_cache"), cache);
+        let k = b.g.write(k_cache, k, pos);
+        let v = b.g.write(v_cache, v, pos);
+        let a = b.g.attention(q, k, v, pos);
+        let a = b.rows(a);
+        let o = b.linear(a, &format!("{p}self_attn.out_proj"), c.width, true);
+        x = b.g.add(x, o);
+
+        let h = b.norm(x, &format!("{p}encoder_attn_layer_norm"), c.width);
+        let q = b.linear(h, &format!("{p}encoder_attn.q_proj"), c.width, true);
+        let q = b.heads(q, c.heads);
+        let cross = TensorType::f32(&[frames, c.heads, head]);
+        let k = b.g.input(&format!("cross.{layer}.k"), cross.clone());
+        let v = b.g.input(&format!("cross.{layer}.v"), cross);
+        let a = b.g.full_attention(q, k, v);
+        let a = b.rows(a);
+        let o = b.linear(a, &format!("{p}encoder_attn.out_proj"), c.width, true);
+        x = b.g.add(x, o);
+        x = b.mlp(x, &p, c);
+    }
+    let x = b.norm(x, "model.decoder.layer_norm", c.width);
+    let logits = b.g.matmul_bt(x, embed);
+    b.g.set_outputs(&[logits]);
+    b.g
+}
+
+/// Speech to text.
+pub struct Whisper {
+    config: Config,
+    frames: usize,
+    mel: Mel,
+    positions: Vec<f32>,
+    encoder: Session,
+    decoder: Session,
+    pub tokenizer: Tokenizer,
+}
+
+impl Whisper {
+    /// The model of `dir`, for audio of up to `frames` 20 ms frames (1500
+    /// for the 30 s it was trained on; fewer run faster, a little less
+    /// accurately). On the NPU unless `cpu`.
+    pub fn load(dir: &Path, frames: usize, cpu: bool) -> Result<Self, String> {
+        let config = Config::load(&dir.join("config.json"))?;
+        let tokenizer = Tokenizer::load(&dir.join("tokenizer.json"))?;
+        let mut weights = Weights::open(dir)?;
+        let new = |g: Graph| match cpu {
+            true => Session::new_cpu(g),
+            false => Session::new(g),
+        };
+        let mut encoder = new(self::encoder(&config, frames, DType::BF16));
+        let mut decoder = new(self::decoder(&config, frames, DType::BF16));
+        let same = |name: &str| Some(name.to_string());
+        weights.bind(&mut encoder, same)?;
+        weights.bind(&mut decoder, same)?;
+        let (positions, _) = weights.read("model.encoder.embed_positions.weight")?;
+        Ok(Self {
+            mel: Mel::new(config.bands),
+            positions: positions[..frames * config.width].to_vec(),
+            config,
+            frames,
+            encoder,
+            decoder,
+            tokenizer,
+        })
+    }
+
+    /// Seconds of audio it hears at most.
+    pub fn seconds(&self) -> f32 {
+        self.frames as f32 / 50.0
+    }
+
+    /// The text of `audio`, at 16 kHz.
+    /// Whether the NPU runs both halves.
+    pub fn on_npu(&self) -> bool {
+        self.encoder.has_npu() && self.decoder.has_npu()
+    }
+
+    pub fn transcribe(&mut self, audio: &[f32]) -> String {
+        let c = &self.config;
+        let profile = std::env::var_os("ASSISTANT_PROFILE").is_some();
+        let start = std::time::Instant::now();
+        let mel = self.mel.compute(audio, 2 * self.frames);
+        let mel_time = start.elapsed();
+        self.encoder.set("mel", &mel);
+        self.encoder.set("positions", &self.positions);
+        self.encoder.run();
+        if profile {
+            eprintln!(
+                "mel {mel_time:?}, encoder {:?} ({} of its operations on the CPU, decoder {})",
+                start.elapsed() - mel_time,
+                self.encoder.cpu_nodes(),
+                self.decoder.cpu_nodes(),
+            );
+        }
+        let start = std::time::Instant::now();
+        for layer in 0..c.decoder_layers {
+            for (i, part) in ["k", "v"].iter().enumerate() {
+                let values = self.encoder.output::<f32>(2 * layer + i);
+                self.decoder.set(&format!("cross.{layer}.{part}"), values);
+            }
+        }
+        self.decoder.reset();
+        let mut prompt = vec![c.start];
+        prompt.extend(&c.forced);
+        // Speech is rarely past 5 tokens a second: more is a loop of the
+        // decoder's, as are phrases that repeat.
+        let seconds = audio.len() as f32 / crate::wav::RATE as f32;
+        let most = prompt.len() + 8 + (seconds.min(self.seconds()) * 5.0) as usize;
+        let mut tokens = Vec::new();
+        let mut token = prompt[0];
+        for pos in 0..c.context.min(most) {
+            self.decoder.set("token", &[token]);
+            self.decoder.set("pos", &[pos as u32]);
+            self.decoder.run();
+            if let Some(&next) = prompt.get(pos + 1) {
+                token = next;
+                continue;
+            }
+            let mut logits = self.decoder.output::<f32>(0).to_vec();
+            // No timestamps or other special tokens, nor the suppressed.
+            logits[c.eos as usize + 1..].fill(f32::NEG_INFINITY);
+            for &id in &c.suppress {
+                logits[id as usize] = f32::NEG_INFINITY;
+            }
+            if pos + 1 == prompt.len() {
+                for &id in &c.begin_suppress {
+                    logits[id as usize] = f32::NEG_INFINITY;
+                }
+            }
+            token = (0..logits.len())
+                .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+                .unwrap() as u32;
+            if token == c.eos {
+                break;
+            }
+            tokens.push(token);
+            if let Some(start) = repeated(&tokens) {
+                tokens.truncate(start);
+                break;
+            }
+        }
+        if profile {
+            eprintln!(
+                "decoder: {} tokens in {:?}",
+                tokens.len() + prompt.len(),
+                start.elapsed()
+            );
+        }
+        let text: Vec<u8> = tokens
+            .iter()
+            .flat_map(|&t| self.tokenizer.decode(t))
+            .collect();
+        String::from_utf8_lossy(&text).trim().to_string()
+    }
+}
+
+/// Where `tokens` began to repeat themselves, if their end is a phrase of
+/// 3 tokens or more said just before.
+fn repeated(tokens: &[u32]) -> Option<usize> {
+    let n = tokens.len();
+    (3..=n / 2)
+        .find_map(|len| (tokens[n - len..] == tokens[n - 2 * len..n - len]).then_some(n - len))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn repeats() {
+        assert_eq!(super::repeated(&[1, 2, 3, 4, 2, 3, 4]), Some(4));
+        assert_eq!(super::repeated(&[1, 1, 1, 1]), None);
+        assert_eq!(super::repeated(&[5, 6, 7, 8]), None);
+    }
+}

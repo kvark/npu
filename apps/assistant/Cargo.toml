@@ -1,0 +1,19 @@
+[package]
+name = "assistant"
+version = "0.1.0"
+edition = "2024"
+description = "Voice questions answered on the NPU: Whisper hears them, Qwen3 answers"
+license = "MIT"
+publish = false
+
+[lib]
+# The library of the Android app, and of the command line.
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+npu = { path = "../.." }
+serde_json = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+log = "0.4"
