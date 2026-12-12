@@ -155,13 +155,22 @@ pub mod command {
     /// units, the routine, chunks of scales a step for `int8` rows or 0,
     /// chunks of the residual, the address of the output, whether `A` is
     /// the residual's row, bytes of the products of a block, bytes from a
-    /// token of the output to the next. See
+    /// token of the output to the next, and for programs that round `x` to
+    /// `bf16`, [`gemm`](super::gemm) flags. See
     /// [`gemm_output`](super::gemm_output).
     ///
     /// The residual streams first, into the output. Then every step: the
     /// step's columns of `x`, a row of each token after the other, the
     /// scales, and a chunk of each block, as for `MATRIX`.
     pub const GEMM: u32 = 7;
+}
+
+/// Flags of a [GEMM](command::GEMM) in programs that round `x` to `bf16`.
+pub mod gemm {
+    /// `x` streams in `bf16`, rounded as the cores round.
+    pub const X_BF16: u32 = 1;
+    /// The output is in `bf16`: rows of tokens of 16 values a unit.
+    pub const OUTPUT_BF16: u32 = 2;
 }
 
 /// Blocks of `int8` rows whose scales fill a chunk.
@@ -934,6 +943,17 @@ fn gemm_parts(a: &mut Coder) {
     let row = (4 * CHUNK) as i32;
     a.emit(movxm(parts, local(memory::PARTS)));
     param(a, chunks, 3);
+    let done = a.label();
+    if a.parts == 1 {
+        let (flags, split) = (R(14), a.label());
+        param(a, flags, 15);
+        a.emit(mova(R(15), 31));
+        a.emit(lshl(flags, flags, R(15)));
+        a.emit(jz(flags, split));
+        gemm_parts_bf16(a);
+        a.emit(jump(done));
+        a.bind(split);
+    }
     each_chunk(a, chunks, x, |a| {
         // Unrolled, for the quads to overlap each other and the next chunk.
         for quad in 0..CHUNK_BYTES as i32 / (4 * row) {
@@ -967,6 +987,49 @@ fn gemm_parts(a: &mut Coder) {
             }
         }
         a.emit(padds(parts, CHUNK_BYTES as i32));
+    });
+    a.bind(done);
+}
+
+/// A step of `x` in `bf16` into [`memory::PARTS`], as high parts: rows of
+/// 32 columns, 16 tokens a chunk. Of four rows, two at a time, lanes of 128
+/// bits in turn make two tokens of each 8 columns.
+fn gemm_parts_bf16(a: &mut Coder) {
+    let (chunks, low_mode, high_mode) = (R(6), R(14), R(15));
+    let (x, parts) = (P(0), P(1));
+    let row = (2 * CHUNK) as i32;
+    a.emit(mova(low_mode, shuffle::ZIP_128_LOW));
+    a.emit(mova(high_mode, shuffle::ZIP_128_HIGH));
+    each_chunk(a, chunks, x, |a| {
+        let quads = CHUNK_BYTES as i32 / (4 * row);
+        for quad in 0..quads {
+            let rows = [X(0), X(1), X(2), X(3)];
+            for (t, &r) in rows.iter().enumerate() {
+                let offset = 4 * row * quad + row * t as i32;
+                a.emit(vlda(low(r), x, offset));
+                a.emit(vlda(high(r), x, offset + 32));
+            }
+            // Of tokens 0 and 1, then 2 and 3: groups 0 and 1, then 2 and 3.
+            let zips = [[X(4), X(5)], [X(6), X(7)]];
+            for (pair, zip) in zips.iter().enumerate() {
+                let (first, second) = (rows[2 * pair], rows[2 * pair + 1]);
+                a.emit(vshuffle(zip[0], first, second, low_mode));
+                a.emit(vshuffle(zip[1], first, second, high_mode));
+            }
+            // Store offsets take 10 bits, signed: two quads at a time.
+            for (pair, zip) in zips.iter().enumerate() {
+                for (k, &z) in zip.iter().enumerate() {
+                    for (h, half) in [low(z), high(z)].into_iter().enumerate() {
+                        let g = 2 * k + h;
+                        let offset = 128 * (CHUNK as i32 / 8) * (quad % 2) + 128 * g as i32;
+                        a.emit(vst(half, parts, offset + 32 * pair as i32));
+                    }
+                }
+            }
+            if quad % 2 == 1 {
+                a.emit(padds(parts, 2 * 128 * (CHUNK as i32 / 8)));
+            }
+        }
     });
 }
 
@@ -1116,6 +1179,13 @@ fn gemm_rows(a: &mut Coder) {
         math::product(a, ENV, v, None, left, right);
     };
     a.emit(movxm(split, local(memory::TILES)));
+    // Whether the output is in `bf16`.
+    let narrow = R(8);
+    if a.parts == 1 {
+        param(a, narrow, 15);
+        a.emit(mova(scalar, -1));
+        a.emit(lshl(narrow, narrow, scalar));
+    }
     param(a, stride, 14);
     param(a, blocks, 6);
     param(a, residual, 12);
@@ -1200,7 +1270,18 @@ fn gemm_rows(a: &mut Coder) {
             a.emit(call(P(4)));
             for d in [D2, D] {
                 a.emit(mov(P(4), y));
-                store_at(a, d, P(4), 0);
+                if a.parts == 1 {
+                    let (wide, stored) = (a.label(), a.label());
+                    a.emit(jz(narrow, wide));
+                    a.emit(vconv_bf16(low(X(10)), d));
+                    a.emit(vst(low(X(10)), P(4), 0));
+                    a.emit(jump(stored));
+                    a.bind(wide);
+                    store_at(a, d, P(4), 0);
+                    a.bind(stored);
+                } else {
+                    store_at(a, d, P(4), 0);
+                }
                 a.emit(add(y, y, stride));
             }
         });

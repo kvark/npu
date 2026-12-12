@@ -65,8 +65,8 @@ pub(super) struct Task {
     /// Core memory that the output streams from.
     pub local: u32,
     /// For rows whose units of 16 values are not after each other: words
-    /// from one to the next.
-    pub apart: Option<usize>,
+    /// from one to the next, and words of a unit.
+    pub apart: Option<(usize, usize)>,
     /// Byte offsets in the pool and lengths in words of the parts of the
     /// first row of the output.
     pub outputs: Vec<(usize, usize)>,
@@ -499,8 +499,19 @@ pub(super) struct Lowerer {
     pub tables: Vec<Table>,
     pub placements: HashMap<NodeId, Vec<Placement>>,
     pub weights_size: usize,
-    /// Bytes of the pool, with the tables.
+    /// Bytes of the pool, with the tables and halves.
     pub pool_size: usize,
+    /// For sessions that round the inputs of GEMMs to `bf16`: copies of
+    /// them so, by value, see [`Lowerer::place_halves`].
+    halves: HashMap<NodeId, Half>,
+}
+
+/// A copy in `bf16` of a value: its offset in the pool, and whether the
+/// host makes it, or the GEMM whose result it is.
+#[derive(Clone, Copy)]
+struct Half {
+    offset: usize,
+    host: bool,
 }
 
 /// A node's value, past reshapes.
@@ -534,6 +545,7 @@ impl Lowerer {
             placements: HashMap::new(),
             weights_size: 0,
             pool_size,
+            halves: HashMap::new(),
         };
 
         // Weights by passes over the rows, then by shares of the cores, in
@@ -771,6 +783,58 @@ impl Lowerer {
         lowerer
     }
 
+    /// Places copies in `bf16` of the inputs of GEMMs, which streams half
+    /// of them: of values that the host makes, as `host` tells, and of the
+    /// results of GEMMs that only GEMMs take, which then go out in `bf16`
+    /// alone.
+    pub fn place_halves(&mut self, graph: &Graph, host: &dyn Fn(NodeId) -> bool) {
+        let mut users = vec![Vec::new(); graph.nodes().len()];
+        for (id, node) in graph.nodes().iter().enumerate() {
+            for &input in &node.inputs {
+                users[input as usize].push(id as NodeId);
+            }
+        }
+        let input = |linear: &Linear| graph.node(linear.products[0]).inputs[0];
+        let gemms: Vec<&Linear> = (self.linears.values())
+            .filter(|linear| {
+                let w = &graph.node(graph.node(linear.products[0]).inputs[1]).ty;
+                gemm(
+                    graph.node(input(linear)).ty.num_elements() / w.shape[1],
+                    w.shape[1],
+                )
+            })
+            .collect();
+        let by_gemms = |id: NodeId| {
+            let products = gemms.iter().flat_map(|l| &l.products);
+            let products: HashSet<NodeId> = products.copied().collect();
+            !graph.outputs().contains(&id)
+                && users[id as usize].iter().all(|u| products.contains(u))
+        };
+        let inputs: Vec<NodeId> = gemms.iter().map(|&l| input(l)).collect();
+        for x in inputs {
+            if self.halves.contains_key(&x) {
+                continue;
+            }
+            let made = gemms
+                .iter()
+                .any(|l| matches!(l.end, End::SwiGlu(mul) if mul == x));
+            let host = host(source(graph, x));
+            if host || made && by_gemms(x) {
+                let offset = self.pool_size;
+                self.pool_size += (graph.node(x).ty.num_elements() * 2).next_multiple_of(64);
+                self.halves.insert(x, Half { offset, host });
+            }
+        }
+    }
+
+    /// The value that a node's operations take in `bf16` from a copy that
+    /// the host makes, and the offset of the copy.
+    pub fn rounded(&self, graph: &Graph, id: NodeId) -> Option<(NodeId, usize)> {
+        let x = graph.node(self.linears.get(&id)?.products[0]).inputs[0];
+        let half = self.halves.get(&x)?;
+        half.host.then_some((x, half.offset))
+    }
+
     /// Why the NPU does not take a node.
     pub fn refusal(&self, graph: &Graph, id: NodeId) -> String {
         if let Some(why) = self.refusals.get(&id) {
@@ -964,15 +1028,27 @@ impl Context<'_> {
             let quads = padded / 4;
             let steps = columns / core::CHUNK;
             let scales = (dtype == DType::Q8) as usize;
+            // Copies in `bf16` that `x` comes from or the output goes to, and
+            // the bytes of their values.
+            let half = |id: NodeId| self.lowerer.halves.get(&id).map(|h| h.offset);
+            let (x_half, out_half) = match linear.end {
+                End::SwiGlu(mul) => (half(x), half(mul)),
+                _ => (half(x), None),
+            };
+            let size = |half: Option<usize>| if half.is_some() { 2 } else { 4 };
+            let (x_size, out_size) = (size(x_half), size(out_half));
+            let flags = x_half.map_or(0, |_| core::gemm::X_BF16)
+                | out_half.map_or(0, |_| core::gemm::OUTPUT_BF16);
             let task = |share: &Share| {
                 let units = share.units;
                 let address = core::gemm_output(padded, units, blocks, residual.is_some()).unwrap();
                 let (start, row) = (share.first * core::BLOCK, units * core::BLOCK * 4);
                 // The output over the products: units apart, tokens together.
                 let block = padded * core::BLOCK * 4;
+                let unit = core::BLOCK * out_size;
                 let (token, apart) = match residual {
                     Some(_) => (row, None),
-                    None => (core::BLOCK * 4, (units > 1).then_some(blocks * block / 4)),
+                    None => (unit, (units > 1).then_some((blocks * block / 4, unit / 4))),
                 };
                 let mut inputs = Vec::new();
                 if let Some(residual) = residual {
@@ -983,12 +1059,13 @@ impl Context<'_> {
                     });
                 }
                 let step = (scales + units * blocks) * core::CHUNK_BYTES;
-                let x = self.offset(x) + first_token * columns * 4;
+                let x = x_half.unwrap_or(self.offset(x)) + first_token * columns * x_size;
+                let x_row = core::CHUNK * x_size;
                 inputs.extend([
                     Input {
-                        rows: Some((core::CHUNK * 4, columns * 4, count)),
-                        repeat: Some((core::CHUNK * 4, steps)),
-                        ..input(ARG_POOL, x, padded * core::CHUNK * 4)
+                        rows: Some((x_row, columns * x_size, count)),
+                        repeat: Some((x_row, steps)),
+                        ..input(ARG_POOL, x, padded * x_row)
                     },
                     Input {
                         repeat: Some((step, steps)),
@@ -999,7 +1076,7 @@ impl Context<'_> {
                     command::GEMM,
                     steps as u32,
                     quads as u32,
-                    core::chunks(padded * core::CHUNK * 4) as u32,
+                    core::chunks(padded * x_row) as u32,
                     (units * blocks) as u32,
                     (units * blocks * quads) as u32,
                     blocks as u32,
@@ -1011,13 +1088,15 @@ impl Context<'_> {
                     residual.is_some() as u32,
                     block as u32,
                     token as u32,
+                    flags,
                 ];
                 let end = start + units * core::BLOCK;
                 let outputs = (results.iter())
                     .filter_map(|&(row, rows, node)| {
                         let (a, b) = (start.max(row), end.min(row + rows));
-                        let offset = self.destination(node) + (first_token * rows + a - row) * 4;
-                        (a < b).then(|| (offset, b - a))
+                        let at = out_half.unwrap_or(self.destination(node));
+                        let offset = at + (first_token * rows + a - row) * out_size;
+                        (a < b).then(|| (offset, (b - a) * out_size / 4))
                     })
                     .collect();
                 Task {
@@ -1032,7 +1111,7 @@ impl Context<'_> {
             Operation {
                 tasks: pass.iter().map(task).collect(),
                 broadcasts: Vec::new(),
-                rows: (count, total * 4),
+                rows: (count, total * out_size),
             }
         };
         let groups = parts(tokens, tokens.div_ceil(linear.tokens));

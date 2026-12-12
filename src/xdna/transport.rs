@@ -586,8 +586,10 @@ fn encode(
     for task in &operation.tasks {
         let tile = core_tile(task.core);
         let words: usize = task.outputs.iter().map(|o| o.1).sum();
-        let unit = core::BLOCK as u32;
-        let apart = |step| vec![(1, unit), (step as u32, words as u32 / unit), (unit, 0)];
+        let apart = |(step, unit): (usize, usize)| {
+            let (step, unit) = (step as u32, unit as u32);
+            vec![(1, unit), (step, words as u32 / unit), (unit, 0)]
+        };
         let output = BufferDescriptor {
             address: task.local,
             length: (words * slot.rows) as u32,

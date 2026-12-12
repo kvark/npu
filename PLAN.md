@@ -61,12 +61,12 @@ In the order of what they take (counts above):
   still most of them.
 - The products, 170 ms: their tiles now load as the first products take
   them, 393 ms for the prompt, not 399. `SessionDesc::bf16_activations`
-  rounds `x` to `bf16`: half the products and less of the parts, yet the
-  prompt takes 385 ms, as the GEMMs are then bound by the stream, of which
-  `x` is 62%, still `f32`. Streamed as `bf16` it would take half: its
-  makers writing it so, the CPU's norms and attention, and the rows of
-  GEMMs whose output only GEMMs take; the cores laying it out as they do
-  its parts.
+  rounds `x` to `bf16`, and streams it so: the host rounds what it makes
+  (6 ms over the prompt) and the gate and up GEMMs write theirs, which
+  only the down GEMM takes. The prompt takes 366 ms, the logits the same
+  bits as with `x` streamed in `f32`. The cores round toward minus
+  infinity, as nothing sets their mode: to the nearest would be better,
+  in both modes, and changes every result a little.
 - The parts, 42 ms: the split of a chunk, unrolled, is 88 cycles of a
   bound of 64 (its conversions and stores share a slot), and took 3 ms off
   the prompt, half what the counts say: without marks the cores are near

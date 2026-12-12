@@ -54,6 +54,9 @@ struct Segment {
     flushed: Vec<Range>,
     invalidated: Vec<Range>,
     dynamic: Vec<Dynamic>,
+    /// Values that the host rounds to `bf16` before, for GEMMs: offsets of
+    /// the value and of its copy, and values.
+    rounded: Vec<(usize, usize, usize)>,
 }
 
 /// A node lowered again for each run: its words, where the transaction is
@@ -264,6 +267,13 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
     })
 }
 
+/// The bits of an `f32` in `bf16`, rounded toward minus infinity, as the
+/// cores round by default.
+fn bf16_floor(bits: u32) -> u16 {
+    let below = (bits >> 31) & (bits & 0xFFFF != 0) as u32;
+    ((bits >> 16) + below) as u16
+}
+
 impl Backend {
     /// Parameters the device keeps elsewhere, which need no space in the
     /// pool: none.
@@ -304,9 +314,15 @@ impl Backend {
         let core = core::program(desc);
         // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
         // tells which nodes depend on it.
-        let lowerer = Lowerer::new(graph, pool_size, &core.routines);
+        let mut lowerer = Lowerer::new(graph, pool_size, &core.routines);
+        if desc.bf16_activations {
+            let host = |id| matches!(lowerer.lower(graph, offsets, id, &|_| 0), Lowered::Cpu);
+            let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
+            lowerer.place_halves(graph, &|id| host[id as usize]);
+        }
         let mut plan = Vec::new();
         let mut segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>> = Vec::new();
+        let mut rounded: Vec<Vec<(usize, usize, usize)>> = Vec::new();
         for id in 0..graph.nodes().len() as NodeId {
             let dynamic = Cell::new(false);
             let position = |_| {
@@ -318,8 +334,17 @@ impl Backend {
                     if !matches!(plan.last(), Some(Step::Npu(_))) {
                         plan.push(Step::Npu(segments.len()));
                         segments.push(Vec::new());
+                        rounded.push(Vec::new());
                     }
                     segments.last_mut().unwrap().push((id, dynamic.get(), ops));
+                    if let Some((x, half)) = lowerer.rounded(graph, id) {
+                        let values = graph.node(x).ty.num_elements();
+                        let copy = (offsets[x as usize], half, values);
+                        let rounded = rounded.last_mut().unwrap();
+                        if !rounded.contains(&copy) {
+                            rounded.push(copy);
+                        }
+                    }
                 }
                 Lowered::Cpu if graph.node(id).op.computes() => plan.push(Step::Cpu(id)),
                 Lowered::Cpu | Lowered::Absorbed => {}
@@ -407,9 +432,8 @@ impl Backend {
             let instructions = context.upload("instructions", Memory::Device, &words);
             (instructions.unwrap(), words.len() as u32)
         };
-        let segments = segments
-            .iter()
-            .map(|nodes| {
+        let segments = (segments.iter().zip(rounded))
+            .map(|(nodes, rounded)| {
                 let mut p = Program::default();
                 let (mut touched, mut written, mut dynamic) = (Vec::new(), Vec::new(), Vec::new());
                 let mut cursor = Cursor::default();
@@ -445,6 +469,7 @@ impl Backend {
                     flushed: overlapping(&host_written, &touched),
                     invalidated: overlapping(&host_read, &written),
                     dynamic,
+                    rounded,
                 }
             })
             .collect();
@@ -652,6 +677,19 @@ impl Backend {
                 .unwrap();
         };
         segment.flushed.iter().for_each(sync);
+        for &(from, to, values) in &segment.rounded {
+            let (from, to) = unsafe { (pool.add(from) as *const u32, pool.add(to) as *mut u16) };
+            let (from, to) = unsafe {
+                (
+                    std::slice::from_raw_parts(from, values),
+                    std::slice::from_raw_parts_mut(to, values),
+                )
+            };
+            for (to, &from) in to.iter_mut().zip(from) {
+                *to = bf16_floor(from);
+            }
+            sync(&(to.as_ptr() as usize - pool as usize, values * 2));
+        }
         let (instructions, words) = (segment.instructions, segment.words);
         self.submit(instructions, words);
         let segment = &self.segments[index];
