@@ -55,3 +55,112 @@ fn attention_over_state() {
     }
     assert_eq!(outputs, [[1.0, 2.0], [2.0, 4.0]]);
 }
+
+fn run(g: Graph, inputs: &[(&str, &[f32])]) -> Vec<f32> {
+    let mut s = Session::new_cpu(g);
+    for (name, data) in inputs {
+        s.set(name, data);
+    }
+    s.run();
+    s.output::<f32>(0).to_vec()
+}
+
+fn close(a: &[f32], b: &[f32], tolerance: f32) {
+    assert_eq!(a.len(), b.len());
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        assert!((x - y).abs() <= tolerance, "{i}: {x} and {y}");
+    }
+}
+
+#[test]
+fn bias_repeats_over_rows() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[2, 3]));
+    let b = g.input("b", TensorType::f32(&[3]));
+    let y = g.add_bias(x, b);
+    g.set_outputs(&[y]);
+    let y = run(
+        g,
+        &[
+            ("x", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            ("b", &[10.0, 20.0, 30.0]),
+        ],
+    );
+    assert_eq!(y, [11.0, 22.0, 33.0, 14.0, 25.0, 36.0]);
+}
+
+#[test]
+fn gelu_values() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[4]));
+    let y = g.gelu(x);
+    g.set_outputs(&[y]);
+    let y = run(g, &[("x", &[0.0, 1.0, -1.0, 3.0])]);
+    // x Φ(x), from tables of the normal distribution.
+    close(&y, &[0.0, 0.8413447, -0.15865526, 2.9959502], 1e-6);
+}
+
+#[test]
+fn layer_norm_values() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 4]));
+    let w = g.input("w", TensorType::f32(&[4]));
+    let b = g.input("b", TensorType::f32(&[4]));
+    let y = g.layer_norm(x, w, b, 0.0);
+    g.set_outputs(&[y]);
+    let inputs = [
+        ("x", &[1.0f32, 2.0, 3.0, 4.0][..]),
+        ("w", &[1.0, 1.0, 2.0, 2.0]),
+        ("b", &[0.0, 1.0, 0.0, 1.0]),
+    ];
+    // Mean 2.5, variance 1.25.
+    let s = 1.25f32.sqrt();
+    close(
+        &run(g, &inputs),
+        &[-1.5 / s, 1.0 - 0.5 / s, 1.0 / s, 1.0 + 3.0 / s],
+        1e-6,
+    );
+}
+
+#[test]
+fn im2col_windows() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[4, 2]));
+    let y = g.im2col(x, 3, 2);
+    g.set_outputs(&[y]);
+    let data: Vec<f32> = (1..=8).map(|i| i as f32).collect();
+    // Rows -1, 0, 1 and 1, 2, 3 of x.
+    let y = run(g, &[("x", &data)]);
+    assert_eq!(
+        y,
+        [0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    );
+}
+
+/// Full attention of a query is causal attention from the last row.
+#[test]
+fn full_attention_sees_all_rows() {
+    let build = |full: bool| {
+        let mut g = Graph::new();
+        let q = g.input("q", TensorType::f32(&[1, 2, 2]));
+        let k = g.input("k", TensorType::f32(&[3, 1, 2]));
+        let v = g.input("v", TensorType::f32(&[3, 1, 2]));
+        let y = if full {
+            g.full_attention(q, k, v)
+        } else {
+            let pos = g.parameter("pos", TensorType::new(&[1], DType::U32));
+            g.attention(q, k, v, pos)
+        };
+        g.set_outputs(&[y]);
+        let mut s = Session::new_cpu(g);
+        s.set("q", &[0.5f32, -1.0, 1.0, 2.0]);
+        s.set("k", &[1.0f32, 0.0, 0.0, 1.0, -1.0, 1.0]);
+        s.set("v", &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        if !full {
+            s.set("pos", &[2u32]);
+        }
+        s.run();
+        s.output::<f32>(0).to_vec()
+    };
+    assert_eq!(build(true), build(false));
+}

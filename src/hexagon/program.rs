@@ -22,12 +22,18 @@ pub(super) const SYMBOL: &str = "npu_skel_handle_invoke";
 /// Words of a command: its operation, then its parameters.
 pub(super) const COMMAND_WORDS: usize = 16;
 /// Words of the arguments of a run before its commands: the worker, the
-/// number of workers, the number of commands, and the offset of the
-/// worker's scratch memory in the pool, aligned to vectors.
+/// number of workers, the number of commands, the offset of the worker's
+/// scratch memory in the pool, aligned to vectors.
 pub(super) const HEADER_WORDS: usize = 4;
 
 /// The method of the module that runs commands, after open (0) and close
-/// (1). It takes two buffers: the header and the commands, then the pool.
+/// (1). It takes a buffer, the header then the commands, and for worker 0,
+/// the pool. The others find the pool where worker 0 leaves it.
+///
+/// Only one call passes the pool: FastRPC maps a buffer again for each call
+/// at once, and four calls of a pool of 700 MiB would fill the DSP's
+/// address space. That call keeps the DSP's caches coherent with the
+/// host's for all, which share them.
 pub(super) const RUN: u32 = 2;
 
 /// The method that readies the HMX unit, once: it takes the size of VTCM
@@ -77,6 +83,8 @@ const DATA_SIZE: usize = 128;
 pub(super) const DATA_CONTEXT: usize = 8;
 pub(super) const DATA_VTCM: usize = 12;
 const DATA_VTCM_SIZE: usize = 16;
+/// The pool of the run, as worker 0 has it.
+const DATA_POOL: usize = 20;
 const POWER_CONTEXT: usize = 64;
 
 fn r(n: u8) -> R {
@@ -157,19 +165,32 @@ fn dispatcher(a: &mut Asm, table: Label) {
         a.memd_st(SP, 8 * i as i32, D(pair)).end();
     }
     a.memw(r(7), r(3), 8).end();
-    a.memw_st(SP, STATE + 16, r(7)).end();
     a.memw(r(3), r(3), 0).end();
     a.memw(r(4), r(3), 0).end();
     a.memw(r(5), r(3), 4).end();
     a.memw(r(6), r(3), 8).end();
     a.memw(r(8), r(3), 12).end();
-    a.add(r(8), r(8), r(7)).end();
-    a.memw_st(SP, STATE + 20, r(8)).end();
     a.addi(r(3), r(3), 4 * HEADER_WORDS as i32).end();
     a.memw_st(SP, STATE, r(3)).end();
     a.memw_st(SP, STATE + 4, r(6)).end();
     a.memw_st(SP, STATE + 8, r(4)).end();
     a.memw_st(SP, STATE + 12, r(5)).end();
+    a.memw_st(SP, STATE + 20, r(8)).end();
+    // Worker 0 has the pool: the others take it past a barrier.
+    let told = a.label();
+    a.cmp_eqi(P0, r(4), 0).end();
+    a.jump_unless(P0, told).end();
+    a.adr_data(r(9), DATA_POOL).end();
+    a.memw_st(r(9), 0, r(7)).end();
+    a.bind(told);
+    a.tfr(r(2), r(5)).end();
+    barrier(a, r(2));
+    a.adr_data(r(9), DATA_POOL).end();
+    a.memw(r(7), r(9), 0).end();
+    a.memw_st(SP, STATE + 16, r(7)).end();
+    a.memw(r(8), SP, STATE + 20).end();
+    a.add(r(8), r(8), r(7)).end();
+    a.memw_st(SP, STATE + 20, r(8)).end();
 
     let next = a.label();
     let done = a.label();

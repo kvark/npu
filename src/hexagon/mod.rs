@@ -57,7 +57,13 @@ fn query() -> Option<Device> {
         return None;
     }
     let cap = |attribute| sys::capability(CDSP, attribute);
-    if cap(Attribute::DomainSupport) != Some(1) {
+    // Apps may hear of no compute DSP until they open a session on it,
+    // through the vendor's DSP service.
+    if cap(Attribute::DomainSupport) != Some(1) && module().is_none() {
+        log::warn!(
+            "Hexagon: no compute DSP: {:?}",
+            cap(Attribute::DomainSupport)
+        );
         return None;
     }
     let mut details = Vec::new();
@@ -169,8 +175,8 @@ static RUN: Mutex<()> = Mutex::new(());
 #[cfg(target_os = "android")]
 struct Job {
     args: Vec<u8>,
-    pool: *mut u8,
-    size: usize,
+    /// The pool, for worker 0.
+    pool: Option<(*mut u8, usize)>,
 }
 
 #[cfg(target_os = "android")]
@@ -178,9 +184,14 @@ unsafe impl Send for Job {}
 
 #[cfg(target_os = "android")]
 fn call(module: &Module, job: &Job) -> Result<(), i32> {
-    // The pool stays alive and unmoved until every worker is done.
-    let pool = unsafe { std::slice::from_raw_parts_mut(job.pool, job.size) };
-    module.invoke(program::RUN, &[&job.args], &mut [pool])
+    match job.pool {
+        // The pool stays alive and unmoved until every worker is done.
+        Some((ptr, size)) => {
+            let pool = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+            module.invoke(program::RUN, &[&job.args], &mut [pool])
+        }
+        None => module.invoke(program::RUN, &[&job.args], &mut []),
+    }
 }
 
 /// Workers past the first, which is the thread of the run.
@@ -240,6 +251,14 @@ pub(crate) struct Backend {
 
 #[cfg(target_os = "android")]
 impl Backend {
+    /// Weights that only HMX reads, from packed copies.
+    pub(crate) fn unstored(graph: &Graph) -> Vec<NodeId> {
+        match found() {
+            Some(_) => plan::hmx_only(graph, hmx(), workers()),
+            None => Vec::new(),
+        }
+    }
+
     /// The backend of `graph`, whose values take `size` bytes at `offsets`,
     /// and the steps of a run; `None` without a DSP, or if it would run
     /// nothing.
@@ -256,6 +275,26 @@ impl Backend {
             }
         };
         unsafe { pool.ptr.write_bytes(0, plan.size) };
+        // A run of nothing, by one worker, tells whether the DSP takes the
+        // pool, before workers wait for one another on it.
+        let probe = Job {
+            args: [0, 1, 0, 0]
+                .iter()
+                .flat_map(|w: &u32| w.to_le_bytes())
+                .collect(),
+            pool: Some((pool.ptr, pool.size)),
+        };
+        let probed = {
+            let _turn = RUN.lock().unwrap_or_else(|e| e.into_inner());
+            call(module, &probe)
+        };
+        if let Err(e) = probed {
+            log::warn!(
+                "Hexagon: a pool of {} bytes is not for the DSP: {e:#x}",
+                pool.size
+            );
+            return None;
+        }
         let steps = std::mem::take(&mut plan.steps);
         let workers = Workers::new(module, count);
         let backend = Self {
@@ -377,11 +416,10 @@ impl Backend {
         let job = |worker: usize| {
             let scratch = self.plan.scratch + worker * self.plan.scratch_size;
             let header = [worker, self.count, commands.len(), scratch].map(|w| w as u32);
-            let words = header.iter().chain(commands.iter().flatten());
+            let words = header.into_iter().chain(commands.iter().flatten().copied());
             Job {
                 args: words.flat_map(|w| w.to_le_bytes()).collect(),
-                pool: self.pool.ptr,
-                size: self.pool.size,
+                pool: (worker == 0).then_some((self.pool.ptr, self.pool.size)),
             }
         };
         let _turn = RUN.lock().unwrap_or_else(|e| e.into_inner());

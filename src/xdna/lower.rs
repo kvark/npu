@@ -616,8 +616,10 @@ impl Context<'_> {
         match node.op {
             Op::Add | Op::Mul | Op::Silu => {
                 let count = node.ty.num_elements();
-                let supported = (node.inputs.iter()).all(|&i| graph.node(i).ty.dtype == DType::F32)
-                    && count.is_multiple_of(16);
+                let supported = (node.inputs.iter()).all(|&i| {
+                    let ty = &graph.node(i).ty;
+                    ty.dtype == DType::F32 && ty.num_elements() == count
+                }) && count.is_multiple_of(16);
                 if !supported {
                     return None;
                 }

@@ -44,6 +44,29 @@ pub struct Session {
     plan: Vec<Step>,
     /// Inputs, parameters and states by name.
     names: HashMap<String, NodeId>,
+    /// Parameters without space in the pool, which only the NPU reads, from
+    /// copies of its own.
+    unstored: Vec<NodeId>,
+}
+
+/// Offsets of the values of `graph` in a pool, and its size, leaving out
+/// `unstored` parameters.
+fn layout(graph: &Graph, unstored: &[NodeId]) -> (Vec<usize>, usize) {
+    let mut offsets = Vec::with_capacity(graph.nodes().len());
+    let mut size = 0;
+    for (id, node) in graph.nodes().iter().enumerate() {
+        let offset = match node.op.alias() {
+            Some(input) => offsets[node.inputs[input] as usize],
+            None if unstored.contains(&(id as NodeId)) => 0,
+            None => {
+                let offset = size;
+                size += node.ty.size().next_multiple_of(ALIGNMENT);
+                offset
+            }
+        };
+        offsets.push(offset);
+    }
+    (offsets, size)
 }
 
 impl Session {
@@ -58,19 +81,8 @@ impl Session {
     }
 
     fn with_npu(graph: Graph, npu: bool) -> Self {
-        let mut offsets = Vec::with_capacity(graph.nodes().len());
-        let mut size = 0;
         let mut names = HashMap::new();
         for (id, node) in graph.nodes().iter().enumerate() {
-            let offset = match node.op.alias() {
-                Some(input) => offsets[node.inputs[input] as usize],
-                None => {
-                    let offset = size;
-                    size += node.ty.size().next_multiple_of(ALIGNMENT);
-                    offset
-                }
-            };
-            offsets.push(offset);
             if let Op::Input { ref name } | Op::Parameter { ref name } | Op::State { ref name } =
                 node.op
             {
@@ -80,20 +92,26 @@ impl Session {
         }
 
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
-        if npu && let Some((backend, plan)) = crate::device::Backend::new(&graph, &offsets, size) {
-            let base = backend.pool();
-            unsafe { base.write_bytes(0, size) };
-            backend.flush(0, size);
-            return Self {
-                graph,
-                offsets,
-                pool: Pool::Npu(Box::new(backend)),
-                base,
-                plan,
-                names,
-            };
+        if npu {
+            let unstored = crate::device::Backend::unstored(&graph);
+            let (offsets, size) = layout(&graph, &unstored);
+            if let Some((backend, plan)) = crate::device::Backend::new(&graph, &offsets, size) {
+                let base = backend.pool();
+                unsafe { base.write_bytes(0, size) };
+                backend.flush(0, size);
+                return Self {
+                    graph,
+                    offsets,
+                    pool: Pool::Npu(Box::new(backend)),
+                    base,
+                    plan,
+                    names,
+                    unstored,
+                };
+            }
         }
         let _ = npu;
+        let (offsets, size) = layout(&graph, &[]);
         let mut host = vec![[0; ALIGNMENT]; size / ALIGNMENT].into_boxed_slice();
         let base = host.as_mut_ptr() as *mut u8;
         let plan = (0..graph.nodes().len() as NodeId)
@@ -107,6 +125,7 @@ impl Session {
             base,
             plan,
             names,
+            unstored: Vec::new(),
         }
     }
 
@@ -128,7 +147,10 @@ impl Session {
     }
 
     fn bytes_mut(&mut self, id: NodeId) -> &mut [u8] {
-        let size = self.graph.node(id).ty.size();
+        let size = match self.unstored.contains(&id) {
+            true => 0,
+            false => self.graph.node(id).ty.size(),
+        };
         unsafe { std::slice::from_raw_parts_mut(self.base.add(self.offsets[id as usize]), size) }
     }
 
@@ -142,16 +164,41 @@ impl Session {
     /// Sets an input, parameter or state from its raw little-endian bytes.
     pub fn set_bytes(&mut self, name: &str, data: &[u8]) {
         let id = self.named(name);
+        let size = self.graph.node(id).ty.size();
+        assert_eq!(size, data.len(), "Size of '{name}' differs");
         let bytes = self.bytes_mut(id);
-        assert_eq!(bytes.len(), data.len(), "Size of '{name}' differs");
-        bytes.copy_from_slice(data);
+        let stored = bytes.len();
+        bytes.copy_from_slice(&data[..stored]);
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         if let Pool::Npu(ref mut backend) = self.pool {
             backend.set_parameter(&self.graph, id, data);
             // Runs make inputs visible to the NPU.
-            if !matches!(self.graph.node(id).op, Op::Input { .. }) {
+            if !matches!(self.graph.node(id).op, Op::Input { .. }) && stored > 0 {
                 backend.flush(self.offsets[id as usize], data.len());
             }
+        }
+    }
+
+    /// Sets part of a state or an input, from byte `offset` of its value:
+    /// such as rows of a cache.
+    pub fn set_bytes_at(&mut self, name: &str, offset: usize, data: &[u8]) {
+        let id = self.named(name);
+        let op = &self.graph.node(id).op;
+        assert!(
+            matches!(op, Op::State { .. } | Op::Input { .. }),
+            "'{name}' is set in parts, so it must be a state or an input"
+        );
+        let bytes = self.bytes_mut(id);
+        assert!(
+            offset + data.len() <= bytes.len(),
+            "Past the end of '{name}'"
+        );
+        bytes[offset..offset + data.len()].copy_from_slice(data);
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        if let Pool::Npu(ref backend) = self.pool
+            && matches!(self.graph.node(id).op, Op::State { .. })
+        {
+            backend.flush(self.offsets[id as usize] + offset, data.len());
         }
     }
 
