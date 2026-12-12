@@ -44,6 +44,9 @@ pub struct SessionDesc {
     /// compile and to find again: by default, in the user's temporary
     /// directory as the system gives it.
     pub programs: PathBuf,
+    /// Whether the NPU's cores count the cycles of each phase of their
+    /// work, for [`Session::timing`]. Takes some of their time.
+    pub timing: bool,
 }
 
 impl Default for SessionDesc {
@@ -55,6 +58,7 @@ impl Default for SessionDesc {
         Self {
             npu: true,
             programs,
+            timing: false,
         }
     }
 }
@@ -188,6 +192,16 @@ impl Session {
     /// Whether operations run on an NPU.
     pub fn has_npu(&self) -> bool {
         !matches!(self.pool, Pool::Host { .. })
+    }
+
+    /// Cycles the NPU's cores counted, if the descriptor asked: for each
+    /// phase of their work and of waiting in it, the cycles of each core.
+    pub fn timing(&self) -> Vec<(String, Vec<u64>)> {
+        match self.pool {
+            Pool::Host { .. } => Vec::new(),
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+            Pool::Npu(ref backend) => backend.timing(),
+        }
     }
 
     /// How many operations run on the CPU.

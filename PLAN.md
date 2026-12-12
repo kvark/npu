@@ -25,6 +25,16 @@ remain with no products, parts or rows: the streams, about 1.9 MB a core at
 3.8 GB/s, and commands. Products add 184 us, the rows 113, the parts 69.
 Each core streams all of `x`: 62% of what it streams.
 
+What the cores do, counted by their own clocks (`SessionDesc::timing`, or
+`smollm2 --timing`), over the prompt of 512 tokens, per core: products 170 M
+cycles (about ms), the rows 115, the parts 42, idle between commands 28,
+waiting for the last output to go 7, waiting for the stream about 0. Marks
+take about 75 cycles a buffer, taken out of these; the prompt takes 0.49 s
+with them. So GEMMs are bound by the cores' work, not by the stream: the
+skipped parts were what streams overlap. The products run at about 64% of
+the multiplier's peak, and half of them are of the low parts of `x`, which
+keep it `f32`. Every core splits all of `x` into its parts.
+
 ### B. `x` through the memory tiles: tried, no gain
 
 Built and correct (same text), then set aside, 2026-12-11. Each step of `x`
@@ -38,20 +48,23 @@ from a load of whole rows; the cores split it in place in `IN[0]` and
   costs about 59 us, not the 10 us its bytes take: the GEMM after it waits
   for the one before to be done to be set up.
 - The prompt of 512 tokens: 0.53 s, not 0.44.
-- Without products a GEMM of 64 tokens took 60 us, with them 116: the
-  products, 46 us, overlapped none of the packets. Not the banks of core
-  memory (input buffers on banks of their own changed nothing); why is
-  open. Before B they overlap about half.
-
-What it would take: loads inside the GEMM, not between (each core copies
-its share of `x` out before its products), and products that overlap the
-packets. Until the second is understood, the first is not worth it.
+- Without products a GEMM of 64 tokens took 60 us, with them 116. The
+  counts (above) say why: the cores never wait for the packets, before B
+  or with it, and their products are their own work. A lighter stream
+  cannot help a GEMM until the cores take less.
 
 ### C. The cores
 
-Silu of two vectors at a time, as its chains are bound by latency; the pass
-over rows. The CPU's 70 to 80 ms of attention, norms and rope stay, with the
-NPU idle: 0.2 s needs them off the path.
+In the order of what they take (counts above):
+- The rows, 115 ms: silu of two vectors at a time, as its chains are bound
+  by latency, and the rest of the pass.
+- The products, 170 ms: closer to the multiplier's peak. `x` in `bf16`
+  alone would halve them and drop the parts, at a cost in precision: a
+  choice for the descriptor, not made yet.
+- The parts, 42 ms: split once, not on every core, as `x` is made.
+
+The CPU's 70 to 80 ms of attention, norms and rope stay, with the NPU idle:
+0.2 s needs them off the path.
 
 After each step: `cargo test --release`, the same text (`bf16` and `int8`),
 the prompt of 512 tokens, and tokens/s.

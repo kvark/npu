@@ -48,7 +48,9 @@ cargo run --release --example smollm2 -- ~/models/SmolLM2-135M "The capital of F
 cargo run --release --example smollm2 -- --cpu ~/models/SmolLM2-135M "The capital of France is"
 ```
 
-`--int8` quantizes the matrices to `int8`, with a scale per row.
+`--int8` quantizes the matrices to `int8`, with a scale per row. `--timing`
+has the NPU's cores count the cycles of each phase of their work
+(`SessionDesc::timing`), and prints them.
 
 On a Ryzen 7 7840HS, all of the model but the embedding lookup runs on the
 NPU as it generates, a submission per token. Over a prompt, the NPU runs the

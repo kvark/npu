@@ -393,6 +393,11 @@ impl Backend {
         }
     }
 
+    /// The Neural Engine counts no cycles.
+    pub(crate) fn timing(&self) -> Vec<(String, Vec<u64>)> {
+        Vec::new()
+    }
+
     /// Why the Neural Engine does not take a node.
     pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
         let why = match graph.node(id).op {

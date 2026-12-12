@@ -180,6 +180,25 @@ pub(super) fn load((offset, bytes): Range) -> Operation {
     }
 }
 
+/// The cores' counts of time, to `offset` in the pool, see
+/// [`core::timing`].
+pub(super) fn times(offset: usize) -> Operation {
+    let words = core::timing::WORDS;
+    let task = |core| Task {
+        core,
+        command: vec![command::TIMES],
+        inputs: Vec::new(),
+        local: memory::TIMES,
+        apart: None,
+        outputs: vec![(offset + core * words * 4, words)],
+    };
+    Operation {
+        tasks: (0..CORES).map(task).collect(),
+        broadcasts: Vec::new(),
+        rows: (1, 0),
+    }
+}
+
 /// Whether products of `tokens` by rows of `columns` take a GEMM: past two
 /// tokens, with the steps of their columns in the iterations of a
 /// descriptor.

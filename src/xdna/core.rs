@@ -11,7 +11,7 @@
 //! the host passes the routine's address in the command.
 
 use super::math::{self, Env, Left, Right, high, low};
-use crate::aie2::{Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, isa::Reg::*, isa::*};
+use crate::aie2::{Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, Label, isa::Reg::*, isa::*};
 
 /// Core memory.
 pub mod memory {
@@ -19,6 +19,8 @@ pub mod memory {
     pub const OWN: u32 = 0x0000;
     /// See [`math::table`](super::math::table).
     pub const CONSTANTS: u32 = 0x0100;
+    /// Cycles the core counts, see [`timing`](super::timing).
+    pub const TIMES: u32 = 0x0700;
     /// `INT8_OFFSET` times the sum of each token of matrix products.
     pub const SUMS: u32 = 0x0780;
     /// Tables and inputs of kernels: the weights of an RMS norm.
@@ -50,7 +52,8 @@ pub mod memory {
     /// of each unit's last block, or follows them if it has a residual.
     pub const ACCS: u32 = IN[0];
 }
-const _: () = assert!(memory::CONSTANTS + math::TABLE_BYTES <= memory::SUMS);
+const _: () = assert!(memory::CONSTANTS + math::TABLE_BYTES <= memory::TIMES);
+const _: () = assert!(memory::TIMES + 4 * timing::WORDS as u32 <= memory::SUMS);
 /// Longest row of a matrix product, by the weights of its RMS norm.
 pub const MAX_COLUMNS: usize = (memory::TILES - memory::X) as usize / 2;
 /// Most tokens of a matrix product, by their sums and tiles.
@@ -140,6 +143,8 @@ pub mod command {
     pub const ATTENTION: u32 = 5;
     /// Values from the stream as they are: chunks.
     pub const LOAD: u32 = 6;
+    /// The core's [`timing`](super::timing) as output.
+    pub const TIMES: u32 = 8;
     /// Products of tokens of `x`, a multiple of 8, with blocks of 16 rows
     /// of `W` in `bf16`, in units through a routine as for [`MATRIX`].
     /// Words: steps of [`CHUNK`](super::CHUNK) columns, tokens / 4, chunks
@@ -177,7 +182,7 @@ pub fn own_command(index: usize) -> u32 {
 pub fn input_bytes(command: &[u32]) -> usize {
     let word = |i: usize| command[i] as usize;
     let chunks = match command[0] {
-        command::NOP | command::MAP => 0,
+        command::NOP | command::MAP | command::TIMES => 0,
         command::MATRIX => {
             let blocks = word(10) * word(11);
             let scales = word(12) * blocks.div_ceil(SCALED_BLOCKS);
@@ -204,6 +209,141 @@ pub enum Routine {
     SiluMul,
 }
 const ROUTINES: usize = 5;
+
+/// Cycles the core counts when a session asks: in each phase of its work,
+/// and in each waiting for its stream, in that order in [`memory::TIMES`].
+/// A mark charges the cycles since the last to the open phase.
+pub mod timing {
+    pub const PHASES: [&str; 10] = [
+        "idle",
+        "other",
+        "matrix",
+        "attention",
+        "gemm output",
+        "gemm",
+        "gemm parts",
+        "gemm scales",
+        "gemm products",
+        "gemm rows",
+    ];
+    pub const IDLE: usize = 0;
+    pub const OTHER: usize = 1;
+    pub const MATRIX: usize = 2;
+    pub const ATTENTION: usize = 3;
+    /// Waiting for the last output to go.
+    pub const OUTPUT: usize = 4;
+    pub const GEMM: usize = 5;
+    pub const PARTS: usize = 6;
+    pub const SCALES: usize = 7;
+    pub const PRODUCTS: usize = 8;
+    pub const ROWS: usize = 9;
+    /// Words of the output: the counts, then the cycle of the last mark,
+    /// the address of the open count, and registers that marks keep.
+    pub const WORDS: usize = 32;
+    pub(super) const LAST: usize = 2 * PHASES.len();
+    pub(super) const OPEN: usize = LAST + 1;
+    pub(super) const KEPT: usize = OPEN + 1;
+}
+
+/// The assembler of the program, and the routines of its marks of time
+/// if it counts it.
+struct Coder {
+    assembler: Assembler,
+    marks: Option<Marks>,
+}
+
+impl std::ops::Deref for Coder {
+    type Target = Assembler;
+    fn deref(&self) -> &Assembler {
+        &self.assembler
+    }
+}
+
+impl std::ops::DerefMut for Coder {
+    fn deref_mut(&mut self) -> &mut Assembler {
+        &mut self.assembler
+    }
+}
+
+/// Routines that charge the cycles since the last mark to the open count,
+/// see [`timing`], and keep every register.
+#[derive(Clone, Copy)]
+struct Marks {
+    /// Then opens the count `R(28)` points to.
+    open: Label,
+    /// Then acquires a full input buffer, its wait charged to the waits of
+    /// the open phase.
+    acquire: Label,
+}
+
+/// Opens `phase`, see [`timing`]. Takes `R(28)`.
+fn open(a: &mut Coder, phase: usize) {
+    let Some(marks) = a.marks else {
+        return;
+    };
+    a.emit(movxm(R(28), local(memory::TIMES) + 4 * phase as u32));
+    a.emit(call_label(marks.open));
+}
+
+/// Acquires a full input buffer.
+fn acquire_input(a: &mut Coder) {
+    match a.marks {
+        Some(marks) => a.emit(call_label(marks.acquire)),
+        None => a.emit(acquire(lock(lock::W_FULL), MINUS_ONE)),
+    }
+}
+
+/// The routines of [`Marks`]. They take the pointer to the constants to
+/// [`memory::TIMES`] for a while, and keep every register.
+fn marks(a: &mut Assembler, marks: Marks) {
+    let (taken, now, elapsed, open) = (R(28), R(30), R(29), P(5));
+    let kept = [taken, now, R(31), elapsed, open];
+    let times = CONSTANTS;
+    let shift = (memory::TIMES - memory::CONSTANTS) as i32 - 1024;
+    let word = |index: usize| 4 * index as i32;
+    let keep = |a: &mut Assembler| {
+        a.emit(padda(times, shift));
+        for (i, &reg) in kept.iter().enumerate() {
+            a.emit(st(reg, times, word(timing::KEPT + i)));
+        }
+    };
+    let restore = |a: &mut Assembler| {
+        for (i, &reg) in kept.iter().enumerate() {
+            a.emit(lda(reg, times, word(timing::KEPT + i)));
+        }
+        a.emit(padda(times, -shift));
+    };
+    // Leaves the address of the open count in `open`.
+    let charge = |a: &mut Assembler| {
+        a.emit(mov_cycles(now));
+        a.emit(lda(elapsed, times, word(timing::LAST)));
+        a.emit(st(now, times, word(timing::LAST)));
+        a.emit(sub(elapsed, now, elapsed));
+        a.emit(lda(open, times, word(timing::OPEN)));
+        a.emit(lda(taken, open, 0));
+        a.emit(add(taken, taken, elapsed));
+        a.emit(st(taken, open, 0));
+    };
+    let waits = 4 * timing::PHASES.len() as i32;
+    a.bind(marks.open);
+    keep(a);
+    charge(a);
+    a.emit(lda(taken, times, word(timing::KEPT)));
+    a.emit(st(taken, times, word(timing::OPEN)));
+    restore(a);
+    a.emit(ret());
+    a.bind(marks.acquire);
+    keep(a);
+    charge(a);
+    a.emit(padda(open, waits));
+    a.emit(st(open, times, word(timing::OPEN)));
+    a.emit(acquire(lock(lock::W_FULL), MINUS_ONE));
+    charge(a);
+    a.emit(padda(open, -waits));
+    a.emit(st(open, times, word(timing::OPEN)));
+    restore(a);
+    a.emit(ret());
+}
 
 /// A core's program, with the addresses of its routines.
 pub struct Core {
@@ -295,8 +435,16 @@ pub fn input_address(index: usize, offset: usize) -> u32 {
     local(memory::IN[index]) + offset as u32
 }
 
-pub fn program() -> Core {
-    let mut a = Assembler::default();
+/// The program, which counts time if `timing`.
+pub fn program(timing: bool) -> Core {
+    let mut a = Coder {
+        assembler: Assembler::default(),
+        marks: None,
+    };
+    if timing {
+        let (open, acquire) = (a.label(), a.label());
+        a.marks = Some(Marks { open, acquire });
+    }
     a.emit(mova(MINUS_ONE, -1));
     a.emit(mova(ONE, 1));
     a.emit(mova(MODE_BF16, MODE_BF16_ELEMENTWISE));
@@ -309,6 +457,17 @@ pub fn program() -> Core {
     a.emit(lda(COMMAND_POINTER, P(0), 0));
     a.emit(movxm(NEXT, local(memory::W[0])));
     a.emit(movxm(CONSTANTS, local(memory::CONSTANTS) + 1024));
+    if timing {
+        let times = P(1);
+        a.emit(movxm(times, local(memory::TIMES)));
+        for i in 0..timing::LAST.div_ceil(8) {
+            a.emit(vst(low(ZEROS), times, 32 * i as i32));
+        }
+        a.emit(movxm(R(28), local(memory::TIMES) + 4 * timing::IDLE as u32));
+        a.emit(st(R(28), times, 4 * timing::OPEN as i32));
+        a.emit(mov_cycles(R(28)));
+        a.emit(st(R(28), times, 4 * timing::LAST as i32));
+    }
     // Take a command, with what it takes, and its kernel.
     let top = a.label();
     a.bind(top);
@@ -316,9 +475,10 @@ pub fn program() -> Core {
     for _ in 0..PACKETS {
         a.emit(acquire(lock(lock::IN_FULL), MINUS_ONE));
     }
+    open(&mut a, timing::OTHER);
     a.emit(lda(kernel, COMMAND_POINTER, 0));
-    type Kernel = fn(&mut Assembler);
-    let kernels: [(u32, Kernel); 7] = [
+    type Kernel = fn(&mut Coder);
+    let kernels: [(u32, Kernel); 8] = [
         (command::MATRIX, matrix),
         (command::GEMM, gemm),
         (command::MAP, map),
@@ -326,6 +486,7 @@ pub fn program() -> Core {
         (command::ROPE, rope),
         (command::ATTENTION, attention),
         (command::LOAD, load_values),
+        (command::TIMES, times),
     ];
     let (labels, finish): (Vec<_>, _) = (kernels.iter().map(|_| a.label()).collect(), a.label());
     for (&(id, _), &label) in kernels.iter().zip(&labels) {
@@ -342,6 +503,7 @@ pub fn program() -> Core {
     for _ in 0..PACKETS {
         a.emit(release(lock(lock::IN_FREE), ONE));
     }
+    open(&mut a, timing::IDLE);
     a.emit(jump(top));
 
     let routines = [(); ROUTINES].map(|_| a.label());
@@ -369,7 +531,10 @@ pub fn program() -> Core {
     math::multiply(&mut a, ENV, D, A, B);
     a.emit(ret());
 
-    let code = a.finish();
+    if let Some(routines) = a.marks {
+        marks(&mut a, routines);
+    }
+    let code = a.assembler.finish();
     Core {
         routines: routines.map(|label| code.address(label)),
         code: code.bytes,
@@ -377,7 +542,7 @@ pub fn program() -> Core {
 }
 
 /// `d = 1 / (1 + exp(-x))`
-fn sigmoid(a: &mut Assembler, d: Reg, x: Reg) {
+fn sigmoid(a: &mut Coder, d: Reg, x: Reg) {
     let (e, one) = (Bm(3), Bm(4));
     math::exp(a, ENV, e, x, true);
     math::load_acc(a, ENV, one, math::ONE);
@@ -385,19 +550,19 @@ fn sigmoid(a: &mut Assembler, d: Reg, x: Reg) {
     math::reciprocal(a, ENV, d, e);
 }
 
-fn copy_acc(a: &mut Assembler, d: Reg, s: Reg) {
+fn copy_acc(a: &mut Coder, d: Reg, s: Reg) {
     a.emit(vmov_x(X(10), s));
     a.emit(vmov_x(d, X(10)));
 }
 
 /// Runs `body` on each of `chunks` chunks of input, which must not be zero,
 /// `p` pointing at it.
-fn each_chunk(a: &mut Assembler, chunks: Reg, p: Reg, body: impl FnOnce(&mut Assembler)) {
+fn each_chunk(a: &mut Coder, chunks: Reg, p: Reg, body: impl FnOnce(&mut Coder)) {
     let (count, scalar) = (R(23), R(25));
     a.emit(mov(count, chunks));
     let top = a.label();
     a.bind(top);
-    a.emit(acquire(lock(lock::W_FULL), MINUS_ONE));
+    acquire_input(a);
     a.emit(mov(p, NEXT));
     body(a);
     a.emit(release(lock(lock::W_FREE), ONE));
@@ -416,7 +581,7 @@ fn each_chunk(a: &mut Assembler, chunks: Reg, p: Reg, body: impl FnOnce(&mut Ass
 }
 
 /// Runs `body` `count` times, which must not be zero.
-fn repeat(a: &mut Assembler, count: Reg, body: impl FnOnce(&mut Assembler)) {
+fn repeat(a: &mut Coder, count: Reg, body: impl FnOnce(&mut Coder)) {
     let top = a.label();
     a.bind(top);
     body(a);
@@ -425,14 +590,14 @@ fn repeat(a: &mut Assembler, count: Reg, body: impl FnOnce(&mut Assembler)) {
 }
 
 /// Copies `chunks` chunks of input to `address`.
-fn copy_input(a: &mut Assembler, chunks: Reg, address: u32) {
+fn copy_input(a: &mut Coder, chunks: Reg, address: u32) {
     a.emit(movxm(P(3), local(address)));
     copy_chunks(a, chunks, [P(0), P(3)], R(7));
 }
 
 /// Copies `chunks` chunks of input to where `target` points, with the
 /// registers it takes.
-fn copy_chunks(a: &mut Assembler, chunks: Reg, [source, target]: [Reg; 2], count: Reg) {
+fn copy_chunks(a: &mut Coder, chunks: Reg, [source, target]: [Reg; 2], count: Reg) {
     each_chunk(a, chunks, source, |a| {
         a.emit(mova(count, (CHUNK_BYTES / 256) as i32));
         repeat(a, count, |a| {
@@ -451,35 +616,35 @@ fn halves(reg: Reg) -> [Reg; 2] {
     [Am(2 * n), Am(2 * n + 1)]
 }
 
-fn load(a: &mut Assembler, d: Reg, p: Reg) {
+fn load(a: &mut Coder, d: Reg, p: Reg) {
     load_at(a, d, p, 0);
     a.emit(padda(p, 64));
 }
 
-fn load_at(a: &mut Assembler, d: Reg, p: Reg, offset: i32) {
+fn load_at(a: &mut Coder, d: Reg, p: Reg, offset: i32) {
     let [low, high] = halves(d);
     a.emit(vlda_acc(low, p, offset));
     a.emit(vlda_acc(high, p, offset + 32));
 }
 
-fn store(a: &mut Assembler, s: Reg, p: Reg) {
+fn store(a: &mut Coder, s: Reg, p: Reg) {
     store_at(a, s, p, 0);
     a.emit(padds(p, 64));
 }
 
-fn store_at(a: &mut Assembler, s: Reg, p: Reg, offset: i32) {
+fn store_at(a: &mut Coder, s: Reg, p: Reg, offset: i32) {
     let [low, high] = halves(s);
     a.emit(vst_acc(low, p, offset));
     a.emit(vst_acc(high, p, offset + 32));
 }
 
 /// `d` = command word `index`.
-fn param(a: &mut Assembler, d: Reg, index: i32) {
+fn param(a: &mut Coder, d: Reg, index: i32) {
     a.emit(lda(d, COMMAND_POINTER, 4 * index));
 }
 
 /// `y = f(a, b)`, 16 lanes at a time.
-fn map(a: &mut Assembler) {
+fn map(a: &mut Coder) {
     let count = R(7);
     let (routine, first, second, y) = (P(0), P(1), P(2), P(5));
     a.emit(lda(routine, COMMAND_POINTER, 4));
@@ -498,7 +663,7 @@ fn map(a: &mut Assembler) {
 }
 
 /// See [`command::LOAD`].
-fn load_values(a: &mut Assembler) {
+fn load_values(a: &mut Coder) {
     let chunks = R(6);
     param(a, chunks, 1);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
@@ -506,8 +671,14 @@ fn load_values(a: &mut Assembler) {
     a.emit(release(lock(lock::Y_FULL), ONE));
 }
 
+/// [`memory::TIMES`] as output.
+fn times(a: &mut Coder) {
+    a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
+    a.emit(release(lock(lock::Y_FULL), ONE));
+}
+
 /// `x / sqrt(mean(x^2) + eps) * w`, for one row, into `memory::Y`.
-fn rms_norm(a: &mut Assembler) {
+fn rms_norm(a: &mut Coder) {
     let (weight_chunks, vectors, x, y) = (R(8), R(9), R(6), R(13));
     param(a, x, 1);
     param(a, weight_chunks, 2);
@@ -523,7 +694,7 @@ fn rms_norm(a: &mut Assembler) {
 /// root mean square and scaled by `w` in `bf16` at `memory::X`, to the
 /// address in `out`. The scale and `eps / 2` are the command words from
 /// byte `scale`.
-fn normalize(a: &mut Assembler, [at, out, vectors]: [Reg; 3], scale: i32) {
+fn normalize(a: &mut Coder, [at, out, vectors]: [Reg; 3], scale: i32) {
     let (scalar, odd, count) = (R(10), R(11), R(12));
     let (first, weights, y) = (P(1), P(2), P(5));
     let (x, sum, t, u) = (Bm(0), Bm(1), Bm(2), Bm(3));
@@ -574,10 +745,11 @@ fn normalize(a: &mut Assembler, [at, out, vectors]: [Reg; 3], scale: i32) {
 }
 
 /// See [`command::MATRIX`].
-fn matrix(a: &mut Assembler) {
+fn matrix(a: &mut Coder) {
     // The input, in the order it streams: the weights of a norm, `x` and the
     // residual, each if streamed.
     let chunks = R(6);
+    open(a, timing::MATRIX);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     for (word, address) in [(4, Some(memory::X)), (13, Some(memory::IN[0])), (14, None)] {
         let skip = a.label();
@@ -648,9 +820,11 @@ fn matrix(a: &mut Assembler) {
 }
 
 /// See [`command::GEMM`].
-fn gemm(a: &mut Assembler) {
+fn gemm(a: &mut Coder) {
     let (chunks, steps, count) = (R(6), R(8), R(9));
+    open(a, timing::OUTPUT);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
+    open(a, timing::GEMM);
     let residual = a.label();
     param(a, chunks, 10);
     a.emit(jz(chunks, residual));
@@ -670,7 +844,9 @@ fn gemm(a: &mut Assembler) {
     param(a, steps, 1);
     a.emit(mov(total, steps));
     repeat(a, steps, |a| {
+        open(a, timing::PARTS);
         gemm_parts(a);
+        open(a, timing::SCALES);
         // Every step has the scales, which the first takes.
         let (scaled, again) = (a.label(), a.label());
         param(a, chunks, 9);
@@ -683,13 +859,16 @@ fn gemm(a: &mut Assembler) {
         a.bind(again);
         each_chunk(a, chunks, P(0), |_| {});
         a.bind(scaled);
+        open(a, timing::PRODUCTS);
         gemm_products(a);
     });
+    open(a, timing::ROWS);
     // The products took it.
     a.emit(vbcst16(ZEROS, ZERO));
     gemm_rows(a);
     a.emit(release(lock(lock::Y_FULL), ONE));
     // The output may be where the next packets land: they wait for it to go.
+    open(a, timing::OUTPUT);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     a.emit(release(lock(lock::Y_FREE), ONE));
 }
@@ -697,7 +876,7 @@ fn gemm(a: &mut Assembler) {
 /// Splits a step of `x` into [`memory::PARTS`]: two tokens of 8 columns
 /// make the lanes of an accumulator, and their high or low parts half of
 /// the rows of a matrix operand.
-fn gemm_parts(a: &mut Assembler) {
+fn gemm_parts(a: &mut Coder) {
     let (chunks, quads) = (R(6), R(11));
     let (x, parts) = (P(0), P(1));
     let row = (4 * CHUNK) as i32;
@@ -741,7 +920,7 @@ fn gemm_parts(a: &mut Assembler) {
 /// [`memory::ACCS`], all of the block's columns, and back. Weights of two
 /// groups of 8 columns at a time, in `X(0)` to `X(7)`, the high or low
 /// parts of the tokens in `X(8)` to `X(11)`.
-fn gemm_products(a: &mut Assembler) {
+fn gemm_products(a: &mut Coder) {
     let (chunks, fours, scalar) = (R(6), R(11), R(12));
     let (w, parts, far, tiles, walk) = (P(3), P(1), P(0), P(2), P(5));
     // Four quads at a time, by the same weights, and two at a time by
@@ -819,7 +998,7 @@ fn gemm_products(a: &mut Assembler) {
 /// The products as rows of tokens, in place, then through the routine into
 /// the output: `B` the last block of each unit, `A` the one before or the
 /// residual's row, each by the scales of its rows if `int8`.
-fn gemm_rows(a: &mut Assembler) {
+fn gemm_rows(a: &mut Coder) {
     let (count, tokens, scalar) = (R(9), R(10), R(11));
     let modes = [R(12), R(13), R(14), R(15)];
     let tiles = P(2);
@@ -873,7 +1052,7 @@ fn gemm_rows(a: &mut Assembler) {
     let (scale_b, scale_a) = (Bm(8), Bm(9));
     // Scales of a unit split once, kept past the routine in memory.
     let (split, left, right) = (P(3), Left([X(0), X(1), X(2)]), Right([X(3), X(4)]));
-    let scaled_by = |a: &mut Assembler, v: Reg, offset: i32| {
+    let scaled_by = |a: &mut Coder, v: Reg, offset: i32| {
         math::split_left(a, ENV, v, left);
         for (i, &r) in right.0.iter().enumerate() {
             a.emit(vlda(low(r), split, offset + 64 * i as i32));
@@ -972,7 +1151,7 @@ fn gemm_rows(a: &mut Assembler) {
 /// Splits rows of tokens at `IN[0]` into `bf16` parts in place, 8 columns
 /// at a time: their high parts, then their low ones. [`memory::SUMS`] gets
 /// `INT8_OFFSET` times the sum of the parts of each.
-fn split(a: &mut Assembler) {
+fn split(a: &mut Coder) {
     let (x, parts, sums) = (P(1), P(2), P(0));
     let (tokens, vectors, zip, scalar) = (R(16), R(8), R(10), R(11));
     a.emit(movxm(x, local(memory::IN[0])));
@@ -1021,7 +1200,7 @@ fn split(a: &mut Assembler) {
 /// time, row by row: 64 bytes in `bf16`, or 32 bytes of nibbles in `int8`,
 /// low then high. Made `bf16` by high bytes, the nibbles of a weight `q` add
 /// up to `q + INT8_OFFSET`, which [`rows`] takes back.
-fn products(a: &mut Assembler, int8: bool) {
+fn products(a: &mut Coder, int8: bool) {
     let (chunks, w, tiles) = (R(19), P(3), P(5));
     let second = R(24);
     let (bytes, zip_low, zip_high, step) = (X(10), R(10), R(11), M(0));
@@ -1038,12 +1217,12 @@ fn products(a: &mut Assembler, int8: bool) {
         a.emit(add_imm(left, left, -1));
     }
     // Tiles of weights as `bf16`, of one tile in `int8`.
-    let unpack = |a: &mut Assembler, [low_nibbles, high_nibbles]: [Reg; 2]| {
+    let unpack = |a: &mut Coder, [low_nibbles, high_nibbles]: [Reg; 2]| {
         a.emit(vldb_unpack(high_nibbles, w, step));
         a.emit(vshuffle(low_nibbles, high_nibbles, bytes, zip_low));
         a.emit(vshuffle(high_nibbles, high_nibbles, bytes, zip_high));
     };
-    let setup = |a: &mut Assembler| {
+    let setup = |a: &mut Coder| {
         if int8 {
             math::load_x(a, ENV, bytes, math::NIBBLES);
             a.emit(mova(zip_low, shuffle::ZIP_8_LOW));
@@ -1105,7 +1284,7 @@ fn products(a: &mut Assembler, int8: bool) {
 
 /// The rows of the block for each token, from [`memory::TILES`]: into the
 /// output if another block of the unit follows, else through the routine.
-fn rows(a: &mut Assembler) {
+fn rows(a: &mut Coder) {
     let (out, rows_a, blocks, int8, stride) = (R(13), R(14), R(16), R(12), R(22));
     let (tiles, sums, y, at) = (P(5), P(0), P(1), P(2));
     let (out_token, a_token, left, flag) = (R(6), R(7), R(8), R(9));
@@ -1128,7 +1307,7 @@ fn rows(a: &mut Assembler) {
     a.emit(mov(a_token, rows_a));
     param(a, left, 3);
 
-    let token = |a: &mut Assembler| {
+    let token = |a: &mut Coder| {
         let (last, stored, called) = (a.label(), a.label(), a.label());
         a.emit(mov(y, out_token));
         a.emit(add_imm(flag, blocks, -1));
@@ -1193,7 +1372,7 @@ fn rows(a: &mut Assembler) {
 }
 
 /// See [`command::ROPE`].
-fn rope(a: &mut Assembler) {
+fn rope(a: &mut Coder) {
     let (chunks, half, scalar, heads, vectors) = (R(6), R(8), R(9), R(10), R(11));
     param(a, chunks, 4);
     copy_input(a, chunks, memory::X);
@@ -1201,7 +1380,7 @@ fn rope(a: &mut Assembler) {
     param(a, half, 5);
     // Halves of a head of `x`, of the table and of `y`.
     let (x1, x2, cos, sin, y1, y2) = (P(1), P(3), P(2), P(0), P(5), P(4));
-    let second = |a: &mut Assembler, d: Reg, s: Reg| {
+    let second = |a: &mut Coder, d: Reg, s: Reg| {
         a.emit(mov(scalar, s));
         a.emit(add(scalar, scalar, half));
         a.emit(mov(d, scalar));
@@ -1242,7 +1421,8 @@ fn rope(a: &mut Assembler) {
 
 /// See [`command::ATTENTION`]. Scores go to `memory::SCORES`, a head's
 /// after another's.
-fn attention(a: &mut Assembler) {
+fn attention(a: &mut Coder) {
+    open(a, timing::ATTENTION);
     let (chunks, stride, rows, row, score, heads) = (R(6), R(8), R(9), R(10), R(11), R(12));
     let (shift, scalar, blocks, mask, row_scores, temp, row_bytes) =
         (R(13), R(14), R(15), R(16), R(18), R(19), R(22));
@@ -1274,7 +1454,7 @@ fn attention(a: &mut Assembler) {
 
     // Rows of `k` and `v`, each with the score of each head at hand: the
     // score in `score`, the row in `row`.
-    let each_row = |a: &mut Assembler, body: &dyn Fn(&mut Assembler)| {
+    let each_row = |a: &mut Coder, body: &dyn Fn(&mut Coder)| {
         a.emit(movxm(row_scores, local(memory::SCORES)));
         param(a, chunks, 4);
         each_chunk(a, chunks, P(2), |a| {
@@ -1289,7 +1469,7 @@ fn attention(a: &mut Assembler) {
         });
     };
     // Four vectors of 16 lanes of a row at a time, by `vector`.
-    let each_block = |a: &mut Assembler, vector: &dyn Fn(&mut Assembler, usize, Left)| {
+    let each_block = |a: &mut Coder, vector: &dyn Fn(&mut Coder, usize, Left)| {
         param(a, blocks, 2);
         repeat(a, blocks, |a| {
             for j in 0..4 {
@@ -1433,6 +1613,7 @@ mod tests {
     /// Assembling checks registers, and that the code fits.
     #[test]
     fn assembles() {
-        super::program();
+        super::program(false);
+        super::program(true);
     }
 }
