@@ -1,20 +1,19 @@
-//! The app: one window of egui, on winit, drawn by wgpu. The same code
-//! runs on Android, iOS, macOS, Linux and Windows; each gives it a
-//! [`Platform`].
+//! The app: one window of egui, on winit, drawn by Blade: with GLES on
+//! Android, Metal on Apple's systems, Vulkan elsewhere. The same code runs
+//! on Android, iOS, macOS, Linux and Windows; each gives it a [`Platform`].
 
 mod audio;
 
 use crate::worker::{State, Worker};
+use blade_graphics as gpu;
 use egui::{Button, CentralPanel, Key, Panel, RichText, ScrollArea, TextEdit, ViewportId, vec2};
-use egui_wgpu::{RendererOptions, WgpuConfiguration, winit::Painter};
 use std::{
-    num::NonZeroU32,
     path::PathBuf,
-    sync::Arc,
     time::{Duration, Instant},
 };
 use winit::{
     application::ApplicationHandler,
+    dpi::PhysicalSize,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::{Window, WindowId},
@@ -56,7 +55,7 @@ pub fn run(event_loop: EventLoop<()>, platform: Platform) {
         proxy: event_loop.create_proxy(),
         platform,
         egui: egui::Context::default(),
-        painter: None,
+        gpu: None,
         window: None,
         input: None,
         worker: None,
@@ -82,14 +81,141 @@ pub fn run(event_loop: EventLoop<()>, platform: Platform) {
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("The event loop failed: {e}");
     }
+    if let Some(gpu) = app.gpu.take() {
+        gpu.destroy();
+    }
+}
+
+/// What Blade draws with. The context and egui's textures last as long as
+/// the app; the surface, as long as its window, which Android takes away
+/// when the app goes to the background.
+struct Gpu {
+    context: gpu::Context,
+    surface: Option<gpu::Surface>,
+    encoder: gpu::CommandEncoder,
+    painter: blade_egui::GuiPainter,
+    /// The last frame's submission, waited for before the next.
+    last: Option<gpu::SyncPoint>,
+}
+
+fn surface_config(size: PhysicalSize<u32>) -> gpu::SurfaceConfig {
+    gpu::SurfaceConfig {
+        size: gpu::Extent {
+            width: size.width.max(1),
+            height: size.height.max(1),
+            depth: 1,
+        },
+        usage: gpu::TextureUsage::TARGET,
+        display_sync: gpu::DisplaySync::Block,
+        ..Default::default()
+    }
+}
+
+impl Gpu {
+    fn new(window: &Window) -> Result<Self, String> {
+        let context = unsafe {
+            gpu::Context::init(gpu::ContextDesc {
+                presentation: true,
+                ..Default::default()
+            })
+        }
+        .map_err(|e| format!("{e:?}"))?;
+        let surface = (context
+            .create_surface_configured(window, surface_config(window.inner_size())))
+        .map_err(|e| format!("{e:?}"))?;
+        let painter = blade_egui::GuiPainter::new(surface.info(), &context);
+        let encoder = context.create_command_encoder(gpu::CommandEncoderDesc {
+            name: "egui",
+            buffer_count: 2,
+            manual_barriers: false,
+        });
+        Ok(Self {
+            context,
+            surface: Some(surface),
+            encoder,
+            painter,
+            last: None,
+        })
+    }
+
+    fn wait(&mut self) {
+        if let Some(last) = self.last.take() {
+            let _ = self.context.wait_for(&last, !0);
+        }
+    }
+
+    /// A new window's surface, after the last went with its window.
+    fn attach(&mut self, window: &Window) -> Result<(), String> {
+        let surface = (self.context)
+            .create_surface_configured(window, surface_config(window.inner_size()))
+            .map_err(|e| format!("{e:?}"))?;
+        self.surface = Some(surface);
+        Ok(())
+    }
+
+    fn detach(&mut self) {
+        self.wait();
+        if let Some(mut surface) = self.surface.take() {
+            self.context.destroy_surface(&mut surface);
+        }
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.wait();
+        if let Some(surface) = &mut self.surface {
+            self.context
+                .reconfigure_surface(surface, surface_config(size));
+        }
+    }
+
+    fn draw(
+        &mut self,
+        primitives: &[egui::ClippedPrimitive],
+        textures: &egui::TexturesDelta,
+        screen: &blade_egui::ScreenDescriptor,
+    ) {
+        let Some(surface) = &mut self.surface else {
+            return;
+        };
+        let frame = surface.acquire_frame();
+        self.encoder.start();
+        self.encoder.init_texture(frame.texture());
+        (self.painter).update_textures(&mut self.encoder, textures, &self.context);
+        // egui's central panel covers the frame. The pass ends with its scope.
+        {
+            let mut pass = self.encoder.render(
+                "egui",
+                gpu::RenderTargetSet {
+                    colors: &[gpu::RenderTarget {
+                        view: frame.texture_view(),
+                        init_op: gpu::InitOp::Clear(gpu::TextureColor::OpaqueBlack),
+                        finish_op: gpu::FinishOp::Store,
+                    }],
+                    depth_stencil: None,
+                },
+            );
+            (self.painter).paint(&mut pass, primitives, screen, &self.context);
+        }
+        self.encoder.present(frame);
+        let submitted = self.context.submit(&mut self.encoder);
+        self.painter.after_submit(&submitted);
+        self.wait();
+        self.last = Some(submitted);
+    }
+
+    fn destroy(mut self) {
+        self.detach();
+        self.painter.destroy(&self.context);
+        self.context.destroy_command_encoder(&mut self.encoder);
+    }
 }
 
 struct App {
     platform: Platform,
     proxy: EventLoopProxy<()>,
     egui: egui::Context,
-    painter: Option<Painter>,
-    window: Option<Arc<Window>>,
+    gpu: Option<Gpu>,
+    window: Option<Window>,
     input: Option<egui_winit::State>,
     worker: Option<Worker>,
     recording: Option<audio::Recording>,
@@ -105,49 +231,35 @@ struct App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let window = match &self.window {
-            Some(window) => window.clone(),
-            None => {
-                let attributes = Window::default_attributes()
-                    .with_title("NPU Assistant")
-                    .with_inner_size(winit::dpi::LogicalSize::new(440.0, 760.0));
-                match event_loop.create_window(attributes) {
-                    Ok(window) => Arc::new(window),
-                    Err(e) => {
-                        log::error!("No window: {e}");
-                        event_loop.exit();
-                        return;
-                    }
-                }
+        // Android takes the window away on suspending: each resume makes one.
+        let attributes = Window::default_attributes()
+            .with_title("NPU Assistant")
+            .with_inner_size(winit::dpi::LogicalSize::new(440.0, 760.0));
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => window,
+            Err(e) => {
+                log::error!("No window: {e}");
+                event_loop.exit();
+                return;
             }
         };
-        let egui = self.egui.clone();
-        let painter = self.painter.get_or_insert_with(|| {
-            pollster::block_on(Painter::new(
-                egui,
-                WgpuConfiguration::default(),
-                false,
-                RendererOptions::default(),
-            ))
-        });
-        // Surfaces exist between resuming and suspending, on Android.
-        if let Err(e) =
-            pollster::block_on(painter.set_window(ViewportId::ROOT, Some(window.clone())))
-        {
-            log::error!("No surface to draw on: {e}");
+        let drawing = match &mut self.gpu {
+            Some(gpu) => gpu.attach(&window),
+            None => Gpu::new(&window).map(|gpu| self.gpu = Some(gpu)),
+        };
+        if let Err(e) = drawing {
+            log::error!("Nothing to draw with: {e}");
             event_loop.exit();
             return;
         }
-        if self.input.is_none() {
-            self.input = Some(egui_winit::State::new(
-                self.egui.clone(),
-                ViewportId::ROOT,
-                &window,
-                Some(window.scale_factor() as f32),
-                None,
-                painter.max_texture_side(),
-            ));
-        }
+        self.input = Some(egui_winit::State::new(
+            self.egui.clone(),
+            ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        ));
         if self.worker.is_none() {
             let proxy = self.proxy.clone();
             let models = self.platform.models.clone();
@@ -160,9 +272,10 @@ impl ApplicationHandler for App {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(painter) = &mut self.painter {
-            let _ = pollster::block_on(painter.set_window(ViewportId::ROOT, None));
+        if let Some(gpu) = &mut self.gpu {
+            gpu.detach();
         }
+        self.window = None;
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
@@ -172,24 +285,20 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let (Some(window), Some(input)) = (self.window.clone(), self.input.as_mut()) else {
+        let (Some(window), Some(input)) = (&self.window, &mut self.input) else {
             return;
         };
-        if input.on_window_event(&window, &event).repaint {
+        if input.on_window_event(window, &event).repaint {
             window.request_redraw();
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                if let (Some(painter), Some(width), Some(height)) = (
-                    &mut self.painter,
-                    NonZeroU32::new(size.width),
-                    NonZeroU32::new(size.height),
-                ) {
-                    painter.on_window_resized(ViewportId::ROOT, width, height);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.resize(size);
                 }
             }
-            WindowEvent::RedrawRequested => self.frame(&window),
+            WindowEvent::RedrawRequested => self.frame(),
             _ => {}
         }
     }
@@ -210,34 +319,30 @@ impl ApplicationHandler for App {
 }
 
 impl App {
-    fn frame(&mut self, window: &Arc<Window>) {
-        let Some(input) = self.input.as_mut() else {
+    fn frame(&mut self) {
+        let (Some(window), Some(input)) = (&self.window, &mut self.input) else {
             return;
         };
         let raw = input.take_egui_input(window);
         let egui = self.egui.clone();
         let mut output = egui.run_ui(raw, |ui| self.ui(ui));
+        let (Some(window), Some(input)) = (&self.window, &mut self.input) else {
+            return;
+        };
         let typing = output.platform_output.ime.is_some();
         if typing != self.keyboard {
             self.keyboard = typing;
             (self.platform.keyboard)(typing);
         }
-        if let Some(input) = self.input.as_mut() {
-            input.handle_platform_output(window, std::mem::take(&mut output.platform_output));
-        }
+        input.handle_platform_output(window, std::mem::take(&mut output.platform_output));
         let primitives = egui.tessellate(output.shapes, output.pixels_per_point);
-        if let Some(painter) = &mut self.painter {
-            let fill = egui.global_style().visuals.panel_fill;
-            let background = egui::Rgba::from(fill).to_array();
-            painter.paint_and_update_textures(
-                ViewportId::ROOT,
-                output.pixels_per_point,
-                background,
-                &primitives,
-                &mut output.textures_delta,
-                Vec::new(),
-                window,
-            );
+        let size = window.inner_size();
+        let screen = blade_egui::ScreenDescriptor {
+            physical_size: (size.width, size.height),
+            scale_factor: output.pixels_per_point,
+        };
+        if let Some(gpu) = &mut self.gpu {
+            gpu.draw(&primitives, &output.textures_delta, &screen);
         }
         let delay = (output.viewport_output.get(&ViewportId::ROOT)).map(|v| v.repaint_delay);
         match delay {
@@ -266,7 +371,7 @@ impl App {
         }
         let (top, bottom) = (self.platform.insets)(ui.ctx().pixels_per_point());
 
-        Panel::bottom("controls").show(ui, |ui| {
+        Panel::bottom("controls").show_inside(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let field = TextEdit::singleline(&mut self.typed).hint_text("Or type a question");
@@ -323,7 +428,7 @@ impl App {
             ui.add_space(8.0 + bottom);
         });
 
-        CentralPanel::default().show(ui, |ui| {
+        CentralPanel::default().show_inside(ui, |ui| {
             ui.add_space(top);
             show(ui, &state, self.notice.as_deref());
         });

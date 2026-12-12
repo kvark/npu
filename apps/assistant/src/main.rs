@@ -7,23 +7,8 @@ use std::{io::Write as _, path::Path, time::Instant};
 
 use assistant::{Assistant, wav};
 
-/// The library's warnings, to stderr.
-struct Stderr;
-
-impl log::Log for Stderr {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Warn
-    }
-    fn log(&self, record: &log::Record) {
-        if self.enabled(record.metadata()) {
-            eprintln!("{}: {}", record.level(), record.args());
-        }
-    }
-    fn flush(&self) {}
-}
-
 fn main() {
-    let _ = log::set_logger(&Stderr).map(|()| log::set_max_level(log::LevelFilter::Warn));
+    assistant::log_to_stderr(log::LevelFilter::Warn);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     let frames = (args.iter().position(|a| a == "--frames"))

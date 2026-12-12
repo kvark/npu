@@ -47,9 +47,14 @@ goes.
 ## The app
 
 One UI in Rust for every platform ([`app`](src/app/mod.rs)): `winit` for the
-window, `egui` drawn with `wgpu`, and `cpal` for the microphone. The models
-load and answer on a thread of their own ([`worker`](src/worker.rs)). Typed
-questions work too.
+window, `egui` drawn by [Blade](https://github.com/kvark/blade), and `cpal`
+for the microphone. The models load and answer on a thread of their own
+([`worker`](src/worker.rs)). Typed questions work too.
+
+Blade draws with GLES on Android, Metal on Apple's systems and Vulkan
+elsewhere ([`.cargo/config.toml`](.cargo/config.toml) picks GLES): phones
+whose Vulkan is 1.1, such as those of Adreno 6xx, lack the dynamic rendering
+that Blade's Vulkan backend draws with.
 
 ### On a computer
 

@@ -4,6 +4,7 @@
 //! file to ask, for tests.
 
 fn main() {
+    assistant::log_to_stderr(log::LevelFilter::Info);
     let mut args = std::env::args_os().skip(1);
     let models = if cfg!(target_os = "ios") {
         std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Documents")
