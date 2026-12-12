@@ -674,21 +674,22 @@ fn gemm(a: &mut Assembler) {
 /// make the lanes of an accumulator, and their high or low parts half of
 /// the rows of a matrix operand.
 fn gemm_parts(a: &mut Assembler) {
-    let (chunks, quads, groups) = (R(6), R(11), R(12));
+    let (chunks, quads) = (R(6), R(11));
     let (x, parts) = (P(0), P(1));
-    let (pairs, back, rest) = ([Bm(3), Bm(4)], Bm(5), Bm(6));
-    let (high_parts, low_parts) = (X(8), X(9));
     let row = (4 * CHUNK) as i32;
     a.emit(movxm(parts, local(memory::PARTS)));
     param(a, chunks, 3);
     each_chunk(a, chunks, x, |a| {
         a.emit(mova(quads, (CHUNK_BYTES / (4 * row as usize)) as i32));
         repeat(a, quads, |a| {
-            a.emit(mova(groups, (CHUNK / 8) as i32));
-            repeat(a, groups, |a| {
+            // Groups of 8 columns in registers of their own, to overlap.
+            for g in 0..CHUNK as u8 / 8 {
+                let pairs = [Bm(2 + 4 * g), Bm(3 + 4 * g)];
+                let (back, rest) = (Bm(4 + 4 * g), Bm(5 + 4 * g));
+                let (high_parts, low_parts) = (X(2 * g), X(2 * g + 1));
                 for (i, &pair) in pairs.iter().enumerate() {
                     let [first, second] = halves(pair);
-                    let offset = 2 * row * i as i32;
+                    let offset = 2 * row * i as i32 + 32 * g as i32;
                     a.emit(vlda_acc(first, x, offset));
                     a.emit(vlda_acc(second, x, offset + row));
                 }
@@ -701,13 +702,13 @@ fn gemm_parts(a: &mut Assembler) {
                     a.emit(vconv_bf16(low_part, rest));
                 }
                 for (i, part) in [high_parts, low_parts].into_iter().enumerate() {
-                    a.emit(vst(low(part), parts, 64 * i as i32));
-                    a.emit(vst(high(part), parts, 64 * i as i32 + 32));
+                    let offset = 128 * g as i32 + 64 * i as i32;
+                    a.emit(vst(low(part), parts, offset));
+                    a.emit(vst(high(part), parts, offset + 32));
                 }
-                a.emit(padds(parts, 128));
-                a.emit(padda(x, 32));
-            });
-            a.emit(padda(x, 4 * row - row));
+            }
+            a.emit(padds(parts, 128 * (CHUNK / 8) as i32));
+            a.emit(padda(x, 4 * row));
         });
     });
 }
