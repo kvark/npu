@@ -315,6 +315,11 @@ impl Backend {
     /// Nothing to do: the DSP sees the host's writes.
     pub(crate) fn flush(&self, _offset: usize, _size: usize) {}
 
+    /// Why the DSP does not take a node.
+    pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
+        plan::refusal(graph, id).into()
+    }
+
     /// Keeps `f32` copies of `bf16` weights that the DSP reads as such.
     pub(crate) fn set_parameter(&mut self, graph: &Graph, id: NodeId, data: &[u8]) {
         for packed in self.plan.packed.iter().filter(|p| p.id == id) {
