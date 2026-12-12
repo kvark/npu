@@ -31,7 +31,8 @@ let y: &[f32] = session.output(0);
 
 The examples run on whichever NPU there is: [`info`](examples/info.rs) prints
 it, [`gemv`](examples/gemv.rs) times a matrix-vector product on it against
-the CPU, and [`bench`](examples/bench.rs) times operations in chains.
+the CPU, and [`bench`](examples/bench.rs) times operations in chains, of one
+token or many.
 
 ## SmolLM2
 
@@ -47,13 +48,15 @@ cargo run --release --example smollm2 -- --cpu ~/models/SmolLM2-135M "The capita
 `--int8` quantizes the matrices to `int8`, with a scale per row.
 
 On a Ryzen 7 7840HS, all of the model but the embedding lookup runs on the
-NPU, a submission per token, and generates the same text as the CPU. In
-tokens/s, at the start and on average over 300 tokens:
+NPU as it generates, a submission per token. Over a prompt, the NPU runs the
+matrix products, and the CPU the norms, rope and attention between them. The
+text is the same as the CPU's. A prompt of 512 tokens, then tokens/s at the
+start and on average over 300 tokens:
 
 | | NPU | CPU |
 |---|---|---|
-| `bf16` | 77, 59 | 43, 37 |
-| `int8` | 112, 77 | 41, 38 |
+| `bf16` | 0.46 s, then 79, 61 | 0.57 s, then 89, 82 |
+| `int8` | 0.49 s, then 116, 81 | 0.58 s, then 152, 135 |
 
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
@@ -69,7 +72,9 @@ AIE2 ([`aie2`](src/aie2)). A run of operations becomes one transaction that
 the firmware executes, two operations at a time. For each, the memory tiles
 send every core its command and inputs, weights stream from host memory, and
 results gather back in the memory tiles for the operations after it. Only what
-the host or a KV cache needs goes back to host memory.
+the host or a KV cache needs goes back to host memory. Products of many
+tokens stream their input and weights in steps of 32 columns, and each core
+keeps the sums of 32 tokens, so weights are read once for all of them.
 [`firmware`](examples/firmware.rs) measures what the firmware takes per
 command.
 

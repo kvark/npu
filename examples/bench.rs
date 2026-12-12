@@ -1,7 +1,7 @@
 //! Times operations of a session: a run of one, and a run of many in a
 //! chain, whose difference gives the time of each operation past the first.
 //!
-//! Usage: bench [filter]
+//! Usage: bench [filter] [tokens]
 
 use npu::{
     Bf16,
@@ -15,10 +15,10 @@ const RUNS: usize = 50;
 type Build = Box<dyn Fn(&mut Graph, NodeId, usize) -> NodeId>;
 
 /// Microseconds per run of a chain of `count` operations that `build` makes,
-/// from a vector of `width`.
-fn time(count: usize, width: usize, build: &Build) -> f64 {
+/// from `tokens` vectors of `width`.
+fn time(count: usize, [tokens, width]: [usize; 2], build: &Build) -> f64 {
     let mut g = Graph::new();
-    let mut y = g.input("x", TensorType::f32(&[1, width]));
+    let mut y = g.input("x", TensorType::f32(&[tokens, width]));
     for i in 0..count {
         y = build(&mut g, y, i);
     }
@@ -37,7 +37,7 @@ fn time(count: usize, width: usize, build: &Build) -> f64 {
             _ => session.set(name, &vec![Bf16::from_f32(0.01); count]),
         }
     }
-    session.set("x", &vec![0.1f32; width]);
+    session.set("x", &vec![0.1f32; tokens * width]);
     session.run();
     let start = std::time::Instant::now();
     for _ in 0..RUNS {
@@ -57,7 +57,9 @@ fn products(rows: usize, columns: usize, dtype: DType) -> Build {
 }
 
 fn main() {
-    let filter = std::env::args().nth(1).unwrap_or_default();
+    let mut args = std::env::args().skip(1);
+    let filter = args.next().unwrap_or_default();
+    let tokens = args.next().map_or(1, |n| n.parse().expect("tokens"));
     let cases: [(&str, usize, Build); 8] = [
         ("add 576", 576, Box::new(|g, y, _| g.add(y, y))),
         (
@@ -80,7 +82,7 @@ fn main() {
         ("int8 1536x576", 576, products(1536, 576, Q8)),
     ];
     for (name, width, build) in cases.iter().filter(|c| c.0.contains(&filter)) {
-        let [one, many] = [1, CHAIN].map(|count| time(count, *width, build));
+        let [one, many] = [1, CHAIN].map(|count| time(count, [tokens, *width], build));
         let each = (many - one) / (CHAIN - 1) as f64;
         println!("{name}: {one:.0} us for one, {each:.0} us for each more");
     }
