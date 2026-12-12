@@ -239,6 +239,11 @@ impl Asm {
         word |= Self::scatter(t.0 as u32 >> 1, &[9, 10, 11, 12]);
         self.emit(word)
     }
+    /// `barrier`
+    pub fn barrier(&mut self) -> &mut Self {
+        let word = 0xa8000000;
+        self.emit(word)
+    }
     /// `Rd = memw_locked(Rs)`
     pub fn memw_locked(&mut self, d: R, s: R) -> &mut Self {
         let mut word = 0x92000000;
@@ -665,6 +670,29 @@ impl Asm {
         word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
         word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
         word |= Self::scatter(t.0 as u32, &[16, 17, 18, 19, 20]);
+        self.emit(word)
+    }
+    /// `Vd.w = vlsr(Vu.w, Vv.w)`
+    pub fn vlsr_wv(&mut self, d: V, u: V, v: V) -> &mut Self {
+        let mut word = 0x1fa00020;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
+        word |= Self::scatter(v.0 as u32, &[16, 17, 18, 19, 20]);
+        self.emit(word)
+    }
+    /// `Vd.w = vasl(Vu.w, Vv.w)`
+    pub fn vasl_wv(&mut self, d: V, u: V, v: V) -> &mut Self {
+        let mut word = 0x1fa00080;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
+        word |= Self::scatter(v.0 as u32, &[16, 17, 18, 19, 20]);
+        self.emit(word)
+    }
+    /// `Vd.uw = vcl0(Vu.uw)`
+    pub fn vcl0_w(&mut self, d: V, u: V) -> &mut Self {
+        let mut word = 0x1e0200a0;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
         self.emit(word)
     }
     /// `Vd.w = vmax(Vu.w, Vv.w)`

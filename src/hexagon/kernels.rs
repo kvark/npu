@@ -79,7 +79,7 @@ fn address(a: &mut Asm, d: R, word: usize) {
 }
 
 /// `d` = a vector of `value` in every lane, through `tmp`.
-fn splat(a: &mut Asm, d: V, value: u32, tmp: R) {
+pub(super) fn splat(a: &mut Asm, d: V, value: u32, tmp: R) {
     a.tfrx(tmp, value).end();
     a.vsplat(d, tmp).end();
 }
@@ -99,7 +99,7 @@ fn range(a: &mut Asm, start: R, len: R, count: R, per: R) {
 
 /// Repeats what `body` emits `count` times, counting down in `count`: none
 /// unless positive. The body may use `loop0`.
-fn repeat(a: &mut Asm, count: R, body: impl FnOnce(&mut Asm)) {
+pub(super) fn repeat(a: &mut Asm, count: R, body: impl FnOnce(&mut Asm)) {
     let top = a.label();
     let end = a.label();
     a.cmp_gti(P0, count, 0).end();
@@ -280,6 +280,9 @@ pub(super) enum Kernel {
     /// Rope of `x [T, H, D]` by a table of `cos` then `sin`, for every `t`,
     /// of `D / 2`: `x, table, out, T, H, D / 2`. Done by worker 0.
     Rope,
+    /// `out [M, N] = x [M, K] b [N, K]^T` on HMX, with weights packed
+    /// ahead: see [`matmul_hmx`](super::matmul_hmx).
+    MatMulHmx,
     /// Attention of `q [T, Hq, D]` over `k, v [S, Hkv, D]`:
     /// `q, k, v, out, D, Hq, heads per group, rows seen by the first
     /// query, scale, (t, head) pairs per worker, bytes per row of k,
@@ -288,7 +291,7 @@ pub(super) enum Kernel {
 }
 
 impl Kernel {
-    pub const ALL: [Kernel; 12] = [
+    pub const ALL: [Kernel; 13] = [
         Kernel::Add,
         Kernel::Mul,
         Kernel::Silu,
@@ -300,6 +303,7 @@ impl Kernel {
         Kernel::ProductBf16,
         Kernel::RmsNorm,
         Kernel::Rope,
+        Kernel::MatMulHmx,
         Kernel::Attention,
     ];
 
@@ -332,6 +336,7 @@ impl Kernel {
             Self::ProductBf16 => product(a, true),
             Self::RmsNorm => rms_norm(a),
             Self::Rope => rope(a),
+            Self::MatMulHmx => super::matmul_hmx::emit(a),
             Self::Attention => attention(a, lanes),
         }
         a.jumpr(LR).end();

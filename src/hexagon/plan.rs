@@ -2,14 +2,16 @@
 //!
 //! Runs of consecutive operations the DSP supports are segments, each a
 //! list of commands for the [program](super::program). The pool holds, past
-//! the session's values, `f32` copies of `bf16` weights of RMS norms, the
-//! tables of rope angles, and every worker's scratch memory.
+//! the session's values, `f32` copies of `bf16` weights of RMS norms,
+//! weights packed for HMX, the tables of rope angles, and every worker's
+//! scratch memory.
 //!
 //! What depends on the position of a run is filled in at the run, by
 //! [`Patch`]es.
 
 use super::{
     kernels::{Kernel, Weights},
+    matmul_hmx,
     program::COMMAND_WORDS,
 };
 use crate::{
@@ -58,10 +60,27 @@ pub(super) struct Widened {
     pub offset: usize,
 }
 
+/// Weights `[N, K]` of matrix products on HMX, which the host packs as
+/// [`matmul_hmx::pack`] does, at `offset`, with the scales of the columns
+/// at `scales`.
+pub(super) struct Packed {
+    pub id: NodeId,
+    pub offset: usize,
+    pub scales: usize,
+    pub n: usize,
+    pub k: usize,
+}
+
+/// Matrix products of at least this many rows run on HMX, if they can.
+pub(super) const HMX_ROWS: usize = 16;
+
 pub(super) struct Plan {
     pub steps: Vec<Step>,
     pub segments: Vec<Segment>,
     pub widened: Vec<Widened>,
+    pub packed: Vec<Packed>,
+    /// The size of the VTCM that HMX may use, if it may.
+    hmx: Option<usize>,
     /// Where the scratch memory of worker 0 is, and of each the size.
     pub scratch: usize,
     pub scratch_size: usize,
@@ -75,6 +94,27 @@ fn root(graph: &Graph, mut id: NodeId) -> NodeId {
         id = graph.node(id).inputs[0];
     }
     id
+}
+
+/// Whether HMX computes the matrix product `id`, with `vtcm` bytes of VTCM
+/// and `workers`, of which one runs HMX as others feed it.
+fn on_hmx(graph: &Graph, id: NodeId, vtcm: Option<usize>, workers: usize) -> bool {
+    let node = graph.node(id);
+    let (Op::MatMul { transpose_b: true }, Some(vtcm)) = (&node.op, vtcm) else {
+        return false;
+    };
+    let i = &node.inputs;
+    let (&[m, k], n) = (&graph.node(i[0]).ty.shape[..], node.ty.shape[1]) else {
+        return false;
+    };
+    let weights = graph.node(root(graph, i[1]));
+    matches!(weights.ty.dtype, DType::BF16 | DType::Q8)
+        && matches!(weights.op, Op::Parameter { .. })
+        && workers >= 2
+        && m >= HMX_ROWS
+        && k % 32 == 0
+        && n % 32 == 0
+        && matmul_hmx::layout(m, k).1 <= vtcm
 }
 
 /// Whether the DSP computes a node.
@@ -125,6 +165,14 @@ fn bits(value: f32) -> u32 {
     value.to_bits()
 }
 
+/// Units of `count` for each of `workers` in the low half, and for each but
+/// the first in the high half.
+fn halves(count: usize, workers: usize) -> u32 {
+    let (all, helpers) = (per(count, workers), per(count, workers - 1));
+    assert!(all < 1 << 16 && helpers < 1 << 16);
+    all | helpers << 16
+}
+
 /// Units of `count` for each of `workers`.
 fn per(count: usize, workers: usize) -> u32 {
     count.div_ceil(workers) as u32
@@ -133,11 +181,20 @@ fn per(count: usize, workers: usize) -> u32 {
 impl Plan {
     /// Plans the graph whose values take `size` bytes at `offsets`, for
     /// `workers` workers. `None` if the DSP computes nothing.
-    pub fn new(graph: &Graph, offsets: &[usize], size: usize, workers: usize) -> Option<Self> {
+    /// HMX computes matrix products that it can, in `hmx` bytes of VTCM.
+    pub fn new(
+        graph: &Graph,
+        offsets: &[usize],
+        size: usize,
+        workers: usize,
+        hmx: Option<usize>,
+    ) -> Option<Self> {
         let mut plan = Self {
             steps: Vec::new(),
             segments: Vec::new(),
             widened: Vec::new(),
+            packed: Vec::new(),
+            hmx,
             scratch: 0,
             scratch_size: 0,
             size: size.next_multiple_of(VECTOR),
@@ -148,7 +205,7 @@ impl Plan {
             if !node.op.computes() {
                 continue;
             }
-            if !supported(graph, id) {
+            if !supported(graph, id) && !on_hmx(graph, id, hmx, workers) {
                 plan.steps.push(Step::Cpu(id));
                 open = false;
                 continue;
@@ -225,7 +282,40 @@ impl Plan {
                     unreachable!()
                 };
                 let dtype = graph.node(i[1]).ty.dtype;
-                if transpose_b {
+                if on_hmx(graph, id, self.hmx, workers) {
+                    let weights = root(graph, i[1]);
+                    let packed = match self.packed.iter().find(|p| p.id == weights) {
+                        Some(p) => (p.offset, p.scales),
+                        None => {
+                            let offset = self.allocate(2 * n * k);
+                            let scales = self.allocate(4 * n);
+                            self.packed.push(Packed {
+                                id: weights,
+                                offset,
+                                scales,
+                                n,
+                                k,
+                            });
+                            (offset, scales)
+                        }
+                    };
+                    let (parts, _) = matmul_hmx::layout(m, k);
+                    let mut words = vec![
+                        Kernel::MatMulHmx as u32,
+                        at(i[0]),
+                        packed.0 as u32,
+                        at(id),
+                        m as u32,
+                        k as u32,
+                        n as u32,
+                        packed.1 as u32,
+                        halves(m.div_ceil(32) * 16, workers),
+                        halves(k / 32 * 16, workers),
+                    ];
+                    words.extend(parts.iter().map(|&p| p as u32));
+                    assert_eq!(words.len(), matmul_hmx::WORDS);
+                    words
+                } else if transpose_b {
                     let weights = match dtype {
                         DType::F32 => Weights::F32,
                         DType::BF16 => Weights::Bf16,
@@ -401,11 +491,33 @@ mod tests {
                 }
             }
         }
-        let plan = Plan::new(&g, &offsets, size, 4).unwrap();
+        let plan = Plan::new(&g, &offsets, size, 4, Some(1 << 22)).unwrap();
         assert!(matches!(plan.steps[..], [Step::Cpu(_), Step::Npu(0)]));
         assert_eq!(plan.segments[0].commands.len(), 9);
         assert_eq!(plan.segments[0].patches.len(), 4);
         assert_eq!(plan.widened.len(), 1);
+        assert!(plan.packed.is_empty(), "One row is not for HMX");
         assert!(plan.size >= size + 4 * plan.scratch_size);
+    }
+
+    /// Products of many rows run on HMX, with their weights packed once.
+    #[test]
+    fn products_on_hmx() {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[64, 576]));
+        let w = g.parameter("w", TensorType::new(&[1536, 576], DType::BF16));
+        let y = g.matmul_bt(x, w);
+        let z = g.matmul_bt(x, w);
+        let y = g.add(y, z);
+        g.set_outputs(&[y]);
+        let offsets: Vec<usize> = (0..g.nodes().len()).map(|i| i << 20).collect();
+        let size = g.nodes().len() << 20;
+        let plan = Plan::new(&g, &offsets, size, 4, Some(1 << 22)).unwrap();
+        let kinds: Vec<u32> = plan.segments[0].commands.iter().map(|c| c[0]).collect();
+        let hmx = super::Kernel::MatMulHmx as u32;
+        assert_eq!(kinds, [hmx, hmx, super::Kernel::Add as u32]);
+        assert_eq!(plan.packed.len(), 1);
+        let plan = Plan::new(&g, &offsets, size, 4, None).unwrap();
+        assert!(plan.packed.is_empty(), "Without HMX");
     }
 }
