@@ -337,15 +337,19 @@ pub fn program() -> Core {
     a.bind(label(Routine::Add));
     a.emit(vadd(D, A, B, MODE_ACC));
     a.emit(ret());
-    a.bind(label(Routine::SiluMul));
-    let (s, t) = (Bm(5), Bm(6));
-    sigmoid(&mut a, s, A);
-    math::multiply(&mut a, ENV, t, A, s);
-    math::multiply(&mut a, ENV, D, t, B);
-    a.emit(ret());
-    // Silu goes on to multiply.
+    // Silu of `B` by `by`: `A` for `SiluMul`, 1 for `Silu`.
+    let (by, silu) = (Bm(6), a.label());
     a.bind(label(Routine::Silu));
+    math::load_acc(&mut a, ENV, by, math::ONE);
+    a.emit(jump(silu));
+    a.bind(label(Routine::SiluMul));
+    copy_acc(&mut a, by, B);
+    copy_acc(&mut a, B, A);
+    a.bind(silu);
     sigmoid(&mut a, A, B);
+    math::multiply(&mut a, ENV, A, B, A);
+    math::multiply(&mut a, ENV, D, A, by);
+    a.emit(ret());
     a.bind(label(Routine::Mul));
     math::multiply(&mut a, ENV, D, A, B);
     a.emit(ret());
