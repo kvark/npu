@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/kvark/npu"
 
 # Of the NPU backends.
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))'.dependencies]
 libc = "0.2"
 log = "0.4"
 
