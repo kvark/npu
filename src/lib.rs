@@ -16,6 +16,8 @@ pub mod amdxdna;
 #[cfg(target_os = "macos")]
 mod ane;
 mod cpu;
+#[cfg(target_os = "android")]
+mod hexagon;
 pub mod ir;
 mod session;
 #[cfg(target_os = "linux")]
@@ -24,6 +26,8 @@ mod xdna;
 // The NPU backend of the platform.
 #[cfg(target_os = "macos")]
 use ane as device;
+#[cfg(target_os = "android")]
+use hexagon as device;
 #[cfg(target_os = "linux")]
 use xdna as device;
 
@@ -47,9 +51,9 @@ pub struct Device {
 
 /// The NPU that [`Session::new`] runs on, or why sessions run on the CPU.
 pub fn device() -> Result<Device, NotSupportedError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
     return device::device();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
     Err(NotSupportedError::NoSupportedDeviceFound)
 }
 

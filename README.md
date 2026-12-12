@@ -1,7 +1,8 @@
 # npu
 
 Runs neural networks on NPUs: AMD XDNA (Ryzen AI) without a vendor runtime or
-compiler, and the Apple Neural Engine without Core ML.
+compiler, and the Apple Neural Engine without Core ML. Support for the Hexagon
+DSP of Qualcomm chips has started.
 
 Models are graphs of tensor operations in a small public [IR](src/ir.rs). A
 `Session` lowers a graph for the device it finds at run time. On XDNA, the
@@ -101,3 +102,13 @@ rope angles come from the host. Values headed for a KV cache are attended to
 straight from the program, and written to the cache by the host after it.
 
 Tests compare the Neural Engine with the CPU: `cargo test --release`.
+
+## Qualcomm Hexagon
+
+On Android, the compute DSP is reached through FastRPC, by the system's
+`libcdsprpc.so`: [`info`](examples/info.rs) describes it. Sessions run on the
+CPU for now. The plan is for the DSP to run code generated in Rust, as on
+XDNA, in an unsigned protection domain.
+
+The process must be allowed to open `/dev/adsprpc-smd`. On the Quest 3S, only
+Meta's own apps are, and there is no NNAPI driver: the DSP is out of reach.
