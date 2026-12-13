@@ -362,6 +362,8 @@ fn marks(a: &mut Assembler, marks: Marks) {
 /// A core's program, with the addresses of its routines.
 pub struct Core {
     pub code: Vec<u8>,
+    /// The program of partners, see [`partner`].
+    pub partner: Vec<u8>,
     pub routines: [u32; ROUTINES],
 }
 
@@ -516,7 +518,11 @@ pub fn program(desc: &SessionDesc) -> Core {
         a.emit(acquire(lock(lock::IN_FULL), MINUS_ONE));
     }
     open(&mut a, timing::OTHER);
+    // The kernel, below the chunks that partners drop.
     a.emit(lda(kernel, COMMAND_POINTER, 0));
+    a.emit(mova(test, 16));
+    a.emit(lshl(kernel, kernel, test));
+    a.emit(lshl(kernel, kernel, SHIFT_HALF));
     type Kernel = fn(&mut Coder);
     let kernels: [(u32, Kernel); 8] = [
         (command::MATRIX, matrix),
@@ -578,7 +584,39 @@ pub fn program(desc: &SessionDesc) -> Core {
     Core {
         routines: routines.map(|label| code.address(label)),
         code: code.bytes,
+        partner: partner(),
     }
+}
+
+/// The program of a core that shares the stream of another, broadcast: it
+/// takes the packets of each command, and drops the chunks that the high
+/// half of the command's first word counts.
+fn partner() -> Vec<u8> {
+    let mut a = Assembler::default();
+    let (count, top, take, done) = (R(6), a.label(), a.label(), a.label());
+    a.emit(mova(MINUS_ONE, -1));
+    a.emit(mova(ONE, 1));
+    a.emit(mova(SHIFT_HALF, -16));
+    a.emit(movxm(P(0), local(memory::OWN)));
+    a.emit(lda(COMMAND_POINTER, P(0), 0));
+    a.bind(top);
+    for _ in 0..PACKETS {
+        a.emit(acquire(lock(lock::IN_FULL), MINUS_ONE));
+    }
+    a.emit(lda(count, COMMAND_POINTER, 0));
+    a.emit(lshl(count, count, SHIFT_HALF));
+    a.emit(jz(count, done));
+    a.bind(take);
+    a.emit(acquire(lock(lock::W_FULL), MINUS_ONE));
+    a.emit(release(lock(lock::W_FREE), ONE));
+    a.emit(add_imm(count, count, -1));
+    a.emit(jnz(count, take));
+    a.bind(done);
+    for _ in 0..PACKETS {
+        a.emit(release(lock(lock::IN_FREE), ONE));
+    }
+    a.emit(jump(top));
+    a.finish().bytes
 }
 
 /// `A = silu(A)` and `A2 = silu(A2)`, with `silu(x) = x / (1 + exp(-x))`.
