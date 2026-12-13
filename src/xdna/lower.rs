@@ -71,9 +71,9 @@ pub(super) struct Task {
     /// makes, the partner making the rest. GEMMs share them; the partner
     /// takes attention alone.
     pub partner: Option<usize>,
-    /// Byte offsets in the pool and lengths in words of the parts of the
-    /// first row of the output.
-    pub outputs: Vec<(usize, usize)>,
+    /// Parts of the output: the byte offset of the first row of each in the
+    /// pool, its words, and bytes from one row to the next.
+    pub outputs: Vec<(usize, usize, usize)>,
 }
 
 /// Tasks on distinct cores in order, done together.
@@ -82,15 +82,14 @@ pub(super) struct Operation {
     pub tasks: Vec<Task>,
     /// Values of the pool that every core takes, in `memory::IN`.
     pub broadcasts: Vec<Range>,
-    /// Rows of the output, and bytes from one row to the next in the pool.
-    pub rows: (usize, usize),
+    /// Rows of the output.
+    pub rows: usize,
 }
 
 impl Operation {
     /// The bytes of the pool that a part of the output takes.
-    pub fn span(&self, (offset, words): (usize, usize)) -> Range {
-        let (rows, stride) = self.rows;
-        (offset, (rows - 1) * stride + words * 4)
+    pub fn span(&self, (offset, words, stride): (usize, usize, usize)) -> Range {
+        (offset, (self.rows - 1) * stride + words * 4)
     }
 }
 
@@ -175,13 +174,13 @@ pub(super) fn load((offset, bytes): Range) -> Operation {
             local: memory::Y,
             apart: None,
             partner: None,
-            outputs: vec![(offset + start, words)],
+            outputs: vec![(offset + start, words, 0)],
         }
     };
     Operation {
         tasks: shares(core::chunks(bytes)).map(task).collect(),
         broadcasts: Vec::new(),
-        rows: (1, 0),
+        rows: 1,
     }
 }
 
@@ -196,12 +195,12 @@ pub(super) fn times(offset: usize) -> Operation {
         local: memory::TIMES,
         apart: None,
         partner: None,
-        outputs: vec![(offset + core * words * 4, words)],
+        outputs: vec![(offset + core * words * 4, words, 0)],
     };
     Operation {
         tasks: (0..CORES).map(task).collect(),
         broadcasts: Vec::new(),
-        rows: (1, 0),
+        rows: 1,
     }
 }
 
@@ -241,7 +240,7 @@ fn parts(count: usize, parts: usize) -> impl Iterator<Item = (usize, usize, usiz
 }
 
 /// Bytes of a half of an output in a memory tile, at most.
-const MAX_SLOT: usize = 128 << 10;
+const MAX_SLOT: usize = 192 << 10;
 
 /// Words of an RMS norm's command: `1 / (2 length)` in three `bf16` parts,
 /// then `eps / 2`.
@@ -477,9 +476,11 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
             // split between halves: three at a time fit the four runs an
             // operation writes. Rows of several tokens go one product at a
             // time, and stream in with the weights of a norm or a residual:
-            // not both. GEMMs take no norm.
-            let together = if single { 3 } else { 1 };
-            if gemm(tokens, w.ty.shape[1]) || !single && matches!(end, Some(End::Residual { .. })) {
+            // not both. GEMMs take no norm, and three products, as tokens
+            // alone do.
+            let gemm = gemm(tokens, w.ty.shape[1]);
+            let together = if single || gemm { 3 } else { 1 };
+            if gemm || !single && matches!(end, Some(End::Residual { .. })) {
                 norm = None;
             }
             let ends = match end {
@@ -1048,7 +1049,7 @@ impl Context<'_> {
                     .filter_map(|&(row, rows, node)| {
                         let (a, b) = (start.max(row), end.min(row + rows));
                         let offset = self.destination(node) + (first_token * rows + a - row) * 4;
-                        (a < b).then(|| (offset, b - a))
+                        (a < b).then(|| (offset, b - a, rows * 4))
                     })
                     .collect();
                 Task {
@@ -1072,7 +1073,7 @@ impl Context<'_> {
             Operation {
                 tasks: pass.iter().map(task).collect(),
                 broadcasts,
-                rows: (count, total * 4),
+                rows: count,
             }
         };
         // Many tokens take steps of columns: those of `x`, padded to 8 tokens
@@ -1156,7 +1157,7 @@ impl Context<'_> {
                         let (a, b) = (start.max(row), end.min(row + rows));
                         let at = out_half.unwrap_or(self.destination(node));
                         let offset = at + (first_token * rows + a - row) * out_size;
-                        (a < b).then(|| (offset, (b - a) * out_size / 4))
+                        (a < b).then(|| (offset, (b - a) * out_size / 4, rows * out_size))
                     })
                     .collect();
                 Task {
@@ -1172,7 +1173,7 @@ impl Context<'_> {
             Operation {
                 tasks: pass.iter().map(task).collect(),
                 broadcasts: Vec::new(),
-                rows: (count, total * out_size),
+                rows: count,
             }
         };
         let groups = parts(tokens, tokens.div_ceil(linear.tokens));
@@ -1221,7 +1222,7 @@ impl Context<'_> {
                             local: memory::Y,
                             apart: None,
                             partner: None,
-                            outputs: vec![(y + piece + start, vectors * 16)],
+                            outputs: vec![(y + piece + start, vectors * 16, 0)],
                         }
                     };
                     let bytes = (count * 4 - piece).min(core::MAX_INPUT * 4);
@@ -1230,7 +1231,7 @@ impl Context<'_> {
                         broadcasts: (0..node.inputs.len())
                             .map(|i| (offset(i) + piece, bytes))
                             .collect(),
-                        rows: (1, 0),
+                        rows: 1,
                     }
                 };
                 Some(
@@ -1258,7 +1259,7 @@ impl Context<'_> {
                         local: memory::Y,
                         apart: None,
                         partner: None,
-                        outputs: vec![(y + row * bytes, length)],
+                        outputs: vec![(y + row * bytes, length, 0)],
                     }
                 };
                 // Rows of a few at a time, a core each.
@@ -1267,7 +1268,7 @@ impl Context<'_> {
                 let operations = rows.chunks(each).map(|rows| Operation {
                     tasks: rows.iter().enumerate().map(|(c, &r)| task(c, r)).collect(),
                     broadcasts: vec![(offset(0) + rows[0] * bytes, rows.len() * bytes)],
-                    rows: (1, 0),
+                    rows: 1,
                 });
                 Some(operations.collect())
             }
@@ -1313,7 +1314,7 @@ impl Context<'_> {
                 local: memory::Y,
                 apart: None,
                 partner: None,
-                outputs: vec![(y + first * head, heads * dim)],
+                outputs: vec![(y + first * head, heads * dim, 0)],
             }));
             broadcasts.push((self.offset(node.inputs[0]), heads(id) * head));
             base += count;
@@ -1321,7 +1322,7 @@ impl Context<'_> {
         Operation {
             tasks,
             broadcasts,
-            rows: (1, 0),
+            rows: 1,
         }
     }
 
@@ -1372,7 +1373,7 @@ impl Context<'_> {
                 local: memory::Y,
                 apart: None,
                 partner: Some(0),
-                outputs: vec![(self.offset(id) + head * group * row, group * d)],
+                outputs: vec![(self.offset(id) + head * group * row, group * d, 0)],
             }
         };
         let heads: Vec<_> = (0..hkv).collect();
@@ -1381,7 +1382,7 @@ impl Context<'_> {
             Operation {
                 tasks: tasks.map(|(core, &head)| task(core, head)).collect(),
                 broadcasts: vec![(self.offset(q), hq * row)],
-                rows: (1, 0),
+                rows: 1,
             }
         });
         operations.collect()
@@ -1487,13 +1488,13 @@ mod tests {
         let cache = |state: NodeId| offsets[state as usize] + 5 * row;
         // Heads of k on the last two cores, past 9 of q on six.
         let rope = lowered(rope_q);
-        assert_eq!(rope[0].tasks[6].outputs, [(cache(k_cache), 2 * 64)]);
+        assert_eq!(rope[0].tasks[6].outputs, [(cache(k_cache), 2 * 64, 0)]);
         let qkv = lowered(qkv);
         let last = qkv[0].tasks.last().unwrap();
         // The last of 60 blocks over 8 cores: 7 blocks, of the rows of v.
         assert_eq!(
             last.outputs.last(),
-            Some(&(cache(v_cache) + row - 112 * 4, 112))
+            Some(&(cache(v_cache) + row - 112 * 4, 112, row))
         );
         let size = (576 + 192 + 192 + 576 + 2 * 1536 + 1536) * 576 * 2;
         assert_eq!(lowerer.weights_size, size);
