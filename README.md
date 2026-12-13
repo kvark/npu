@@ -56,14 +56,15 @@ inputs of the prompt's matrix products to `bf16`
 
 On a Ryzen 7 7840HS, all of the model but the embedding lookup runs on the
 NPU as it generates, a submission per token. Over a prompt, the NPU runs the
-matrix products, and the CPU the norms, rope and attention between them. The
-text is the same as the CPU's. A prompt of 512 tokens, then tokens/s at the
+matrix products, and the CPU the norms, rope and attention between them, of
+one chunk of 256 tokens while the NPU takes another. The text is the same as
+the CPU's. A prompt of 512 tokens, then tokens/s at the
 start and on average over 300 tokens:
 
 | | NPU | CPU |
 |---|---|---|
-| `bf16` | 0.25 s, then 89, 86 | 0.57 s, then 89, 82 |
-| `int8` | 0.26 s, then 143, 133 | 0.58 s, then 152, 135 |
+| `bf16` | 0.23 s, then 89, 86 | 0.57 s, then 89, 82 |
+| `int8` | 0.24 s, then 143, 133 | 0.58 s, then 152, 135 |
 
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
