@@ -160,6 +160,11 @@ pub struct Chat {
     answering: Option<Session>,
     pub tokenizer: Tokenizer,
     stops: Vec<u32>,
+    /// The start of every prompt, up to the question, whose caches stay
+    /// from the first time it was read: answers write only rows past it.
+    prefix: Vec<u32>,
+    /// Whether the caches hold the prefix.
+    prefixed: bool,
 }
 
 /// What the assistant is told before every question.
@@ -199,13 +204,44 @@ impl Chat {
             .iter()
             .filter_map(|s| tokenizer.id(s))
             .collect();
-        Ok(Self {
+        let prefix = tokenizer.encode(template("").0.as_str());
+        let mut chat = Self {
             config,
             prompt,
             answering,
             tokenizer,
             stops,
-        })
+            prefix,
+            prefixed: false,
+        };
+        // Read now, so that the first question waits for it no more than
+        // later ones.
+        chat.read_prefix();
+        Ok(chat)
+    }
+
+    /// The tokens of the prefix that every prompt starts with.
+    pub fn prefix(&self) -> usize {
+        self.prefix.len()
+    }
+
+    /// Writes the prefix's caches.
+    fn read_prefix(&mut self) {
+        let prefix = std::mem::take(&mut self.prefix);
+        for start in (0..prefix.len()).step_by(PROMPT) {
+            self.read(&prefix[start..prefix.len().min(start + PROMPT)], start);
+        }
+        self.prefix = prefix;
+        self.prefixed = true;
+    }
+
+    /// Runs the session that reads prompts on `tokens` from `pos`.
+    fn read(&mut self, tokens: &[u32], pos: usize) {
+        let mut chunk = tokens.to_vec();
+        chunk.resize(PROMPT, 0);
+        self.prompt.set("tokens", &chunk);
+        self.prompt.set("pos", &[pos as u32]);
+        self.prompt.run();
     }
 
     /// The answer to `question`, of at most `max` tokens, each piece of text
@@ -217,20 +253,24 @@ impl Chat {
         max: usize,
         mut text: impl FnMut(&str),
     ) -> (usize, usize) {
-        let template = format!(
-            "<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n\
-             <|im_start|>assistant\n<think>\n\n</think>\n\n"
-        );
+        let (head, tail) = template(question);
         // Room in the caches for the answer, and the rows past it of a run.
         let max = max.min(CONTEXT / 2);
-        let ids = self.tokenizer.encode(&template);
+        let ids = self.tokenizer.encode(&format!("{head}{tail}"));
         let ids = &ids[..ids.len().min(CONTEXT - max - PROMPT)];
-        // The prompt in runs of many tokens. Rows past its end write caches
-        // that later runs write again, and attention reads only rows
-        // before; caches need no reset either.
+        // The prompt in runs of many tokens, from past the prefix where its
+        // caches hold it. Rows past the prompt's end write caches that later
+        // runs write again, and attention reads only rows before; caches
+        // need no reset either.
+        let from = match self.prefixed && ids.starts_with(&self.prefix) {
+            true => self.prefix.len().min(ids.len() - 1),
+            false => 0,
+        };
+        // A prompt of another start writes over the prefix's rows.
+        self.prefixed &= from > 0;
         let mut token = if self.answering.is_none() {
             let mut token = 0;
-            for start in (0..ids.len()).step_by(PROMPT) {
+            for start in (from..ids.len()).step_by(PROMPT) {
                 token = self.next(&ids[start..ids.len().min(start + PROMPT)], start);
             }
             token
@@ -238,12 +278,8 @@ impl Chat {
             // All but the last token, whose caches the session that
             // answers takes; it continues from the last.
             let read = ids.len() - 1;
-            for start in (0..read).step_by(PROMPT) {
-                let mut chunk = ids[start..read.min(start + PROMPT)].to_vec();
-                chunk.resize(PROMPT, 0);
-                self.prompt.set("tokens", &chunk);
-                self.prompt.set("pos", &[start as u32]);
-                self.prompt.run();
+            for start in (from..read).step_by(PROMPT) {
+                self.read(&ids[start..read.min(start + PROMPT)], start);
             }
             let answering = self.answering.as_mut().unwrap();
             let row = self.config.kv_heads * self.config.head_dim * 4;
@@ -270,24 +306,39 @@ impl Chat {
             generated += 1;
             text(&utf8.push(&self.tokenizer.decode(token)));
         }
-        (ids.len(), generated)
+        if !self.prefixed {
+            self.read_prefix();
+        }
+        (ids.len() - from, generated)
     }
 
     /// Runs `tokens` from `pos`, and returns the token after the last.
     fn next(&mut self, tokens: &[u32], pos: usize) -> u32 {
-        let (session, rows) = match &mut self.answering {
-            Some(answering) => (answering, 1),
-            None => (&mut self.prompt, PROMPT),
+        let session = match &mut self.answering {
+            Some(answering) => {
+                answering.set("tokens", tokens);
+                answering.set("pos", &[pos as u32]);
+                answering.run();
+                answering
+            }
+            None => {
+                self.read(tokens, pos);
+                &mut self.prompt
+            }
         };
-        let mut chunk = tokens.to_vec();
-        chunk.resize(rows, 0);
-        session.set("tokens", &chunk);
-        session.set("pos", &[pos as u32]);
-        session.run();
         let (vocab, row) = (self.config.vocab, tokens.len() - 1);
         let logits = &session.output::<f32>(0)[row * vocab..(row + 1) * vocab];
         (0..vocab)
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
             .unwrap() as u32
     }
+}
+
+/// The chat template around `question`: the part up to the question, which
+/// every prompt starts with, and the rest.
+fn template(question: &str) -> (String, String) {
+    (
+        format!("<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n"),
+        format!("{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+    )
 }
