@@ -69,6 +69,8 @@ pub(super) struct Packed {
     pub scales: usize,
     pub n: usize,
     pub k: usize,
+    /// Codes of `int8` weights, a byte each, rather than `f16` values.
+    pub int8: bool,
 }
 
 /// Matrix products of at least this many rows run on HMX, if they can.
@@ -368,10 +370,13 @@ impl Plan {
                 let dtype = graph.node(i[1]).ty.dtype;
                 if on_hmx(graph, id, self.hmx, workers) {
                     let weights = root(graph, i[1]);
+                    // int8 weights stay a byte each, half the memory and the
+                    // reads of f16; the kernel widens them in VTCM.
+                    let int8 = dtype == DType::Q8;
                     let packed = match self.packed.iter().find(|p| p.id == weights) {
                         Some(p) => (p.offset, p.scales),
                         None => {
-                            let offset = self.allocate(2 * n * k);
+                            let offset = self.allocate([2, 1][int8 as usize] * n * k);
                             let scales = self.allocate(4 * n);
                             self.packed.push(Packed {
                                 id: weights,
@@ -379,6 +384,7 @@ impl Plan {
                                 scales,
                                 n,
                                 k,
+                                int8,
                             });
                             (offset, scales)
                         }
@@ -387,14 +393,16 @@ impl Plan {
                     let mut words = vec![
                         Kernel::MatMulHmx as u32,
                         at(i[0]),
-                        packed.0 as u32,
+                        // Offsets are of whole vectors: bit 0 marks int8.
+                        packed.0 as u32 | int8 as u32,
                         at(id),
                         m as u32,
                         k as u32,
                         n as u32,
                         packed.1 as u32,
                         halves(m.div_ceil(32) * 16, workers),
-                        halves(k / 32 * 16, workers),
+                        // Vectors of a group's weights, in the pool.
+                        halves(k / 32 * [16, 8][int8 as usize], workers),
                     ];
                     words.extend(parts.iter().map(|&p| p as u32));
                     assert_eq!(words.len(), matmul_hmx::WORDS);
