@@ -31,6 +31,9 @@ fn time(count: usize, rows: usize, width: usize, build: &Build) -> f64 {
         ..SessionDesc::default()
     };
     let mut session = Session::with_desc(g.clone(), &desc);
+    for (id, why) in session.cpu_operations().into_iter().take(1) {
+        println!("{:?} on the CPU: {why}", g.node(id).op);
+    }
     for node in g.nodes() {
         let npu::Op::Parameter { ref name } = node.op else {
             continue;
@@ -63,9 +66,29 @@ fn products(rows: usize, columns: usize, dtype: DType) -> Build {
     })
 }
 
+/// SmolLM2's attention of one token over a cache of `length` rows, with the
+/// products that make its `q`, `k` and `v`.
+fn attention(length: usize) -> Build {
+    Box::new(move |g, y, i| {
+        let pos = g.constant(&[1], &[length as u32 - 1]);
+        let [q, k, v] = [("q", 9), ("k", 3), ("v", 3)].map(|(name, heads)| {
+            let ty = TensorType::new(&[heads * 64, 576], BF16);
+            let w = g.parameter(&format!("{name}{i}"), ty);
+            let y = g.matmul_bt(y, w);
+            g.reshape(y, &[1, heads, 64])
+        });
+        let [k, v] = [("k cache", k), ("v cache", v)].map(|(name, value)| {
+            let state = g.state(&format!("{name}{i}"), TensorType::f32(&[length, 3, 64]));
+            g.write(state, value, pos)
+        });
+        let a = g.attention(q, k, v, pos);
+        g.reshape(a, &[1, 576])
+    })
+}
+
 fn main() {
     let filter = std::env::args().nth(1).unwrap_or_default();
-    let cases: [(&str, usize, usize, Build); 12] = [
+    let cases: [(&str, usize, usize, Build); 14] = [
         ("add 576", 1, 576, Box::new(|g, y, _| g.add(y, y))),
         ("silu 1536", 1, 1536, Box::new(|g, y, _| g.silu(y))),
         ("mul 1536", 1, 1536, Box::new(|g, y, _| g.mul(y, y))),
@@ -91,6 +114,8 @@ fn main() {
         ),
         ("int8 1536x576, 32 rows", 32, 576, products(1536, 576, Q8)),
         ("int8 1536x576, 128 rows", 128, 576, products(1536, 576, Q8)),
+        ("attention over 64 rows", 1, 576, attention(64)),
+        ("attention over 512 rows", 1, 576, attention(512)),
     ];
     for (name, rows, width, build) in cases.iter().filter(|c| c.0.contains(&filter)) {
         let [one, many] = [1, CHAIN].map(|count| time(count, *rows, *width, build));
