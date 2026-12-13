@@ -1,8 +1,9 @@
 //! Values on chip, and what each operation writes to move them.
 //!
 //! Outputs of operations gather in memory tiles 1 and 2: those of cores 0
-//! to 3 in the first, of 4 to 7 in the second, through the memory tiles of
-//! their columns, which write their neighbors' memory too. An output takes
+//! to 3 and their partners in the first, of 4 to 7 and theirs in the
+//! second, through the memory tiles of their columns, which write their
+//! neighbors' memory too. An output takes
 //! a slot: the same addresses of both, a half of it each, and a lock of
 //! each, which counts the cores done with its half.
 //!
@@ -28,6 +29,7 @@ use super::{
     core::{self, CHUNK_BYTES, COMMAND_WORDS},
     core_tile,
     lower::{self, Operation},
+    partner_tile,
 };
 use crate::{
     aie2::{
@@ -49,7 +51,7 @@ const COMMANDS: u32 = 64;
 const RESERVED: u32 = COMMANDS + DEPTH as u32 * COMMAND_BYTES;
 /// Memory tile descriptors of an operation at a time, by its place: of
 /// gathers by channel, of the packets up and of the writes down.
-const GATHER_BDS: [u8; 2] = [0, 24];
+const GATHER_BDS: [u8; 4] = [0, 24, 12, 36];
 const BROADCAST_BDS: u8 = 2;
 const WRITER_BDS: u8 = 26;
 /// Packets up and writes down take this many descriptors at most.
@@ -138,7 +140,7 @@ fn parts(operation: &Operation) -> (Vec<Part>, [usize; 2], [u8; 2]) {
             position += count;
             words[half] += count;
         }
-        writers[half] += 1;
+        writers[half] += 1 + task.partner.is_some() as u8;
     }
     (parts, words, writers)
 }
@@ -522,10 +524,11 @@ fn encode(
             core::input_bytes(&task.command),
             "Input of {task:?}"
         );
-        // Chunks for the partner to drop.
-        let chunks = streamed / CHUNK_BYTES;
+        // The kernel, above the chunks for the partner to drop, if it takes
+        // no half.
+        let chunks = streamed / CHUNK_BYTES * task.partner.is_none() as usize;
         assert!(chunks < 1 << 16, "Too much input: {task:?}");
-        command[0] |= (chunks as u32) << 16;
+        command[0] = command[0] << 16 | chunks as u32;
         let inputs = (task.inputs.iter())
             .map(|input| {
                 let (offset, bytes) = input.span();
@@ -588,39 +591,50 @@ fn encode(
     let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut written = written.iter();
     for task in &operation.tasks {
-        let tile = core_tile(task.core);
         let words: usize = task.outputs.iter().map(|o| o.1).sum();
-        let apart = |(step, unit): (usize, usize)| {
-            let (step, unit) = (step as u32, unit as u32);
-            vec![(1, unit), (step, words as u32 / unit), (unit, 0)]
-        };
-        let output = BufferDescriptor {
-            address: task.local,
-            length: (words * slot.rows) as u32,
-            dimensions: task.apart.map_or(Vec::new(), apart),
-            acquire: lock(core::lock::Y_FULL, -1),
-            release: lock(core::lock::Y_FREE, 1),
-            ..Default::default()
-        };
-        p.buffer_descriptor(tile, OUTPUT_BDS[place], &output);
-        p.start_dma(tile, Direction::MM2S, 0, OUTPUT_BDS[place], 1, false);
         let half = task.core / (CORES / 2);
-        let side = [Side::East, Side::Own, Side::Own, Side::West][tile.column as usize];
-        let channel = (task.core % 2) as u8;
-        let gather = BufferDescriptor {
-            address: slot.address + 4 * position[half] as u32,
-            length: (words * slot.rows) as u32,
-            dimensions: rows_of(words, slot.words[half], slot.rows, false),
-            release: lock(slot.lock, 1),
-            side,
-            ..Default::default()
+        let column = core_tile(task.core).column;
+        // Rows of the core, then of its partner.
+        let rows = match task.partner {
+            Some(rows) => vec![
+                (core_tile(task.core), 0, rows),
+                (partner_tile(task.core), rows, slot.rows - rows),
+            ],
+            None => vec![(core_tile(task.core), 0, slot.rows)],
         };
-        let (memory, id) = (
-            Tile::new(tile.column, 1),
-            GATHER_BDS[channel as usize] + place as u8,
-        );
-        p.buffer_descriptor(memory, id, &gather);
-        p.start_dma(memory, Direction::S2MM, channel, id, 1, false);
+        for (index, (tile, first, rows)) in rows.into_iter().enumerate() {
+            let apart = |(step, unit): (usize, usize)| {
+                let (step, unit) = (step as u32, unit as u32);
+                vec![(1, unit), (step, words as u32 / unit), (unit, 0)]
+            };
+            let output = BufferDescriptor {
+                address: task.local,
+                length: (words * rows) as u32,
+                dimensions: task.apart.map_or(Vec::new(), apart),
+                acquire: lock(core::lock::Y_FULL, -1),
+                release: lock(core::lock::Y_FREE, 1),
+                ..Default::default()
+            };
+            p.buffer_descriptor(tile, OUTPUT_BDS[place], &output);
+            p.start_dma(tile, Direction::MM2S, 0, OUTPUT_BDS[place], 1, false);
+            let side = [Side::East, Side::Own, Side::Own, Side::West][column as usize];
+            let channel = (2 * index + task.core % 2) as u8;
+            let at = position[half] + first * slot.words[half];
+            let gather = BufferDescriptor {
+                address: slot.address + 4 * at as u32,
+                length: (words * rows) as u32,
+                dimensions: rows_of(words, slot.words[half], rows, false),
+                release: lock(slot.lock, 1),
+                side,
+                ..Default::default()
+            };
+            let (memory, id) = (
+                Tile::new(column, 1),
+                GATHER_BDS[channel as usize] + place as u8,
+            );
+            p.buffer_descriptor(memory, id, &gather);
+            p.start_dma(memory, Direction::S2MM, channel, id, 1, false);
+        }
         // Runs of what goes down: half, first word, words and offset.
         for &(offset, count) in &task.outputs {
             let end = offset + count * 4;

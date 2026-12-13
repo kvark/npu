@@ -67,6 +67,9 @@ pub(super) struct Task {
     /// For rows whose units of 16 values are not after each other: words
     /// from one to the next, and words of a unit.
     pub apart: Option<(usize, usize)>,
+    /// For a GEMM, which the core shares with its partner: rows of the
+    /// output that the core makes, the partner making the rest.
+    pub partner: Option<usize>,
     /// Byte offsets in the pool and lengths in words of the parts of the
     /// first row of the output.
     pub outputs: Vec<(usize, usize)>,
@@ -170,6 +173,7 @@ pub(super) fn load((offset, bytes): Range) -> Operation {
             inputs: vec![input(ARG_POOL, offset + start, words * 4)],
             local: memory::Y,
             apart: None,
+            partner: None,
             outputs: vec![(offset + start, words)],
         }
     };
@@ -190,6 +194,7 @@ pub(super) fn times(offset: usize) -> Operation {
         inputs: Vec::new(),
         local: memory::TIMES,
         apart: None,
+        partner: None,
         outputs: vec![(offset + core * words * 4, words)],
     };
     Operation {
@@ -204,6 +209,17 @@ pub(super) fn times(offset: usize) -> Operation {
 /// descriptor.
 fn gemm(tokens: usize, columns: usize) -> bool {
     tokens > 2 && columns / core::CHUNK <= MAX_RUNS
+}
+
+/// Tokens of each of a core and its partner in a GEMM of `tokens`.
+fn half(tokens: usize) -> usize {
+    tokens.div_ceil(2).next_multiple_of(core::GEMM_GROUP)
+}
+
+/// Whether a core and its partner take a GEMM of `tokens`: if the partner
+/// gets some.
+fn paired(tokens: usize) -> bool {
+    tokens > half(tokens)
 }
 
 /// `count` items over the cores: the core, first index and count of each
@@ -602,24 +618,29 @@ impl Lowerer {
             let (tokens, each) = if tokens == 1 {
                 (1, each)
             } else if gemm {
-                // In even groups of at most a GEMM's tokens, or of fewer,
-                // halving, while that takes fewer passes over the rows: `x`
-                // streams again for each pass. As many units as fit.
+                // In even groups of at most a GEMM's tokens, which a core
+                // and its partner take half of each, or of fewer, halving,
+                // while that takes fewer passes over the rows: `x` streams
+                // again for each pass. As many units as fit. Groups that a
+                // core and its partner take, or one that a core takes.
                 let residual = matches!(linear.end, End::Residual { .. });
                 let choice = |most: usize| {
-                    let tokens = tokens.div_ceil(tokens.div_ceil(most));
-                    let padded = tokens.next_multiple_of(core::GEMM_GROUP);
+                    let groups = tokens.div_ceil(most);
+                    let least = tokens / groups;
+                    let tokens = tokens.div_ceil(groups);
+                    let each_half = half(tokens);
                     let fits = |units: usize| {
-                        let bytes = padded * units * core::BLOCK * 4;
-                        core::gemm_output(padded, units, per_unit, residual).is_some()
+                        let bytes = 2 * each_half * units * core::BLOCK * 4;
+                        core::gemm_output(each_half, units, per_unit, residual).is_some()
                             && bytes * CORES / 2 <= MAX_SLOT
                     };
-                    (tokens, (1..=each).rev().find(|&u| fits(u)).unwrap())
+                    let units = (1..=each).rev().find(|&u| fits(u)).unwrap();
+                    (paired(least) || groups == 1).then_some((tokens, units))
                 };
-                let mut best = choice(core::GEMM_TOKENS);
-                let mut most = core::GEMM_TOKENS / 2;
-                while most >= core::GEMM_GROUP {
-                    let next = choice(most);
+                let most = 2 * core::PAIRED_TOKENS.min(core::GEMM_TOKENS);
+                let mut best = choice(most).unwrap();
+                let mut most = most / 2;
+                while let Some(next) = choice(most) {
                     if units.div_ceil(CORES * next.1) < units.div_ceil(CORES * best.1) {
                         best = next;
                     }
@@ -1035,6 +1056,7 @@ impl Context<'_> {
                     inputs,
                     local: address,
                     apart: None,
+                    partner: None,
                     outputs,
                 }
             };
@@ -1054,8 +1076,14 @@ impl Context<'_> {
         };
         // Many tokens take steps of columns: those of `x`, padded to 8 tokens
         // from the second word of their rows, and of the weights.
+        // A core and its partner take `padded` tokens each, the partner
+        // those past the core's, if it gets some. `x` and the residual
+        // stream for both, or twice for a core alone.
         let steps = |first_token: usize, count: usize, pass: &[Share]| {
-            let padded = count.next_multiple_of(core::GEMM_GROUP);
+            let (padded, halves) = match paired(count) {
+                true => (half(count), 2),
+                false => (count.next_multiple_of(core::GEMM_GROUP), 1),
+            };
             let quads = padded / 4;
             let steps = columns / core::CHUNK;
             let scales = (dtype == DType::Q8) as usize;
@@ -1086,17 +1114,17 @@ impl Context<'_> {
                     let offset = self.offset(residual) + (first_token * total + start) * 4;
                     inputs.push(Input {
                         rows: Some((row, total * 4, count)),
-                        ..input(ARG_POOL, offset, count * row)
+                        ..input(ARG_POOL, offset, 2 * padded * row)
                     });
                 }
+                let x_row = core::CHUNK * x_size;
                 let step = (scales + units * blocks) * core::CHUNK_BYTES;
                 let x = x_half.unwrap_or(self.offset(x)) + first_token * columns * x_size;
-                let x_row = core::CHUNK * x_size;
                 inputs.extend([
                     Input {
                         rows: Some((x_row, columns * x_size, count)),
                         repeat: Some((x_row, steps)),
-                        ..input(ARG_POOL, x, padded * x_row)
+                        ..input(ARG_POOL, x, 2 * padded * x_row)
                     },
                     Input {
                         repeat: Some((step, steps)),
@@ -1114,7 +1142,7 @@ impl Context<'_> {
                     units as u32,
                     self.lowerer.routines[routine as usize],
                     scales as u32,
-                    residual.map_or(0, |_| core::chunks(count * row)) as u32,
+                    residual.map_or(0, |_| core::chunks(padded * row)) as u32,
                     core::local(address),
                     residual.is_some() as u32,
                     block as u32,
@@ -1136,6 +1164,7 @@ impl Context<'_> {
                     inputs,
                     local: address,
                     apart,
+                    partner: (halves == 2).then_some(padded),
                     outputs,
                 }
             };
@@ -1190,6 +1219,7 @@ impl Context<'_> {
                             inputs: Vec::new(),
                             local: memory::Y,
                             apart: None,
+                            partner: None,
                             outputs: vec![(y + piece + start, vectors * 16)],
                         }
                     };
@@ -1226,6 +1256,7 @@ impl Context<'_> {
                         inputs: vec![input(ARG_POOL, offset(1), length * 2)],
                         local: memory::Y,
                         apart: None,
+                        partner: None,
                         outputs: vec![(y + row * bytes, length)],
                     }
                 };
@@ -1280,6 +1311,7 @@ impl Context<'_> {
                 inputs: vec![input(ARG_POOL, table, head)],
                 local: memory::Y,
                 apart: None,
+                partner: None,
                 outputs: vec![(y + first * head, heads * dim)],
             }));
             broadcasts.push((self.offset(node.inputs[0]), heads(id) * head));
@@ -1338,6 +1370,7 @@ impl Context<'_> {
                 inputs: vec![rows_of(k), rows_of(v)],
                 local: memory::Y,
                 apart: None,
+                partner: None,
                 outputs: vec![(self.offset(id) + head * group * row, group * d)],
             }
         };
