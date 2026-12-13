@@ -13,7 +13,7 @@
 use super::math::{self, Env, Left, Right, high, low};
 use crate::{
     SessionDesc,
-    aie2::{Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, Label, isa::Reg::*, isa::*},
+    aie2::{Arch, Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, Label, isa::Reg::*, isa::*},
 };
 
 /// Core memory.
@@ -63,7 +63,7 @@ pub const MAX_COLUMNS: usize = (memory::TILES - memory::X) as usize / 2;
 pub const MAX_TOKENS: usize = (memory::W[0] - memory::TILES) as usize / 128;
 const _: () = assert!(MAX_TOKENS * 4 <= (memory::X - memory::SUMS) as usize);
 /// Bytes of the ring of input buffers.
-const RING: u32 = memory::W.len() as u32 * CHUNK_BYTES as u32;
+pub(super) const RING: u32 = memory::W.len() as u32 * CHUNK_BYTES as u32;
 const _: () = assert!(RING.is_power_of_two() && memory::W[0].is_multiple_of(RING));
 /// Most tokens of a GEMM, by their parts.
 pub const GEMM_TOKENS: usize = (memory::SCALES - memory::PARTS) as usize / (4 * CHUNK);
@@ -81,7 +81,7 @@ const _: () = assert!(memory::Y + 2048 <= memory::SCORES);
 /// Most scores of attention per core: heads times rows, rounded up to 16.
 pub const MAX_SCORES: usize = (memory::END - memory::SCORES) as usize / 4;
 /// Score of rows past the last, whose weight comes out about zero.
-const PAST_THE_END: f32 = -1e30;
+pub(super) const PAST_THE_END: f32 = -1e30;
 
 /// Locks, with their initial values: each `FULL` lock follows its `FREE` one.
 pub mod lock {
@@ -156,8 +156,9 @@ pub mod command {
     /// blocks per unit, units, the routine, chunks of scales a step for
     /// `int8` rows or 0, chunks of the residual, which is then `A`, the
     /// address of the output, the settings of an RMS norm of `x` or zeros,
-    /// as for `RMS_NORM`, and for programs that round `x` to `bf16`,
-    /// [`gemm`](super::gemm) flags. See [`gemm_output`](super::gemm_output).
+    /// as for `RMS_NORM` (on AIE2 alone), and for programs that round `x`
+    /// to `bf16`, [`gemm`](super::gemm) flags. See
+    /// [`gemm_output`](super::gemm_output).
     ///
     /// The weights of the norm stream first, then the residual, into the
     /// output. Then every step: the step's columns of `x`, a row of each
@@ -183,7 +184,7 @@ pub mod gemm {
 pub const SCALED_BLOCKS: usize = CHUNK_BYTES / (4 * BLOCK);
 /// What an `int8` weight `q` adds up to from its nibbles made `bf16`: `q`
 /// is stored as `q + 128`, and the high bytes add `128 + 16 * 128`.
-const INT8_OFFSET: f32 = 2304.0;
+pub(super) const INT8_OFFSET: f32 = 2304.0;
 
 /// Words of a command, at most.
 pub const COMMAND_WORDS: usize = 16;
@@ -238,7 +239,7 @@ pub enum Routine {
     /// `silu(A) B`
     SiluMul,
 }
-const ROUTINES: usize = 5;
+pub(super) const ROUTINES: usize = 5;
 
 /// Cycles the core counts when a session asks: in each phase of its work,
 /// and in each waiting for its stream, in that order in [`memory::TIMES`].
@@ -270,9 +271,9 @@ pub mod timing {
     /// Words of the output: the counts, then the cycle of the last mark,
     /// the address of the open count, and registers that marks keep.
     pub const WORDS: usize = 32;
-    pub(super) const LAST: usize = 2 * PHASES.len();
-    pub(super) const OPEN: usize = LAST + 1;
-    pub(super) const KEPT: usize = OPEN + 1;
+    pub(in crate::xdna) const LAST: usize = 2 * PHASES.len();
+    pub(in crate::xdna) const OPEN: usize = LAST + 1;
+    pub(in crate::xdna) const KEPT: usize = OPEN + 1;
 }
 
 /// The assembler of the program, the routines of its marks of time if it
@@ -445,7 +446,7 @@ const CHAINS: [math::Chain; 2] = [
 /// 4 x 8 matrix times an 8 x 4 one, each row by row.
 const MODE_MATRIX: Reg = MODE_ACC;
 
-fn lock(id: u8) -> u8 {
+pub(super) fn lock(id: u8) -> u8 {
     CORE_LOCAL_LOCKS + id
 }
 
@@ -494,8 +495,11 @@ pub fn input_address(index: usize, offset: usize) -> u32 {
     local(memory::IN[index]) + offset as u32
 }
 
-/// The program, for the settings of a session.
-pub fn program(desc: &SessionDesc) -> Core {
+/// The program, for the settings of a session and the cores' architecture.
+pub fn program(desc: &SessionDesc, arch: Arch) -> Core {
+    if arch == Arch::Aie2p {
+        return super::core2p::program(desc);
+    }
     let (code, routines) = build(desc, None);
     // The partner's routines are where the cores' are, by as many bytes as
     // its code before them takes apart.
@@ -1956,7 +1960,7 @@ fn rope(a: &mut Coder) {
 
 /// Words of an attention command, see [`attention()`]. Scores go to
 /// `memory::SCORES`, a head's after another's.
-mod attention {
+pub(super) mod attention {
     /// Heads of `q` by each of `k` and `v`, at most 4.
     pub const GROUP: i32 = 1;
     /// Chunks of `k`, then as many of `v`, each of 4 rows of 64.
@@ -2303,11 +2307,14 @@ mod tests {
     #[test]
     fn assembles() {
         for (timing, bf16_activations) in [(false, false), (true, false), (true, true)] {
-            super::program(&crate::SessionDesc {
-                timing,
-                bf16_activations,
-                ..Default::default()
-            });
+            for arch in [super::Arch::Aie2, super::Arch::Aie2p] {
+                let desc = crate::SessionDesc {
+                    timing,
+                    bf16_activations,
+                    ..Default::default()
+                };
+                super::program(&desc, arch);
+            }
         }
     }
 }

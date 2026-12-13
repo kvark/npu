@@ -38,14 +38,25 @@ pub enum Reg {
     X(u8),
     /// 256-bit accumulator: `amll{n/4}`, `amlh{n/4}`, `amhl{n/4}`, `amhh{n/4}`.
     Am(u8),
-    /// 512-bit accumulator: `bml{n/2}` or `bmh{n/2}`.
+    /// 512-bit accumulator: `bml{n/2}` or `bmh{n/2}`. On AIE2P, the
+    /// quarter `n % 4` of `Dm(n / 4)`, from the lowest.
     Bm(u8),
+    /// AIE2P: 1024-bit vector, `X(2n)` then `X(2n + 1)`.
+    Y(u8),
+    /// AIE2P: 1024-bit accumulator, the half `n % 2` of `Dm(n / 2)`.
+    Cm(u8),
+    /// AIE2P: 2048-bit accumulator, the only kind the multiplier writes.
+    Dm(u8),
+    /// AIE2P: index register for register offsets of memory accesses.
+    Dj(u8),
+    /// The link register: where a routine returns to.
+    Lr,
 }
 
 use Reg::*;
 
 /// Number of register units tracked for dependencies.
-pub(super) const UNITS: usize = 80 + 24 + 36;
+pub(super) const UNITS: usize = 80 + 24 + 40;
 
 impl Reg {
     /// Smallest register pieces this register covers, for dependencies.
@@ -60,7 +71,12 @@ impl Reg {
             W(n) if n < 24 => (80 + n as usize, 1),
             X(n) if n < 12 => (80 + 2 * n as usize, 2),
             Am(n) if n < 36 => (104 + n as usize, 1),
-            Bm(n) if n < 18 => (104 + 2 * n as usize, 2),
+            Bm(n) if n < 20 => (104 + 2 * n as usize, 2),
+            Y(n) if n < 6 => (80 + 4 * n as usize, 4),
+            Cm(n) if n < 10 => (104 + 4 * n as usize, 4),
+            Dm(n) if n < 5 => (104 + 8 * n as usize, 8),
+            Dj(n) if n < 8 => (51 + n as usize, 1),
+            Lr => (59, 1),
             _ => panic!("No register {self:?}"),
         };
         start..start + count
@@ -115,7 +131,7 @@ pub struct Inst {
 }
 
 impl Inst {
-    fn new(slot: Slot, bits: u64) -> Self {
+    pub(super) fn new(slot: Slot, bits: u64) -> Self {
         Self {
             slot,
             bits,
@@ -125,30 +141,30 @@ impl Inst {
             kind: Kind::Plain,
         }
     }
-    fn def(mut self, reg: Reg, stage: u8) -> Self {
+    pub(super) fn def(mut self, reg: Reg, stage: u8) -> Self {
         *self.defs.iter_mut().find(|d| d.is_none()).unwrap() = Some((reg, stage));
         self
     }
-    fn uses(mut self, regs: &[Reg], stage: u8) -> Self {
+    pub(super) fn uses(mut self, regs: &[Reg], stage: u8) -> Self {
         for &reg in regs {
             *self.uses.iter_mut().find(|u| u.is_none()).unwrap() = Some((reg, stage));
         }
         self
     }
-    fn port(mut self, mask: u16, cycle: u8, count: u8) -> Self {
+    pub(super) fn port(mut self, mask: u16, cycle: u8, count: u8) -> Self {
         if mask != 0 {
             *self.ports.iter_mut().find(|p| p.0 == 0).unwrap() = (mask, cycle, count);
         }
         self
     }
-    fn kind(mut self, kind: Kind) -> Self {
+    pub(super) fn kind(mut self, kind: Kind) -> Self {
         self.kind = kind;
         self
     }
 }
 
 /// `value` in a `width`-bit field at bit `lo`; signed or unsigned.
-fn field(value: i64, width: u32, lo: u32) -> u64 {
+pub(super) fn field(value: i64, width: u32, lo: u32) -> u64 {
     assert!(
         -(1 << (width - 1)) <= value && value < 1 << width,
         "{value} does not fit {width} bits"
@@ -157,7 +173,7 @@ fn field(value: i64, width: u32, lo: u32) -> u64 {
 }
 
 /// A byte offset in units of `scale` bytes.
-fn scaled(offset: i32, scale: i32) -> i64 {
+pub(super) fn scaled(offset: i32, scale: i32) -> i64 {
     assert_eq!(
         offset % scale,
         0,
@@ -732,7 +748,7 @@ mod tests {
         for inst in insts {
             *b.slot(inst.slot).unwrap() = Some(inst.bits);
         }
-        b.encode(size)
+        b.encode(crate::aie2::Arch::Aie2, size)
     }
 
     /// Bundles as Peano encodes them.

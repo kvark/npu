@@ -15,8 +15,10 @@
 //! writes them, and never reads them back.
 
 mod core;
+mod core2p;
 mod lower;
 mod math;
+mod math2p;
 mod transport;
 
 use std::{
@@ -27,7 +29,7 @@ use std::{
 use crate::{
     ArrayInfo, Bf16, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, DType, Device,
     HwContextDesc, Memory, NotSupportedError, SyncDirection,
-    aie2::{BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
+    aie2::{Arch, BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
     amdxdna::{Buffer, CommandEncoder, Context, HwContext, SyncPoint},
     ir::{Graph, NodeId, Op},
     session::Step,
@@ -88,6 +90,7 @@ use transport::{Cursor, Host, Planned};
 
 pub(crate) struct Backend {
     context: Context,
+    arch: Arch,
     hw: HwContext,
     encoder: CommandEncoder,
     image: Buffer,
@@ -121,9 +124,12 @@ fn partner_tile(index: usize) -> Tile {
 
 /// Everything that stays for the session: core code, routes, locks and
 /// input buffers.
-fn setup(core: &core::Core) -> Program {
+fn setup(core: &core::Core, arch: Arch) -> Program {
     let mut p = Program::default();
-    let constants = math::table();
+    let constants = match arch {
+        Arch::Aie2 => math::table(),
+        Arch::Aie2p => math2p::table(),
+    };
     let lock = |id, value| Some(Lock { id, value });
     let cores = (0..CORES).map(|i| (i, core_tile(i), &core.code));
     let partners = (0..CORES).map(|i| (i, partner_tile(i), &core.partner));
@@ -256,12 +262,34 @@ fn supports(array: &ArrayInfo) -> bool {
         && (shim.start, shim.count, memory.start, memory.count) == (0, 1, 1, 1)
 }
 
+/// The architecture of the cores of an NPU, by its PCI device ID: the
+/// driver gives both as AIE 1.1.
+fn arch(context: &Context) -> Option<Arch> {
+    match context.device_information().pci_id {
+        [0x1022, 0x1502, _] => Some(Arch::Aie2),
+        [0x1022, 0x17f0, _] => Some(Arch::Aie2p),
+        _ => None,
+    }
+}
+
+/// Where value `i` of the weights of a block of rows goes in a tile, in
+/// the order the cores take them: its row and column. Tiles take 8 columns
+/// by 4 rows on AIE2, a column at a time, and 2 columns by 16 rows on
+/// AIE2P, a row at a time, 4 tiles for each 8 columns either way.
+fn tile_position(arch: Arch, i: usize) -> (usize, usize) {
+    let (group, tile, lane) = (i / 128, i / 32 % 4, i % 32);
+    match arch {
+        Arch::Aie2 => (4 * tile + lane % 4, 8 * group + lane / 4),
+        Arch::Aie2p => (lane / 2, 8 * group + 2 * tile + lane % 2),
+    }
+}
+
 /// The NPU that sessions run on.
 pub(crate) fn device() -> Result<Device, NotSupportedError> {
     let context = Context::init(ContextDesc::default())?;
     let capabilities = context.capabilities();
     let array = &capabilities.array;
-    if !supports(array) {
+    if !supports(array) || arch(&context).is_none() {
         return Err(NotSupportedError::NoSupportedDeviceFound);
     }
     let info = context.device_information();
@@ -335,10 +363,10 @@ impl Backend {
             }
         };
         let array = &context.capabilities().array;
-        if !supports(array) {
+        let Some(arch) = arch(&context).filter(|_| supports(array)) else {
             log::info!("No NPU this code is for: {array:?}");
             return None;
-        }
+        };
         let buffer = |name, size: usize, memory| {
             context
                 .create_buffer(BufferDesc {
@@ -349,10 +377,10 @@ impl Backend {
                 .unwrap()
         };
 
-        let core = core::program(desc);
+        let core = core::program(desc, arch);
         // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
         // tells which nodes depend on it.
-        let mut lowerer = Lowerer::new(graph, pool_size, &core.routines);
+        let mut lowerer = Lowerer::new(graph, pool_size, &core.routines, arch);
         if desc.bf16_activations {
             let host = |id| matches!(lowerer.lower(graph, offsets, id, &|_| 0), Lowered::Cpu);
             let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
@@ -514,9 +542,10 @@ impl Backend {
             })
             .collect();
 
-        let (instructions, words) = upload(&setup(&core));
+        let (instructions, words) = upload(&setup(&core, arch));
         let mut backend = Self {
             context,
+            arch,
             hw,
             encoder,
             image,
@@ -604,8 +633,8 @@ impl Backend {
                 };
                 let tiles: Vec<[u8; 2]> = (0..block)
                     .map(|i| {
-                        let (group, tile, lane) = (i / 128, i / 32 % 4, i % 32);
-                        source(4 * tile + lane % 4, 8 * group + lane / 4)
+                        let (row, column) = tile_position(self.arch, i);
+                        source(row, column)
                     })
                     .collect();
                 let chunks = tiles.as_flattened().chunks(core::CHUNK_BYTES);
@@ -629,10 +658,9 @@ impl Backend {
                         [data[at], data[at + 1]]
                     };
                     let weights = target(placement.offset, block * 2);
-                    // Tiles of 8 columns by 4 rows, a column at a time.
                     for (i, value) in weights.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                        let (group, tile, lane) = (i / 128, i / 32 % 4, i % 32);
-                        *value = source(4 * tile + lane % 4, 8 * group + lane / 4);
+                        let (row, column) = tile_position(self.arch, i);
+                        *value = source(row, column);
                     }
                     sync(placement.offset, block * 2);
                 }
@@ -642,13 +670,13 @@ impl Backend {
                         (values[(first + row) * columns + column] as i8 as i32 + 128) as u8
                     };
                     let weights = target(placement.offset, block);
-                    // Tiles of 8 columns by 4 rows, a column at a time.
+                    // Tiles as for `bf16`, of nibbles: the low ones, then the
+                    // high ones.
                     for (t, bytes) in weights.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-                        let (group, tile) = (t / 4, t % 4);
                         bytes.fill(0);
                         for k in 0..64 {
                             let (high, lane) = (k / 32, k % 32);
-                            let (column, row) = (8 * group + lane / 4, 4 * tile + lane % 4);
+                            let (row, column) = tile_position(self.arch, 32 * t + lane);
                             let nibble = stored(row, column) >> (4 * high) & 15;
                             bytes[k / 2] |= nibble << (4 * (k % 2));
                         }

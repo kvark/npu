@@ -5,6 +5,7 @@
 //! waits for them. The NPU firmware executes it as one transaction. Core code
 //! comes from the [`Assembler`].
 
+pub mod aie2p;
 mod asm;
 mod dma;
 mod format;
@@ -14,6 +15,17 @@ mod switch;
 pub use asm::{Assembler, Code, Label};
 pub use dma::{BufferDescriptor, Lock, MEMORY_TILE_BYTES, MEMORY_TILE_LOCKS, Side};
 pub use switch::Port;
+
+/// The architecture of the cores: the array around them is the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arch {
+    /// Phoenix and Hawk Point (NPU1).
+    #[default]
+    Aie2,
+    /// Strix, Strix Halo and Krackan (NPU4 and on), whose cores encode
+    /// instructions apart, see [`aie2p`].
+    Aie2p,
+}
 
 /// Where a core sees its own tile's data memory.
 pub const CORE_LOCAL_MEMORY: u32 = 0x7_0000;

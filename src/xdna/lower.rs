@@ -20,6 +20,7 @@ use super::{
 };
 use crate::{
     Bf16, DType,
+    aie2::Arch,
     ir::{Graph, NodeId, Op, Unary},
 };
 
@@ -420,8 +421,14 @@ fn takes_map(graph: &Graph, id: NodeId) -> Result<(), String> {
 }
 
 /// Groups matrix products by their input and the type of their weights,
-/// with what goes around them, by their first product.
-fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
+/// with what goes around them, by their first product. Norms that GEMMs of
+/// `arch` cannot take go to `refusals`.
+fn linears(
+    graph: &Graph,
+    users: &[Vec<NodeId>],
+    arch: Arch,
+    refusals: &mut HashMap<NodeId, String>,
+) -> BTreeMap<NodeId, Linear> {
     let outputs: HashSet<NodeId> = graph.outputs().iter().copied().collect();
     let only_user = |id: NodeId| match users[id as usize][..] {
         [user] if !outputs.contains(&id) => Some(user),
@@ -479,11 +486,18 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
             // split between halves: three at a time fit the four runs an
             // operation writes. Rows of several tokens go one product at a
             // time, and stream in with the weights of a norm or a residual:
-            // not both. GEMMs take three products, as tokens alone do.
+            // not both. GEMMs take three products, as tokens alone do, and
+            // on AIE2 the norm.
             let gemm = gemm(tokens, w.ty.shape[1]);
             let together = if single || gemm { 3 } else { 1 };
             if !gemm && !single && matches!(end, Some(End::Residual { .. })) {
                 norm = None;
+            }
+            if gemm
+                && arch == Arch::Aie2p
+                && let Some(norm) = norm.take()
+            {
+                refusals.insert(norm, "GEMMs on AIE2P take no norm".into());
             }
             let ends = match end {
                 Some(end) => vec![(products, end)],
@@ -518,7 +532,7 @@ pub(super) struct Lowerer {
     /// Positions below this take rows of the states written.
     pub positions: usize,
     attention: HashSet<NodeId>,
-    /// Why the NPU does not take attention, or the writes it reads.
+    /// Why the NPU does not take attention, the writes it reads, or norms.
     refusals: HashMap<NodeId, String>,
     /// Offset of the table of each rope node.
     ropes: HashMap<NodeId, usize>,
@@ -552,7 +566,7 @@ fn source(graph: &Graph, mut id: NodeId) -> NodeId {
 
 impl Lowerer {
     /// Plans the NPU's part in a graph whose values take `pool_size` bytes.
-    pub fn new(graph: &Graph, pool_size: usize, routines: &[u32]) -> Self {
+    pub fn new(graph: &Graph, pool_size: usize, routines: &[u32], arch: Arch) -> Self {
         let nodes = graph.nodes();
         let mut users = vec![Vec::new(); nodes.len()];
         for (id, node) in nodes.iter().enumerate() {
@@ -560,7 +574,8 @@ impl Lowerer {
                 users[input as usize].push(id as NodeId);
             }
         }
-        let mut linears = linears(graph, &users);
+        let mut refusals = HashMap::new();
+        let mut linears = linears(graph, &users, arch, &mut refusals);
         let mut lowerer = Self {
             routines: routines.to_vec(),
             linears: BTreeMap::new(),
@@ -568,7 +583,7 @@ impl Lowerer {
             writes: HashMap::new(),
             positions: usize::MAX,
             attention: HashSet::new(),
-            refusals: HashMap::new(),
+            refusals,
             ropes: HashMap::new(),
             together: HashMap::new(),
             tables: Vec::new(),
@@ -1462,7 +1477,7 @@ mod tests {
 
         // Each value apart, so that offsets tell them.
         let offsets: Vec<_> = (0..g.nodes().len()).map(|i| i << 20).collect();
-        let lowerer = Lowerer::new(&g, 1 << 30, &[0; 5]);
+        let lowerer = Lowerer::new(&g, 1 << 30, &[0; 5], Arch::Aie2);
         let mut kinds = String::new();
         let mut dynamic = Vec::new();
         for id in 0..g.nodes().len() as NodeId {

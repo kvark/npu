@@ -13,7 +13,10 @@
 //! returns of calls start at multiples of 16 bytes: bundles before them grow
 //! to get there.
 
-use super::isa::{Bundle, Inst, Kind, UNITS, set_target};
+use super::{
+    Arch,
+    isa::{Bundle, Inst, Kind, UNITS, set_target},
+};
 
 /// A position in the code, for jumps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +35,8 @@ const MAX_CODE: usize = 16 * 1024;
 const ALIGN: usize = 16;
 
 pub struct Assembler {
+    /// What the code is for: instructions must come from its encoder.
+    arch: Arch,
     bundles: Vec<Bundle>,
     /// Ports taken in each cycle.
     ports: Vec<u16>,
@@ -74,6 +79,7 @@ impl Code {
 impl Default for Assembler {
     fn default() -> Self {
         Self {
+            arch: Arch::default(),
             bundles: Vec::new(),
             ports: Vec::new(),
             floor: 0,
@@ -93,6 +99,17 @@ impl Default for Assembler {
 }
 
 impl Assembler {
+    pub fn new(arch: Arch) -> Self {
+        Self {
+            arch,
+            ..Self::default()
+        }
+    }
+
+    pub fn arch(&self) -> Arch {
+        self.arch
+    }
+
     pub fn label(&mut self) -> Label {
         self.labels.push(None);
         Label(self.labels.len() - 1)
@@ -247,7 +264,7 @@ impl Assembler {
                 let mut choice = [(0, 0); ALIGN];
                 for (rest, total) in best.iter().enumerate() {
                     let Some(total) = *total else { continue };
-                    for size in bundle.sizes() {
+                    for size in bundle.sizes(self.arch) {
                         let r = (rest + size as usize) % ALIGN;
                         let t = total + size as usize;
                         if next[r].is_none_or(|n| t < n) {
@@ -291,7 +308,7 @@ impl Assembler {
             .bundles
             .iter()
             .zip(sizes)
-            .flat_map(|(bundle, size)| bundle.encode(size))
+            .flat_map(|(bundle, size)| bundle.encode(self.arch, size))
             .collect();
         let size = bytes.len();
         assert!(size <= MAX_CODE, "Code is too big: {size} bytes");
