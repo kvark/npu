@@ -12,16 +12,22 @@ with the log-mel spectrogram, the byte-level BPE tokenizer and the chat
 template in plain Rust. Whisper hears up to 10 s; Qwen3 answers greedily,
 without thinking, with `int8` weights, and its answer shows as it comes.
 The start of the prompt, the system's instructions, is read once at load:
-its caches stay, and each question reads only its own tokens.
+its caches stay, and each question reads only its own tokens. Whisper hears
+questions of up to 5 s with an encoder of that size, and longer ones with
+one of 10 s.
 
 On a OnePlus 9 (Snapdragon 888), from the release of the button, all on the
 DSP:
 
 | Step | Time |
 |---|---|
-| Hearing a question of 3 s (Whisper tiny.en) | 0.7–0.9 s |
-| Reading the question, to the first token (Qwen3 0.6B) | 0.3 s |
-| Answering | 7 tokens/s |
+| Hearing a question of 3 s (Whisper tiny.en) | 0.35–0.45 s |
+| Reading the question, to the first token (Qwen3 0.6B) | 0.3–0.4 s |
+| Answering | 4.5–6 tokens/s |
+
+The DSP answers faster for a while after a long run, as the 10 s encoder's
+0.64 s: after the 5 s one, answers come at 4.5 tokens/s rather than 6. Votes
+for its clocks (`HAP_power_set`) did not change that.
 
 ## The models
 
