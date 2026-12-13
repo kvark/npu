@@ -230,96 +230,125 @@ fn decoder(c: &Config, frames: usize, matrices: DType) -> Graph {
 /// Speech to text.
 pub struct Whisper {
     config: Config,
-    frames: usize,
     mel: Mel,
+    /// From the shortest audio to the longest.
+    sizes: Vec<Size>,
+    pub tokenizer: Tokenizer,
+}
+
+/// The encoder and the decoder for audio of up to `frames`.
+struct Size {
+    frames: usize,
     positions: Vec<f32>,
     encoder: Session,
     decoder: Session,
-    pub tokenizer: Tokenizer,
 }
+
+/// Frames of the shorter size, for questions of up to 5 s: the encoder's
+/// attention costs the square of its frames, and on the DSP, 256 frames take
+/// 87 ms where 512 take 640 ms. Sizes of 128 frames run on the DSP whole.
+pub const SHORT: usize = 256;
 
 impl Whisper {
     /// The model of `dir`, for audio of up to `frames` 20 ms frames (1500
     /// for the 30 s it was trained on; fewer run faster, a little less
-    /// accurately). On the NPU unless `cpu`.
+    /// accurately), and of [`SHORT`] frames for shorter audio. On the NPU
+    /// unless `cpu`.
     pub fn load(dir: &Path, frames: usize, cpu: bool) -> Result<Self, String> {
         let config = Config::load(&dir.join("config.json"))?;
         let tokenizer = Tokenizer::load(&dir.join("tokenizer.json"))?;
         let mut weights = Weights::open(dir)?;
-        let new = |g: Graph| match cpu {
-            true => Session::new_cpu(g),
-            false => Session::new(g),
-        };
-        let mut encoder = new(self::encoder(&config, frames, DType::BF16));
-        let mut decoder = new(self::decoder(&config, frames, DType::BF16));
-        let same = |name: &str| Some(name.to_string());
-        weights.bind(&mut encoder, same)?;
-        weights.bind(&mut decoder, same)?;
         let (positions, _) = weights.read("model.encoder.embed_positions.weight")?;
+        let mut sizes = Vec::new();
+        for frames in [SHORT.min(frames), frames] {
+            if sizes.last().is_some_and(|s: &Size| s.frames == frames) {
+                continue;
+            }
+            let new = |g: Graph| match cpu {
+                true => Session::new_cpu(g),
+                false => Session::new(g),
+            };
+            let mut encoder = new(self::encoder(&config, frames, DType::BF16));
+            let mut decoder = new(self::decoder(&config, frames, DType::BF16));
+            let same = |name: &str| Some(name.to_string());
+            weights.bind(&mut encoder, same)?;
+            weights.bind(&mut decoder, same)?;
+            sizes.push(Size {
+                frames,
+                positions: positions[..frames * config.width].to_vec(),
+                encoder,
+                decoder,
+            });
+        }
         Ok(Self {
             mel: Mel::new(config.bands),
-            positions: positions[..frames * config.width].to_vec(),
             config,
-            frames,
-            encoder,
-            decoder,
+            sizes,
             tokenizer,
         })
     }
 
     /// Seconds of audio it hears at most.
     pub fn seconds(&self) -> f32 {
-        self.frames as f32 / 50.0
+        self.sizes.last().unwrap().frames as f32 / 50.0
+    }
+
+    /// Whether the NPU runs every encoder and decoder.
+    pub fn on_npu(&self) -> bool {
+        (self.sizes.iter()).all(|s| s.encoder.has_npu() && s.decoder.has_npu())
     }
 
     /// The text of `audio`, at 16 kHz.
-    /// Whether the NPU runs both halves.
-    pub fn on_npu(&self) -> bool {
-        self.encoder.has_npu() && self.decoder.has_npu()
-    }
-
     pub fn transcribe(&mut self, audio: &[f32]) -> String {
+        let longest = self.seconds();
         let c = &self.config;
         let profile = std::env::var_os("ASSISTANT_PROFILE").is_some();
         let start = std::time::Instant::now();
-        let mel = self.mel.compute(audio, 2 * self.frames);
+        // The shortest size the audio fits, or the longest.
+        let frames = audio.len().div_ceil(crate::wav::RATE / 50);
+        let last = self.sizes.len() - 1;
+        let size = (self.sizes.iter_mut().position(|s| s.frames >= frames)).unwrap_or(last);
+        let size = &mut self.sizes[size];
+        let mel = self.mel.compute(audio, 2 * size.frames);
         let mel_time = start.elapsed();
-        self.encoder.set("mel", &mel);
-        self.encoder.set("positions", &self.positions);
-        self.encoder.run();
+        size.encoder.set("mel", &mel);
+        size.encoder.set("positions", &size.positions);
+        size.encoder.run();
         if profile {
             eprintln!(
-                "mel {mel_time:?}, encoder {:?} ({} of its operations on the CPU, decoder {})",
+                "mel {mel_time:?}, encoder of {} frames {:?} ({} of its operations on the CPU, decoder {})",
+                size.frames,
                 start.elapsed() - mel_time,
-                self.encoder.cpu_nodes(),
-                self.decoder.cpu_nodes(),
+                size.encoder.cpu_nodes(),
+                size.decoder.cpu_nodes(),
             );
         }
         let start = std::time::Instant::now();
         for layer in 0..c.decoder_layers {
             for (i, part) in ["k", "v"].iter().enumerate() {
-                let values = self.encoder.output::<f32>(2 * layer + i);
-                self.decoder.set(&format!("cross.{layer}.{part}"), values);
+                let values = size.encoder.output::<f32>(2 * layer + i);
+                size.decoder.set(&format!("cross.{layer}.{part}"), values);
             }
         }
-        self.decoder.reset();
+        let decoder = &mut size.decoder;
+        decoder.reset();
         let mut prompt = vec![c.start];
         prompt.extend(&c.forced);
         // Speech is rarely past 5 tokens a second: more is a loop of the
         // decoder's, as are phrases that repeat.
         let seconds = audio.len() as f32 / crate::wav::RATE as f32;
-        let most = prompt.len() + 8 + (seconds.min(self.seconds()) * 5.0) as usize;
+        let most = prompt.len() + 8 + (seconds.min(longest) * 5.0) as usize;
         let mut tokens = Vec::new();
         let mut token = prompt[0];
         for pos in 0..c.context.min(most) {
-            self.decoder.set("token", &[token]);
-            self.decoder.set("pos", &[pos as u32]);
-            self.decoder.run();
+            decoder.set("token", &[token]);
+            decoder.set("pos", &[pos as u32]);
+            decoder.run();
             if let Some(&next) = prompt.get(pos + 1) {
                 token = next;
                 continue;
             }
-            let mut logits = self.decoder.output::<f32>(0).to_vec();
+            let mut logits = decoder.output::<f32>(0).to_vec();
             // No timestamps or other special tokens, nor the suppressed.
             logits[c.eos as usize + 1..].fill(f32::NEG_INFINITY);
             for &id in &c.suppress {
