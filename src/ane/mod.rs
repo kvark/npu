@@ -3,9 +3,11 @@
 //! A run of consecutive operations the Neural Engine supports is a segment,
 //! lowered to one [MIL program](lower) with the parameters it reads as
 //! constants. Programs are compiled at the first run, once parameters are
-//! bound, and again at the next run if a parameter changes. The daemon
-//! keeps compiled programs, by the location of their source: sources go to
-//! the temporary directory, named by their content.
+//! bound, and again at the next run if a parameter changes. Parameters that
+//! only programs read take no room in the pool: the backend keeps them only
+//! until they are compiled, so a change after that needs all of them set
+//! again. The daemon keeps compiled programs, by the location of their
+//! source: sources go to the temporary directory, named by their content.
 //!
 //! Values stay in host memory, as for the CPU: a program's inputs are
 //! copied to its IOSurfaces at every run, as `fp16`, and its outputs copied
@@ -17,7 +19,7 @@ mod mil;
 mod sys;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     hash::{DefaultHasher, Hash as _, Hasher as _},
     io,
@@ -71,6 +73,10 @@ pub(crate) struct Backend {
     states: Vec<State>,
     /// Parameters that programs hold as constants.
     constants: HashSet<NodeId>,
+    /// Of the constants, those only programs read, without room in the pool.
+    held: HashSet<NodeId>,
+    /// Copies of held parameters, until programs are compiled with them.
+    weights: HashMap<NodeId, Vec<u8>>,
     /// Programs of the segments, if compiled with the current parameters.
     compiled: Vec<Compiled>,
     /// Where programs are kept.
@@ -383,11 +389,42 @@ fn write_weights(dir: &Path, program: &Program, source: &Lowering) {
     std::fs::rename(&partial, &path).unwrap();
 }
 
+/// The parameters that programs of `segments` hold as constants; and of
+/// them, the ones that neither the steps of `plan` on the CPU nor the host
+/// read, which the host needs no copy of once programs hold them.
+fn constants(
+    graph: &Graph,
+    plan: &[Step],
+    segments: &[Segment],
+) -> (HashSet<NodeId>, HashSet<NodeId>) {
+    let constants: HashSet<NodeId> = (segments.iter())
+        .flat_map(|segment| &segment.nodes)
+        .flat_map(|&id| &graph.node(id).inputs)
+        .map(|&input| root(graph, input))
+        .filter(|&id| matches!(graph.node(id).op, Op::Parameter { .. }))
+        .collect();
+    let read: HashSet<NodeId> = (plan.iter())
+        .filter_map(|step| match *step {
+            Step::Cpu(id) => Some(id),
+            Step::Npu(_) => None,
+        })
+        .flat_map(|id| &graph.node(id).inputs)
+        .chain(graph.outputs())
+        .map(|&id| root(graph, id))
+        .collect();
+    let held = constants.difference(&read).copied().collect();
+    (constants, held)
+}
+
 impl Backend {
-    /// Parameters the device keeps elsewhere, which need no space in the
-    /// pool: none.
-    pub(crate) fn unstored(_graph: &Graph, _desc: &crate::SessionDesc) -> Vec<NodeId> {
-        Vec::new()
+    /// Parameters that only programs read, which the backend keeps until
+    /// it compiles them, rather than the pool.
+    pub(crate) fn unstored(graph: &Graph, _desc: &crate::SessionDesc) -> Vec<NodeId> {
+        if !sys::available() {
+            return Vec::new();
+        }
+        let (plan, segments) = plan(graph);
+        constants(graph, &plan, &segments).1.into_iter().collect()
     }
 
     /// Plans a graph whose values are at `offsets` in a pool of `pool_size`
@@ -406,17 +443,9 @@ impl Backend {
         if segments.is_empty() {
             return None;
         }
-        let mut constants = HashSet::new();
+        let (constants, held) = constants(graph, &plan, &segments);
         let mut states = Vec::new();
         for segment in &segments {
-            for &id in &segment.nodes {
-                for &input in &graph.node(id).inputs {
-                    let source = root(graph, input);
-                    if matches!(graph.node(source).op, Op::Parameter { .. }) {
-                        constants.insert(source);
-                    }
-                }
-            }
             for &write in &segment.writes {
                 let id = graph.node(write).inputs[0];
                 let layout = Layout::of(&graph.node(id).ty.shape);
@@ -442,6 +471,8 @@ impl Backend {
             segments,
             states,
             constants,
+            held,
+            weights: HashMap::new(),
             compiled: Vec::new(),
             programs: desc.programs.clone(),
         };
@@ -489,7 +520,10 @@ impl Backend {
         why.into()
     }
 
-    pub(crate) fn set_parameter(&mut self, _graph: &Graph, id: NodeId, _data: &[u8]) {
+    pub(crate) fn set_parameter(&mut self, _graph: &Graph, id: NodeId, data: &[u8]) {
+        if self.held.contains(&id) {
+            self.weights.insert(id, data.to_vec());
+        }
         if self.constants.contains(&id) {
             self.compiled.clear();
         }
@@ -504,7 +538,6 @@ impl Backend {
         unsafe { std::slice::from_raw_parts(data, count) }
     }
 
-    /// Values of a parameter, any type.
     /// The elements of a parameter in `range`, of any type: no more, as
     /// parameters of large models take much memory as `f32`.
     fn parameter(
@@ -514,23 +547,36 @@ impl Backend {
         id: NodeId,
         range: Range<usize>,
     ) -> Vec<f32> {
-        let count = graph.node(id).ty.num_elements();
+        let source = root(graph, id);
+        let ty = &graph.node(source).ty;
+        let count = ty.num_elements();
         assert!(range.end <= count, "Elements {range:?} of {count}");
-        let data = unsafe { self.pool().add(offsets[id as usize]) };
-        match graph.node(root(graph, id)).ty.dtype {
-            DType::F32 => self.values(offsets, id, count)[range].to_vec(),
-            DType::BF16 => {
-                let data = unsafe { std::slice::from_raw_parts(data as *const Bf16, count) };
-                data[range].iter().map(|v| v.to_f32()).collect()
+        let data: &[u8] = match self.weights.get(&source) {
+            Some(weights) => weights,
+            None if self.held.contains(&source) => {
+                let Op::Parameter { ref name } = graph.node(source).op else {
+                    unreachable!()
+                };
+                panic!(
+                    "'{name}' is not set: once programs hold their parameters, one changed needs all"
+                )
             }
+            None => unsafe {
+                std::slice::from_raw_parts(self.pool().add(offsets[id as usize]), ty.size())
+            },
+        };
+        let word = |i: usize| f32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+        match ty.dtype {
+            DType::F32 => range.map(word).collect(),
+            DType::BF16 => range
+                .map(|i| Bf16(u16::from_le_bytes([data[i * 2], data[i * 2 + 1]])).to_f32())
+                .collect(),
             DType::Q8 => {
                 // The scales of the rows, then their integers.
-                let columns = *graph.node(root(graph, id)).ty.shape.last().unwrap();
+                let columns = *ty.shape.last().unwrap();
                 let rows = count / columns;
-                let scales = unsafe { std::slice::from_raw_parts(data as *const f32, rows) };
-                let data = unsafe { std::slice::from_raw_parts(data.add(rows * 4), count) };
                 range
-                    .map(|i| data[i] as i8 as f32 * scales[i / columns])
+                    .map(|i| data[rows * 4 + i] as i8 as f32 * word(i / columns))
                     .collect()
             }
             DType::U32 => unreachable!(),
@@ -614,7 +660,14 @@ impl Backend {
             });
         }
         self.compiled = compiled;
-        log::info!("Neural Engine programs ready in {:.1?}", start.elapsed());
+        // The programs hold them now.
+        let freed: usize = self.weights.drain().map(|(_, weights)| weights.len()).sum();
+        self.weights.shrink_to_fit();
+        log::info!(
+            "Neural Engine programs ready in {:.1?}, holding {} MB of weights the host let go of",
+            start.elapsed(),
+            freed >> 20
+        );
     }
 
     /// Runs a segment of the plan, at the positions the pool holds.
