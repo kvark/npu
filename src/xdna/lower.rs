@@ -348,6 +348,12 @@ fn takes_rope(graph: &Graph, id: NodeId) -> Result<(), String> {
     require(fits, || format!("{heads} heads of {dim}, too many"))
 }
 
+/// Vectors of 16 scores of a head over `length` rows: past those of the
+/// chunks of 4 rows, which the cores take two at a time.
+fn attention_vectors(length: usize) -> usize {
+    length.next_multiple_of(8).div_ceil(16)
+}
+
 /// Whether the NPU takes attention, of one token, given the rows of `k` and
 /// `v`: the shapes of `q` and of the states. Or why not.
 fn takes_attention(q: &[usize], state: &[usize]) -> Result<(), String> {
@@ -355,21 +361,18 @@ fn takes_attention(q: &[usize], state: &[usize]) -> Result<(), String> {
         return Err(format!("queries of shape {q:?} over states of {state:?}"));
     };
     require(tokens == 1, || format!("{tokens} queries at a time"))?;
-    require(hq.is_multiple_of(hkv), || {
-        format!("{hq} heads over {hkv} of keys")
+    require(hq.is_multiple_of(hkv) && hq / hkv <= 4, || {
+        format!("{hq} heads over {hkv} of keys, not up to 4 each")
     })?;
-    require(
-        d.is_multiple_of(64) && core::CHUNK_BYTES.is_multiple_of(d * 4),
-        || format!("heads of {d}, not 64 or 128 or 256"),
-    )?;
+    require(d == 64, || format!("heads of {d}, not 64"))?;
     let group = hq / hkv;
-    let fits = group * d <= core::MAX_QUERY && hq * d <= core::MAX_INPUT;
+    let fits = hq * d <= core::MAX_INPUT;
     require(fits, || format!("{hq} heads of {d}, too many"))?;
     let rows = core::CHUNK_BYTES / (d * 4);
     require(s.is_multiple_of(rows), || {
         format!("{s} rows of keys, not a multiple of {rows}")
     })?;
-    let (scores, most) = (group * s.next_multiple_of(16), core::MAX_SCORES);
+    let (scores, most) = (group * attention_vectors(s) * 16, core::MAX_SCORES);
     require(scores <= most, || {
         format!("{group} heads of {s} scores, over {most}")
     })
@@ -1256,9 +1259,9 @@ impl Context<'_> {
         let (group, row) = (hq / hkv, d * 4);
         let length = (self.pos)(pos) + 1;
         assert!(length <= s, "Attention past the end of the cache");
-        let vectors = length.div_ceil(16);
+        let vectors = attention_vectors(length);
         let rows = length.next_multiple_of(core::CHUNK_BYTES / row);
-        let scale = 1.0 / (d as f32).sqrt();
+        let (scale, stride) = (1.0 / (d as f32).sqrt(), vectors * 64);
         let task = |core: usize, head: usize| {
             let rows_of = |state: NodeId| Input {
                 arg: ARG_POOL,
@@ -1269,20 +1272,21 @@ impl Context<'_> {
             };
             Task {
                 core,
-                command: vec![
+                command: [
                     command::ATTENTION,
                     group as u32,
-                    (d / 64) as u32,
-                    input_address(0, head * group * row),
                     core::chunks(rows * row) as u32,
-                    (core::CHUNK_BYTES / row) as u32,
                     vectors as u32,
                     (vectors * 16 - length) as u32,
-                    (vectors * 64) as u32,
+                    stride as u32,
                     scale.to_bits(),
-                    row as u32,
-                    (group * d / 16) as u32,
-                ],
+                ]
+                .into_iter()
+                .chain((0..4).map(|i| input_address(0, (head * group + i % group) * row)))
+                .chain(
+                    (0..4).map(|i| core::local(core::memory::SCORES) + (i % group * stride) as u32),
+                )
+                .collect(),
                 inputs: vec![rows_of(k), rows_of(v)],
                 local: memory::Y,
                 apart: None,

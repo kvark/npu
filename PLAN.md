@@ -1,17 +1,17 @@
 # Plan
 
-What comes next, in the order it is worth doing. Numbers are of 2026-12-11
+What comes next, in the order it is worth doing. Numbers are of 2026-12-12
 on a Ryzen 7 7840HS (XDNA, 8 cores of 4 columns), SmolLM2-135M, and say
 whether they are measured or estimated.
 
-| | Prompt of 512 tokens | Tokens/s: at the start, over 300 tokens, after the prompt |
+| | Prompt of 512 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
 |---|---|---|
-| NPU `bf16` | 0.44 s | 79, 61, 38 |
-| NPU `int8` | 0.46 s | 116, 81, 45 |
-| CPU `bf16` | 0.57 s | 89, 82, 69 |
-| CPU `int8` | 0.58 s | 152, 135, 103 |
+| NPU `bf16` | 0.39 s | 78, 62 |
+| NPU `int8` | 0.42 s | 113, 83 |
+| CPU `bf16` | 0.57 s | 82, 64 |
+| CPU `int8` | 0.58 s | 137, 94 |
 
-The NPU leads over a prompt, and the CPU as it generates.
+The NPU leads over a prompt, and the CPU, by less, as it generates.
 
 ## 1. GEMMs over a prompt
 
@@ -83,27 +83,26 @@ the prompt of 512 tokens, and tokens/s.
 
 ## 2. Attention over a long cache
 
-A token takes 12.7 ms at the start and 26.5 ms after 512 tokens: 27 us for
-each row of the cache, against 6 on the CPU (measured). The stream of `k`
-and `v` is about 2 ms of the 13.8 (estimated). The rest is the kernel: 3 of
-8 cores, a row of `k` and of `v` split three times, once for each head of
-`q`, and a drain of the pipeline for every vector.
+Done: scores and values as products of 4 x 8 by 8 x 4 matrices, exact in
+`f32` through `bf16` parts, 8 rows of the cache (two chunks) at a time.
+Scores are four rows by four heads, of rows of `k` by `q` transposed, and
+outputs four heads by four columns, of the weights by rows of `v`. Shuffles
+take each between layouts: `q` once a command, the scores of 8 rows, and
+rows of `v` to 4 columns of 8 rows. A row of the cache takes 0.21 us a layer
+(`bench attention`, 512 rows against 64), not 0.90: 62 tokens/s after the
+prompt, not 38 (`int8` 83, not 45), and the same text. The NPU takes heads
+of 64, and up to 4 of `q` for each of `k`.
 
-1. `bench` gets attention over a cache of a given length: us a row, of the
-   scores, the softmax and the values.
-2. A row splits once for all heads of `q`, two rows at a time for their
-   chains to overlap. Up to 2x. The program is 14.5 KB of 16.
-3. All 8 cores: the rows of a group of heads divide among its cores (3, 3
+What a row costs is now about the CPU's: 6.2 us over 30 layers, against 6.
+Next:
+1. All 8 cores: the rows of a group of heads divide among its cores (3, 3
    and 2), each giving its sums and its maximum, and an operation merges
-   them. The merge is 0.5 ms a token over 30 layers: past 64 rows or so.
-4. If still behind: scores and values as products in matrix mode, rows of
-   `k` as the tokens of a GEMM and heads of `q` as rows of weights. About
-   6x fewer multiplications a row, and a kernel written again.
-
-Steps 3 and 4 sum in another order: the same text is likely, not certain.
-The CPU's speed at 512 rows needs the cache 7x cheaper: steps 2 and 3, and
-likely 4. At the start it is ahead by what operations cost each, which
-attention does not change.
+   them. Up to 2.7x, less the merge, about 0.5 ms a token over 30 layers.
+   Sums in another order: the same text is likely, not certain.
+2. The kernel: about 200 cycles a row, of a bound of about 50 (estimated),
+   as each turn of its loops, two blocks of 8 columns, waits on its chains
+   of latency. More blocks a turn need program memory: the program with
+   timing has 32 bytes left, the plain one 1 KB.
 
 ## 3. Memory shared with the GPU
 

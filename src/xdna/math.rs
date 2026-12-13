@@ -123,13 +123,7 @@ fn split_by(
         (None, Some(Right([b1, b3]))) => (low(b1), high(b1), low(b3)),
         (None, None) => return,
     };
-    a.emit(vconv_bf16(h, v));
-    a.emit(vconv_f32(f, h));
-    a.emit(vsub(r, v, f, e.f32));
-    a.emit(vconv_bf16(m, r));
-    a.emit(vconv_f32(f, m));
-    a.emit(vsub(r, r, f, e.f32));
-    a.emit(vconv_bf16(l, r));
+    parts(a, e, v, [h, m, l], [f, r]);
     let mut copies = Vec::new();
     if let Some(Left([a1, a2, a3])) = left {
         copies.extend([(high(a1), h), (high(a2), m), (low(a3), h)]);
@@ -142,6 +136,18 @@ fn split_by(
             a.emit(vmov(d, s));
         }
     }
+}
+
+/// The parts `h + m + l` of `v`, each in a 256-bit register, through the
+/// accumulators `temps`.
+pub fn parts(a: &mut Assembler, e: Env, v: Reg, [h, m, l]: [Reg; 3], [f, r]: [Reg; 2]) {
+    a.emit(vconv_bf16(h, v));
+    a.emit(vconv_f32(f, h));
+    a.emit(vsub(r, v, f, e.f32));
+    a.emit(vconv_bf16(m, r));
+    a.emit(vconv_f32(f, m));
+    a.emit(vsub(r, r, f, e.f32));
+    a.emit(vconv_bf16(l, r));
 }
 
 pub fn split_left(a: &mut Assembler, e: Env, v: Reg, left: Left) {

@@ -533,6 +533,18 @@ pub fn vshift(d: Reg, a: Reg, b: Reg, shift: Reg) -> Inst {
 pub mod shuffle {
     /// The low 16 bits of every 32: even 16-bit lanes of `a`, then of `b`.
     pub const EVEN_16: i32 = 2;
+    /// Even 32-bit lanes of `a`, then of `b`.
+    pub const EVEN_32: i32 = 4;
+    /// Odd 32-bit lanes of `a`, then of `b`.
+    pub const ODD_32: i32 = 5;
+    /// Even 128-bit lanes of `a`, then of `b`.
+    pub const EVEN_128: i32 = 8;
+    /// Odd 128-bit lanes of `a`, then of `b`.
+    pub const ODD_128: i32 = 9;
+    /// 32-bit lanes of `a` and `b` in turn, from the first 8 of each.
+    pub const ZIP_32_LOW: i32 = 16;
+    /// 32-bit lanes of `a` and `b` in turn, from the last 8 of each.
+    pub const ZIP_32_HIGH: i32 = 17;
     /// 8-bit lanes of `a` and `b` in turn, from the first 32 of each.
     pub const ZIP_8_LOW: i32 = 20;
     /// 8-bit lanes of `a` and `b` in turn, from the last 32 of each.

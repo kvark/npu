@@ -62,8 +62,8 @@ start and on average over 300 tokens:
 
 | | NPU | CPU |
 |---|---|---|
-| `bf16` | 0.39 s, then 79, 61 | 0.57 s, then 89, 82 |
-| `int8` | 0.42 s, then 116, 81 | 0.58 s, then 152, 135 |
+| `bf16` | 0.39 s, then 81, 78 | 0.57 s, then 89, 82 |
+| `int8` | 0.42 s, then 122, 113 | 0.58 s, then 152, 135 |
 
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
@@ -92,6 +92,8 @@ results gather back in the memory tiles for the operations after it. Only what
 the host or a KV cache needs goes back to host memory. Products of many
 tokens stream their input and weights in steps of 32 columns, and each core
 keeps the sums of 32 tokens, so weights are read once for all of them.
+Attention takes rows of the cache as matrices too: scores are four rows by
+four heads, and outputs four heads by four columns.
 [`firmware`](examples/firmware.rs) measures what the firmware takes per
 command.
 
