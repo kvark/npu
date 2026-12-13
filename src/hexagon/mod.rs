@@ -105,10 +105,6 @@ fn query() -> Option<Device> {
 fn hmx() -> Option<usize> {
     static HMX: OnceLock<Option<usize>> = OnceLock::new();
     *HMX.get_or_init(|| {
-        // For comparisons: products on HVX only.
-        if std::env::var_os("NPU_NO_HMX").is_some() {
-            return None;
-        }
         let module = module()?;
         let size = sys::capability(CDSP, Attribute::VtcmPage).filter(|&n| n > 0)?;
         let mut results = [0u32; program::SETUP_WORDS];
@@ -252,9 +248,9 @@ pub(crate) struct Backend {
 #[cfg(target_os = "android")]
 impl Backend {
     /// Weights that only HMX reads, from packed copies.
-    pub(crate) fn unstored(graph: &Graph) -> Vec<NodeId> {
+    pub(crate) fn unstored(graph: &Graph, desc: &crate::SessionDesc) -> Vec<NodeId> {
         match found() {
-            Some(_) => plan::hmx_only(graph, hmx(), workers()),
+            Some(_) => plan::hmx_only(graph, desc.hmx.then(hmx).flatten(), workers()),
             None => Vec::new(),
         }
     }
@@ -266,11 +262,11 @@ impl Backend {
         graph: &Graph,
         offsets: &[usize],
         size: usize,
-        _desc: &crate::SessionDesc,
+        desc: &crate::SessionDesc,
     ) -> Option<(Self, Vec<Step>)> {
         found()?;
         let count = workers();
-        let mut plan = Plan::new(graph, offsets, size, count, hmx())?;
+        let mut plan = Plan::new(graph, offsets, size, count, desc.hmx.then(hmx).flatten())?;
         let module = module()?;
         let pool = match Shared::new(plan.size) {
             Ok(pool) => pool,

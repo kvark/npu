@@ -2,12 +2,13 @@
 //! chain, whose difference gives the time of each operation past the first.
 //! Cases of many rows are as in the prompt of a language model.
 //!
-//! Usage: bench [filter]
+//! Usage: bench [filter]. On the Hexagon DSP, `NPU_NO_HMX` keeps products
+//! off its matrix unit.
 
 use npu::{
     Bf16,
     DType::{self, BF16, Q8},
-    Graph, NodeId, Session, TensorType,
+    Graph, NodeId, Session, SessionDesc, TensorType,
 };
 
 const CHAIN: usize = 21;
@@ -24,7 +25,12 @@ fn time(count: usize, rows: usize, width: usize, build: &Build) -> f64 {
         y = build(&mut g, y, i);
     }
     g.set_outputs(&[y]);
-    let mut session = Session::new(g.clone());
+    // For comparisons: products on the DSP's vector units only.
+    let desc = SessionDesc {
+        hmx: std::env::var_os("NPU_NO_HMX").is_none(),
+        ..SessionDesc::default()
+    };
+    let mut session = Session::with_desc(g.clone(), &desc);
     for node in g.nodes() {
         let npu::Op::Parameter { ref name } = node.op else {
             continue;
