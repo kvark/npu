@@ -17,6 +17,8 @@ pub mod app;
 
 #[cfg(all(target_os = "android", feature = "app"))]
 mod android;
+#[cfg(all(target_os = "ios", feature = "app"))]
+pub mod ios;
 
 use std::{path::Path, time::Instant};
 

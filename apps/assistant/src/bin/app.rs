@@ -11,16 +11,15 @@ fn main() {
     } else {
         args.next().unwrap_or_else(|| "models".into()).into()
     };
+    #[cfg(target_os = "ios")]
+    let mut platform = assistant::ios::platform(models);
+    #[cfg(not(target_os = "ios"))]
     let mut platform = assistant::app::Platform::desktop(models);
     // For tests: a WAV file to ask.
     platform.question = args.next().map(|path| match cfg!(target_os = "ios") {
         true => platform.models.join(path),
         false => path.into(),
     });
-    if cfg!(target_os = "ios") {
-        // The status bar and the home indicator.
-        platform.insets = Box::new(|_| (48.0, 24.0));
-    }
     let event_loop = winit::event_loop::EventLoop::new().expect("an event loop");
     assistant::app::run(event_loop, platform);
 }

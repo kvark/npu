@@ -32,6 +32,11 @@ egui = { version = "0.34", optional = true, features = ["default_fonts"] }
 egui-winit = { version = "0.34", optional = true, default-features = false, features = ["links"] }
 winit = { version = "0.30", optional = true }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes", "block2"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 winit = { version = "0.30", optional = true, features = ["android-native-activity"] }
