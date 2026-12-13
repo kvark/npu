@@ -51,6 +51,9 @@ pub struct SessionDesc {
     /// `bf16`, as their weights are: faster on the NPU, and less precise.
     /// Otherwise they are exact in `f32`. The CPU keeps `f32`.
     pub bf16_activations: bool,
+    /// Whether matrix products on the Hexagon DSP may take its matrix unit,
+    /// HMX. Otherwise its vector units run them all.
+    pub hmx: bool,
 }
 
 impl Default for SessionDesc {
@@ -64,6 +67,7 @@ impl Default for SessionDesc {
             programs,
             timing: false,
             bf16_activations: false,
+            hmx: true,
         }
     }
 }
@@ -151,7 +155,7 @@ impl Session {
     fn with_pool(graph: Graph, names: HashMap<String, NodeId>, desc: &SessionDesc) -> Self {
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         if desc.npu {
-            let unstored = crate::device::Backend::unstored(&graph);
+            let unstored = crate::device::Backend::unstored(&graph, desc);
             let (offsets, size) = layout(&graph, &unstored);
             if let Some((backend, plan)) = crate::device::Backend::new(&graph, &offsets, size, desc)
             {
