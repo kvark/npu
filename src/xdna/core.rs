@@ -71,9 +71,8 @@ pub const GEMM_TOKENS: usize = (memory::SCALES - memory::PARTS) as usize / (4 * 
 pub const GEMM_GROUP: usize = 16;
 /// Most `f32` values of an input buffer.
 pub const MAX_INPUT: usize = (memory::IN[1] - memory::IN[0]) as usize / 4;
-/// Most values of `q` and of the output of attention per core: heads times
-/// their length.
-pub const MAX_QUERY: usize = (memory::SCORES - memory::Y) as usize / 4;
+// The output of attention, four heads of 64, then its 4 x 4 matrices.
+const _: () = assert!(memory::Y + 2048 <= memory::SCORES);
 /// Most scores of attention per core: heads times rows, rounded up to 16.
 pub const MAX_SCORES: usize = (memory::END - memory::SCORES) as usize / 4;
 /// Score of rows past the last, whose weight comes out about zero.
@@ -137,12 +136,9 @@ pub mod command {
     /// head, the address of `x`, chunks of the table, bytes of half a head.
     pub const ROPE: u32 = 4;
     /// Attention of a group of heads of `q` to the rows of `k` and `v` they
-    /// share: heads, vectors of 64 lanes per head, the address of `q`,
-    /// chunks of `k` and of `v`, rows per chunk, vectors of 16 scores per
-    /// head, scores past the last row, bytes of a head's scores, the scale
-    /// (bits of an `f32`), bytes of a row, vectors of 16 lanes of `q`. Rows
-    /// of `k` and `v` come in whole chunks: those past the last get a weight
-    /// of about zero.
+    /// share, as the words of [`attention`](super::attention) say. Rows of
+    /// `k` and `v` come in whole chunks: those past the last get a weight
+    /// of zero.
     pub const ATTENTION: u32 = 5;
     /// Values from the stream as they are: chunks.
     pub const LOAD: u32 = 6;
@@ -202,7 +198,7 @@ pub fn input_bytes(command: &[u32]) -> usize {
         }
         command::RMS_NORM => word(2),
         command::ROPE => word(4),
-        command::ATTENTION => 2 * word(4),
+        command::ATTENTION => 2 * word(attention::CHUNKS as usize),
         command::LOAD => word(1),
         command::GEMM => word(10) + word(1) * (word(3) + word(9) + word(4)),
         other => panic!("No command {other}"),
@@ -615,7 +611,14 @@ fn each_chunk(a: &mut Coder, chunks: Reg, p: Reg, body: impl FnOnce(&mut Coder))
     a.emit(mov(p, NEXT));
     body(a);
     a.emit(release(lock(lock::W_FREE), ONE));
-    // The next buffer: its offset in the ring is the low bits.
+    next_buffer(a, scalar);
+    a.emit(add_imm(count, count, -1));
+    a.emit(jnz(count, top));
+}
+
+/// Takes `NEXT` to the next buffer of the ring: its offset in the ring is
+/// the low bits.
+fn next_buffer(a: &mut Coder, scalar: Reg) {
     let shift = RING.leading_zeros() as i32 + 1;
     a.emit(mova(scalar, -(CHUNK_BYTES as i32)));
     a.emit(sub(NEXT, NEXT, scalar));
@@ -625,7 +628,30 @@ fn each_chunk(a: &mut Coder, chunks: Reg, p: Reg, body: impl FnOnce(&mut Coder))
     a.emit(lshl(NEXT, NEXT, scalar));
     a.emit(movxm(scalar, local(memory::W[0])));
     a.emit(or(NEXT, NEXT, scalar));
+}
+
+/// Runs `body` on `chunks` chunks of input two at a time, `p` and `q`
+/// pointing at them, and on the last alone, at both, if their count is odd.
+fn each_pair(a: &mut Coder, chunks: Reg, [p, q]: [Reg; 2], body: impl FnOnce(&mut Coder)) {
+    let (count, taken, scalar) = (R(23), R(24), R(25));
+    a.emit(mov(count, chunks));
+    let (top, alone) = (a.label(), a.label());
+    a.bind(top);
+    acquire_input(a);
+    a.emit(mov(p, NEXT));
+    a.emit(mov(q, NEXT));
+    next_buffer(a, scalar);
+    a.emit(mova(taken, 1));
     a.emit(add_imm(count, count, -1));
+    a.emit(jz(count, alone));
+    acquire_input(a);
+    a.emit(mov(q, NEXT));
+    next_buffer(a, scalar);
+    a.emit(mova(taken, 2));
+    a.emit(add_imm(count, count, -1));
+    a.bind(alone);
+    body(a);
+    a.emit(release(lock(lock::W_FREE), taken));
     a.emit(jnz(count, top));
 }
 
@@ -1570,97 +1596,182 @@ fn rope(a: &mut Coder) {
     a.emit(release(lock(lock::Y_FULL), ONE));
 }
 
-/// See [`command::ATTENTION`]. Scores go to `memory::SCORES`, a head's
-/// after another's.
+/// Words of an attention command, see [`attention()`]. Scores go to
+/// `memory::SCORES`, a head's after another's.
+mod attention {
+    /// Heads of `q` by each of `k` and `v`, at most 4.
+    pub const GROUP: i32 = 1;
+    /// Chunks of `k`, then as many of `v`, each of 4 rows of 64.
+    pub const CHUNKS: i32 = 2;
+    /// Vectors of 16 scores of each head, past the rows of an even number
+    /// of chunks.
+    pub const VECTORS: i32 = 3;
+    /// Scores past the last row, in those vectors.
+    pub const PADDING: i32 = 4;
+    /// Bytes of the scores of a head.
+    pub const STRIDE: i32 = 5;
+    /// `1 / sqrt(64)`, as the bits of an `f32`, and exactly a `bf16`.
+    pub const SCALE: i32 = 6;
+    /// The address of each of four heads of `q` in the group, the first
+    /// again past it.
+    pub const QUERIES: i32 = 7;
+    /// Where the scores of each of those heads go.
+    pub const SCORES: i32 = 11;
+}
+
+/// `d += x y` of 4 x 8 by 8 x 4 matrices, from their parts `[h, m, l]`.
+fn matrix_product(a: &mut Coder, d: Reg, [xh, xm, xl]: [Reg; 3], [yh, ym, yl]: [Reg; 3]) {
+    for (x, y) in [(xh, yh), (xh, ym), (xm, yh), (xm, ym), (xh, yl), (xl, yh)] {
+        a.emit(vmac(d, d, x, y, MODE_MATRIX));
+    }
+}
+
+/// The three 512-bit parts of two vectors: those of `first` in their low
+/// halves, of `second` in their high ones.
+fn matrix_parts(a: &mut Coder, [first, second]: [Reg; 2], parts: [Reg; 3], temps: [Reg; 4]) {
+    let [f0, f1, s0, s1] = temps;
+    math::parts(a, ENV, first, parts.map(low), [f0, f1]);
+    math::parts(a, ENV, second, parts.map(high), [s0, s1]);
+}
+
+/// Attention of a group of heads of `q` over rows of `k` and `v` that
+/// stream in two chunks at a time, as products of 4 x 8 by 8 x 4 matrices:
+/// scores of four rows by four heads, of rows of `k` by `q` transposed,
+/// and outputs of four heads by four columns, of weights by rows of `v`.
+/// Heads past the group take those of it again, and their results go
+/// first, for the group's to take their place.
 fn attention(a: &mut Coder) {
     open(a, timing::ATTENTION);
-    let (chunks, stride, rows, row, score, heads) = (R(6), R(8), R(9), R(10), R(11), R(12));
-    let (shift, scalar, blocks, mask, row_scores, temp, row_bytes) =
-        (R(13), R(14), R(15), R(16), R(18), R(19), R(22));
-    let (q, k, right, out) = (P(1), P(0), P(5), P(5));
-    param(a, stride, 8);
-    param(a, row_bytes, 10);
-
-    // `q` times the scale, split for the right side of products, to X_HIGH.
-    let scale = Bm(9);
-    param(a, scalar, 9);
-    a.emit(vbcst32(X(10), scalar));
-    a.emit(vmov_x(scale, X(10)));
-    a.emit(lda(q, COMMAND_POINTER, 12));
-    a.emit(movxm(right, local(memory::X)));
-    param(a, heads, 11);
-    repeat(a, heads, |a| {
-        let r @ Right([b1, b3]) = Right([X(3), X(4)]);
-        load(a, Bm(0), q);
-        math::multiply(a, ENV, Bm(1), Bm(0), scale);
-        math::split_right(a, ENV, Bm(1), r);
-        for (i, half) in [low(b1), high(b1), low(b3), high(b3)]
-            .into_iter()
-            .enumerate()
-        {
-            a.emit(vst(half, right, 32 * i as i32));
+    let (count, chunks, mode_lo, mode_hi, scalar) = (R(6), R(7), R(10), R(15), R(14));
+    // Where the scores of each head of 8 rows go, from the first 8.
+    let at = [R(17), R(18), R(20), R(22)];
+    let scores = |a: &mut Coder| {
+        for (i, &r) in at.iter().enumerate() {
+            param(a, r, attention::SCORES + i as i32);
         }
-        a.emit(padds(right, 128));
+    };
+    let next_rows = |a: &mut Coder| {
+        for r in at {
+            a.emit(add_imm(r, r, 32));
+        }
+    };
+    let (stride, rows, score, heads, shift, mask, temp) =
+        (R(8), R(9), R(11), R(12), R(13), R(16), R(19));
+    param(a, stride, attention::STRIDE);
+
+    // `q` scaled and transposed, each 8 columns by the heads, in parts at
+    // `X`: 192 bytes for each 8.
+    let scale = [X(9), X(10)];
+    param(a, scalar, attention::SCALE);
+    a.emit(lshl(scalar, scalar, SHIFT_HALF));
+    a.emit(vbcst16(scale[0], scalar));
+    a.emit(vbcst16(scale[1], scalar));
+    a.emit(vmov(high(scale[1]), low(ZEROS)));
+    let queries = [P(0), P(1), P(2), P(3)];
+    for (i, q) in queries.into_iter().enumerate() {
+        param(a, q, attention::QUERIES + i as i32);
+    }
+    a.emit(movxm(P(5), local(memory::X)));
+    a.emit(mova(mode_lo, shuffle::ZIP_32_LOW));
+    a.emit(mova(mode_hi, shuffle::ZIP_32_HIGH));
+    a.emit(mova(count, 8));
+    repeat(a, count, |a| {
+        let [q0, q1, q2, q3] = queries;
+        for (half, q) in [
+            (low(X(5)), q0),
+            (high(X(5)), q1),
+            (low(X(6)), q2),
+            (high(X(6)), q3),
+        ] {
+            a.emit(vlda_post(half, q, 32));
+        }
+        a.emit(vshuffle(X(7), X(5), X(6), mode_lo));
+        a.emit(vshuffle(X(8), X(5), X(6), mode_hi));
+        a.emit(vshuffle(Bm(0), X(7), X(8), mode_lo));
+        a.emit(vshuffle(Bm(1), X(7), X(8), mode_hi));
+        let [pair, single] = scale;
+        math::scale(a, ENV, Bm(2), Bm(0), pair, single);
+        math::scale(a, ENV, Bm(3), Bm(1), pair, single);
+        let parts = [X(5), X(6), X(7)];
+        matrix_parts(a, [Bm(2), Bm(3)], parts, [Bm(4), Bm(5), Bm(6), Bm(7)]);
+        for (i, x) in parts.into_iter().enumerate() {
+            a.emit(vst(low(x), P(5), 64 * i as i32));
+            a.emit(vst(high(x), P(5), 64 * i as i32 + 32));
+        }
+        a.emit(padds(P(5), 192));
     });
 
-    // Rows of `k` and `v`, each with the score of each head at hand: the
-    // score in `score`, the row in `row`.
-    let each_row = |a: &mut Coder, body: &dyn Fn(&mut Coder)| {
-        a.emit(movxm(row_scores, local(memory::SCORES)));
-        param(a, chunks, 4);
-        each_chunk(a, chunks, P(2), |a| {
-            a.emit(mov(row, P(2)));
-            param(a, rows, 5);
-            repeat(a, rows, |a| {
-                a.emit(mov(score, row_scores));
-                body(a);
-                a.emit(add(row, row, row_bytes));
-                a.emit(add_imm(row_scores, row_scores, 4));
-            });
-        });
-    };
-    // Four vectors of 16 lanes of a row at a time, by `vector`.
-    let each_block = |a: &mut Coder, vector: &dyn Fn(&mut Coder, usize, Left)| {
-        param(a, blocks, 2);
-        repeat(a, blocks, |a| {
-            for j in 0..4 {
-                let n = 5 * (j as u8 % 2);
-                vector(a, j, Left([X(n), X(n + 1), X(n + 2)]));
-            }
-        });
-    };
-
-    // Scores: `q k`, one row of `k` at a time.
-    each_row(a, &|a| {
-        a.emit(movxm(right, local(memory::X)));
-        param(a, heads, 1);
-        repeat(a, heads, |a| {
-            let (acc, sum) = (Bm(0), Bm(5));
-            a.emit(mov(k, row));
-            a.emit(vmul(acc, ZEROS, ZEROS, MODE_BF16));
-            each_block(a, &|a, j, l| {
-                let v = Bm(1 + j as u8 % 2);
-                let Left([l1, ..]) = l;
-                let X(n) = l1 else { unreachable!() };
-                let r @ Right([b1, b3]) = Right([X(n + 3), X(n + 4)]);
-                load(a, v, k);
-                math::split_left(a, ENV, v, l);
-                for (i, half) in [low(b1), high(b1), low(b3), high(b3)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    a.emit(vlda(half, right, 32 * i as i32));
+    // Scores, 8 rows at a time: two 4 x 4 matrices of rows by heads, each
+    // summed over blocks of 8 columns, even and odd apart, then turned into
+    // heads by rows.
+    scores(a);
+    a.emit(mova(mode_lo, shuffle::EVEN_32));
+    a.emit(mova(mode_hi, shuffle::ODD_32));
+    param(a, chunks, attention::CHUNKS);
+    let accs = [[Bm(10), Bm(11)], [Bm(12), Bm(13)]];
+    each_pair(a, chunks, [P(0), P(1)], |a| {
+        a.emit(movxm(P(2), local(memory::X)));
+        for acc in accs.into_iter().flatten() {
+            a.emit(vmul(acc, ZEROS, ZEROS, MODE_MATRIX));
+        }
+        a.emit(mova(count, 4));
+        repeat(a, count, |a| {
+            for odd in 0..2 {
+                let qt = [X(6), X(7), X(8)];
+                for (i, x) in qt.into_iter().enumerate() {
+                    let offset = 192 * odd + 64 * i as i32;
+                    a.emit(vlda(low(x), P(2), offset));
+                    a.emit(vlda(high(x), P(2), offset + 32));
                 }
-                a.emit(padda(right, 128));
-                math::product(a, ENV, acc, Some(acc), l, r);
-            });
-            math::sum_lanes(a, ENV, sum, acc, shift);
-            a.emit(vmov_x(X(8), sum));
-            math::first_lane(a, ENV, scalar, low(X(8)));
-            a.emit(mov(P(3), score));
-            a.emit(st(scalar, P(3), 0));
-            a.emit(add(score, score, stride));
+                let sets = [
+                    (
+                        P(0),
+                        [Bm(0), Bm(1)],
+                        [X(0), X(1), X(2)],
+                        [Bm(4), Bm(5), Bm(6), Bm(7)],
+                    ),
+                    (
+                        P(1),
+                        [Bm(2), Bm(3)],
+                        [X(3), X(4), X(5)],
+                        [Bm(8), Bm(9), Bm(14), Bm(15)],
+                    ),
+                ];
+                for (k, (p, rows, parts, temps)) in sets.into_iter().enumerate() {
+                    // Rows 0 and 1, then 2 and 3, by 8 columns.
+                    for (i, row) in rows.into_iter().enumerate() {
+                        let [lo, hi] = halves(row);
+                        let offset = 512 * i as i32 + 32 * odd;
+                        a.emit(vlda_acc(lo, p, offset));
+                        a.emit(vlda_acc(hi, p, offset + 256));
+                    }
+                    matrix_parts(a, rows, parts, temps);
+                    matrix_product(a, accs[k][odd as usize], parts, qt);
+                }
+            }
+            a.emit(padda(P(0), 64));
+            a.emit(padda(P(1), 64));
+            a.emit(padda(P(2), 384));
         });
+        let [[a0, a1], [b0, b1]] = accs;
+        a.emit(vadd(a0, a0, a1, MODE_ACC));
+        a.emit(vadd(b0, b0, b1, MODE_ACC));
+        a.emit(vmov_x(X(0), a0));
+        a.emit(vmov_x(X(1), b0));
+        a.emit(vshuffle(X(2), X(0), X(1), mode_lo));
+        a.emit(vshuffle(X(3), X(0), X(1), mode_hi));
+        a.emit(vshuffle(X(4), X(2), X(3), mode_lo));
+        a.emit(vshuffle(X(5), X(2), X(3), mode_hi));
+        for (i, half) in [
+            (3, high(X(5))),
+            (2, low(X(5))),
+            (1, high(X(4))),
+            (0, low(X(4))),
+        ] {
+            a.emit(mov(P(3), at[i]));
+            a.emit(vst(half, P(3), 0));
+        }
+        next_rows(a);
     });
 
     // Softmax, a head at a time, from a maximum in `bf16`: close enough to
@@ -1668,10 +1779,10 @@ fn attention(a: &mut Coder) {
     // `inverse` is an argument of the routine that multiplies.
     let (base, count, max, sum, total, inverse) = (score, rows, Bm(1), Bm(2), Bm(4), B);
     a.emit(movxm(base, local(memory::SCORES)));
-    param(a, heads, 1);
+    param(a, heads, attention::GROUP);
     repeat(a, heads, |a| {
         let full = a.label();
-        param(a, count, 7);
+        param(a, count, attention::PADDING);
         a.emit(add(temp, base, stride));
         a.emit(mov(P(3), temp));
         a.emit(jz(count, full));
@@ -1685,7 +1796,7 @@ fn attention(a: &mut Coder) {
         a.emit(movxm(temp, PAST_THE_END.to_bits() >> 16));
         a.emit(vbcst16(most, temp));
         a.emit(mov(P(0), base));
-        param(a, count, 6);
+        param(a, count, attention::VECTORS);
         repeat(a, count, |a| {
             load(a, Bm(0), P(0));
             a.emit(vconv_bf16(low(vector), Bm(0)));
@@ -1702,7 +1813,7 @@ fn attention(a: &mut Coder) {
         a.emit(vmul(sum, ZEROS, ZEROS, MODE_BF16));
         a.emit(mov(P(0), base));
         a.emit(mov(P(3), base));
-        param(a, count, 6);
+        param(a, count, attention::VECTORS);
         repeat(a, count, |a| {
             load(a, Bm(0), P(0));
             a.emit(vsub(Bm(0), Bm(0), max, MODE_ACC));
@@ -1714,7 +1825,7 @@ fn attention(a: &mut Coder) {
         math::reciprocal(a, ENV, inverse, total);
         a.emit(mov(P(0), base));
         a.emit(mov(P(3), base));
-        param(a, count, 6);
+        param(a, count, attention::VECTORS);
         let multiply = a.routines[Routine::Mul as usize];
         repeat(a, count, |a| {
             load(a, A, P(0));
@@ -1724,39 +1835,98 @@ fn attention(a: &mut Coder) {
         a.emit(add(base, base, stride));
     });
 
-    // The output: the rows of `v` by their weights, in `Y`.
+    // Outputs, by 8 rows at a time: for each 4 columns, a 4 x 4 matrix of
+    // heads by them, at `Y + 1024`; then turned into rows of heads at `Y`.
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
-    a.emit(movxm(out, local(memory::Y)));
-    param(a, heads, 11);
-    repeat(a, heads, |a| {
-        a.emit(vst(low(ZEROS), out, 0));
-        a.emit(vst(high(ZEROS), out, 32));
-        a.emit(padds(out, 64));
+    let outputs = local(memory::Y + 1024);
+    a.emit(movxm(P(3), outputs));
+    a.emit(mova(count, 16));
+    repeat(a, count, |a| {
+        a.emit(vst(low(ZEROS), P(3), 0));
+        a.emit(vst(high(ZEROS), P(3), 32));
+        a.emit(padds(P(3), 64));
     });
-    each_row(a, &|a| {
-        a.emit(movxm(out, local(memory::Y)));
-        param(a, heads, 1);
-        repeat(a, heads, |a| {
-            let (v, weight, w) = (P(0), Bm(1), Right([X(3), X(4)]));
-            a.emit(mov(P(3), score));
-            a.emit(lda(scalar, P(3), 0));
-            a.emit(vbcst32(X(10), scalar));
-            a.emit(vmov_x(weight, X(10)));
-            math::split_right(a, ENV, weight, w);
-            a.emit(mov(v, row));
-            each_block(a, &|a, j, l| {
-                let (x, o, offset) = (Bm(2 + j as u8 % 2), Bm(4 + j as u8), 64 * j as i32);
-                load(a, x, v);
-                math::split_left(a, ENV, x, l);
-                load_at(a, o, out, offset);
-                math::product(a, ENV, o, Some(o), l, w);
-                store_at(a, o, out, offset);
-                if j == 3 {
-                    a.emit(padds(out, 256));
+    scores(a);
+    a.emit(mova(mode_lo, shuffle::EVEN_128));
+    a.emit(mova(mode_hi, shuffle::ODD_128));
+    param(a, chunks, attention::CHUNKS);
+    let weights = [X(0), X(1), X(2)];
+    each_pair(a, chunks, [P(0), P(1)], |a| {
+        for (i, &r) in at.iter().enumerate() {
+            a.emit(mov(P(2), r));
+            a.emit(vlda_acc(halves(Bm(i as u8 / 2))[i % 2], P(2), 0));
+        }
+        matrix_parts(a, [Bm(0), Bm(1)], weights, [Bm(4), Bm(5), Bm(6), Bm(7)]);
+        next_rows(a);
+        a.emit(movxm(P(3), outputs));
+        a.emit(mova(count, 4));
+        repeat(a, count, |a| {
+            for m in 0..2 {
+                // Rows 0 to 3, and 4 to 7, of 8 columns: two by two, then 4
+                // rows of 4 columns each.
+                let loaded = [[X(3), X(4)], [X(5), X(6)]];
+                for (&p, pair) in [P(0), P(1)].iter().zip(loaded) {
+                    for (i, x) in pair.into_iter().enumerate() {
+                        let offset = 512 * i as i32 + 32 * m;
+                        a.emit(vlda(low(x), p, offset));
+                        a.emit(vlda(high(x), p, offset + 256));
+                    }
                 }
-            });
-            a.emit(add(score, score, stride));
+                let [[x0, x1], [x2, x3]] = loaded;
+                let columns = [[Bm(8), Bm(9)], [Bm(14), Bm(15)]];
+                a.emit(vshuffle(columns[0][0], x0, x1, mode_lo));
+                a.emit(vshuffle(columns[0][1], x2, x3, mode_lo));
+                a.emit(vshuffle(columns[1][0], x0, x1, mode_hi));
+                a.emit(vshuffle(columns[1][1], x2, x3, mode_hi));
+                let sets = [
+                    (
+                        [X(7), X(8), X(9)],
+                        [Bm(4), Bm(5), Bm(6), Bm(7)],
+                        Bm(10 + 2 * m as u8),
+                    ),
+                    (
+                        [X(3), X(4), X(5)],
+                        [Bm(16), Bm(17), Bm(2), Bm(3)],
+                        Bm(11 + 2 * m as u8),
+                    ),
+                ];
+                for (j, (parts, temps, acc)) in sets.into_iter().enumerate() {
+                    matrix_parts(a, columns[j], parts, temps);
+                    let offset = 128 * m + 64 * j as i32;
+                    load_at(a, acc, P(3), offset);
+                    matrix_product(a, acc, weights, parts);
+                    store_at(a, acc, P(3), offset);
+                }
+            }
+            a.emit(padda(P(0), 64));
+            a.emit(padda(P(1), 64));
+            a.emit(padds(P(3), 256));
         });
+    });
+    a.emit(movxm(P(3), outputs));
+    a.emit(movxm(P(2), local(memory::Y)));
+    a.emit(mova(count, 4));
+    repeat(a, count, |a| {
+        let c = [X(0), X(1), X(2), X(3)];
+        for (i, x) in c.into_iter().enumerate() {
+            a.emit(vlda(low(x), P(3), 64 * i as i32));
+            a.emit(vlda(high(x), P(3), 64 * i as i32 + 32));
+        }
+        let [c0, c1, c2, c3] = c;
+        a.emit(vshuffle(X(4), c0, c1, mode_lo));
+        a.emit(vshuffle(X(5), c0, c1, mode_hi));
+        a.emit(vshuffle(X(6), c2, c3, mode_lo));
+        a.emit(vshuffle(X(7), c2, c3, mode_hi));
+        a.emit(vshuffle(X(8), X(4), X(6), mode_lo));
+        a.emit(vshuffle(X(9), X(5), X(7), mode_lo));
+        a.emit(vshuffle(X(0), X(4), X(6), mode_hi));
+        a.emit(vshuffle(X(1), X(5), X(7), mode_hi));
+        for (h, x) in [X(8), X(9), X(0), X(1)].into_iter().enumerate() {
+            a.emit(vst(low(x), P(2), 256 * h as i32));
+            a.emit(vst(high(x), P(2), 256 * h as i32 + 32));
+        }
+        a.emit(padda(P(3), 256));
+        a.emit(padds(P(2), 64));
     });
     a.emit(release(lock(lock::Y_FULL), ONE));
 }
