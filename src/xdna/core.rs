@@ -895,7 +895,9 @@ fn normalize(a: &mut Coder) {
         load(a, x, first);
         math::square(a, ENV, sum, Some(sum), x);
     });
-    reciprocal_rms(a, t, sum, settings, [scalar, odd]);
+    math::sum_lanes(a, ENV, t, sum, scalar);
+    half_mean_square(a, sum, t, settings, [scalar, odd]);
+    math::reciprocal_sqrt(a, ENV, t, sum, [scalar, odd]);
     math::split_right(a, ENV, t, right);
     // x / sqrt(..) * w, 16 weights at a time.
     let (pair, single) = (X(8), X(9));
@@ -917,15 +919,13 @@ fn normalize(a: &mut Coder) {
     });
 }
 
-/// `d = 1 / sqrt(mean + eps)` in every lane, for the mean of the squares
-/// that the lanes of `sum` add up to, by the settings of a norm that
-/// `settings` points to. It takes `sum`, `X(0)` to `X(4)`, `Bm(3)` and the
+/// `h = (mean + eps) / 2` of each lane, for the sums of squares in `sums`,
+/// by the settings of a norm that `settings` points to: `1 / sqrt(2 h)` is
+/// the norm's scale. It takes `X(0)` to `X(4)`, `X(10)`, `Bm(3)` and the
 /// scratch of [`math`].
-fn reciprocal_rms(a: &mut Coder, d: Reg, sum: Reg, settings: Reg, [scalar, odd]: [Reg; 2]) {
+fn half_mean_square(a: &mut Coder, h: Reg, sums: Reg, settings: Reg, [scalar, odd]: [Reg; 2]) {
     let (left, right) = (Left([X(0), X(1), X(2)]), Right([X(3), X(4)]));
     let u = Bm(3);
-    math::sum_lanes(a, ENV, d, sum, scalar);
-    // h = (mean(x^2) + eps) / 2, then 1 / sqrt(2 h).
     let [b1, b3] = right.0;
     a.emit(lda(scalar, settings, 0));
     a.emit(lshl(odd, scalar, SHIFT_HALF));
@@ -938,9 +938,8 @@ fn reciprocal_rms(a: &mut Coder, d: Reg, sum: Reg, settings: Reg, [scalar, odd]:
     a.emit(lda(scalar, settings, 8));
     a.emit(vbcst32(X(10), scalar));
     a.emit(vmov_x(u, X(10)));
-    math::split_left(a, ENV, d, left);
-    math::product(a, ENV, sum, Some(u), left, right);
-    math::reciprocal_sqrt(a, ENV, d, sum, [scalar, odd]);
+    math::split_left(a, ENV, sums, left);
+    math::product(a, ENV, h, Some(u), left, right);
 }
 
 /// See [`command::MATRIX`].
@@ -1158,52 +1157,91 @@ fn gemm_norm_chunk(a: &mut Coder, weights: [Reg; 2]) {
 /// The products of the tokens of a GEMM by `1 / rms` of each: of 4 tokens
 /// at a time, as [`memory::ACCS`] has them, 4 lanes each.
 fn gemm_norm(a: &mut Coder) {
-    // `1 / rms` of each token in its lanes at `memory::TILES`, over the
-    // squares of the token.
-    let (sums, scales, settings) = (P(2), P(3), P(5));
-    let (count, scalar, odd) = (R(12), R(10), R(11));
-    let (sum, t) = (Bm(1), Bm(2));
-    a.emit(movxm(sums, local(memory::TILES)));
-    a.emit(mov(scales, sums));
+    // The lanes of the squares of each token at `memory::TILES` add up in
+    // pairs, by halves of vectors, in place: 16 tokens to a vector, a lane
+    // each, in order.
+    let (from, to, settings) = (P(2), P(3), P(5));
+    let (levels, count, pairs) = (R(12), R(13), R(14));
+    let (even, odd) = (R(10), R(11));
+    a.emit(mova(even, shuffle::EVEN_32));
+    a.emit(mova(odd, shuffle::ODD_32));
+    param(a, pairs, 2);
+    a.emit(lshl(pairs, pairs, ONE));
+    a.emit(mova(levels, 4));
+    repeat(a, levels, |a| {
+        a.emit(movxm(from, local(memory::TILES)));
+        a.emit(mov(to, from));
+        a.emit(mov(count, pairs));
+        repeat(a, count, |a| {
+            for (i, x) in [X(0), X(1)].into_iter().enumerate() {
+                a.emit(vlda(low(x), from, 64 * i as i32));
+                a.emit(vlda(high(x), from, 64 * i as i32 + 32));
+            }
+            a.emit(padda(from, 128));
+            a.emit(vshuffle(X(2), X(0), X(1), even));
+            a.emit(vshuffle(X(3), X(0), X(1), odd));
+            a.emit(vmov_x(Bm(0), X(2)));
+            a.emit(vmov_x(Bm(1), X(3)));
+            a.emit(vadd(Bm(0), Bm(0), Bm(1), MODE_ACC));
+            store(a, Bm(0), to);
+        });
+        a.emit(lshl(pairs, pairs, MINUS_ONE));
+    });
+
+    // `1 / rms` of 16 tokens at a time, then 4 lanes of each for 4 tokens
+    // at a time, past them.
+    let (scalar, odd, zip_low, zip_high) = (R(10), R(11), R(14), R(15));
+    let (sums, h, scale) = (Bm(1), Bm(2), Bm(4));
+    a.emit(mova(zip_low, shuffle::ZIP_32_LOW));
+    a.emit(mova(zip_high, shuffle::ZIP_32_HIGH));
     a.emit(mov(settings, COMMAND_POINTER));
     a.emit(padda(settings, 4 * NORM));
+    a.emit(movxm(from, local(memory::TILES)));
+    a.emit(movxm(to, local(memory::TILES) + QUADS));
     param(a, count, 2);
-    a.emit(mova(scalar, 2));
+    a.emit(mova(scalar, -2));
     a.emit(lshl(count, count, scalar));
     repeat(a, count, |a| {
-        load(a, sum, sums);
-        reciprocal_rms(a, t, sum, settings, [scalar, odd]);
-        store(a, t, scales);
+        load(a, sums, from);
+        half_mean_square(a, h, sums, settings, [scalar, odd]);
+        math::reciprocal_sqrt_lanes(a, ENV, scale, h, [scalar, odd], P(4));
+        a.emit(vmov_x(X(8), scale));
+        a.emit(vshuffle(X(9), X(8), X(8), zip_low));
+        a.emit(vshuffle(X(10), X(8), X(8), zip_high));
+        for (j, (pairs, zip)) in [
+            (X(9), zip_low),
+            (X(9), zip_high),
+            (X(10), zip_low),
+            (X(10), zip_high),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let quad = X(j as u8);
+            a.emit(vshuffle(quad, pairs, pairs, zip));
+            a.emit(vst(low(quad), to, 64 * j as i32));
+            a.emit(vst(high(quad), to, 64 * j as i32 + 32));
+        }
+        a.emit(padds(to, 256));
     });
 
     // Tiles of each block and 4 tokens by the scales of the tokens, the
     // four of a block at once: of two parts `h + m` by three of the scale,
     // `[h|h] [s_h|s_m] + [m|h] [s_h|s_l]`.
-    let (tiles, blocks, quads) = (P(2), R(12), R(13));
-    let (zip_128, zip_256) = (R(14), R(15));
-    let (scale, tokens, zip) = (Bm(14), [X(5), X(6), X(7), X(8)], X(9));
+    let (tiles, scales, blocks, quads) = (P(2), P(3), R(12), R(13));
+    let scale = Bm(14);
     let [high_mid, high_low] = [X(10), X(11)];
-    a.emit(mova(zip_128, shuffle::ZIP_128_LOW));
-    a.emit(mova(zip_256, shuffle::ZIP_256_LOW));
     a.emit(movxm(tiles, local(memory::ACCS)));
     param(a, blocks, 4);
     repeat(a, blocks, |a| {
-        a.emit(movxm(scales, local(memory::TILES)));
+        a.emit(movxm(scales, local(memory::TILES) + QUADS));
         param(a, quads, 2);
         repeat(a, quads, |a| {
             let v = |j: u8| Bm(3 * j);
             for j in 0..4 {
                 load_at(a, v(j), tiles, 64 * j as i32);
             }
-            // 4 lanes of each of the tokens, in turn.
-            for (j, &token) in tokens.iter().enumerate() {
-                a.emit(vlda(low(token), scales, 64 * j as i32));
-            }
-            a.emit(padda(scales, 256));
-            a.emit(vshuffle(zip, tokens[0], tokens[1], zip_128));
-            a.emit(vshuffle(high_mid, tokens[2], tokens[3], zip_128));
-            a.emit(vshuffle(zip, zip, high_mid, zip_256));
-            a.emit(vmov_x(scale, zip));
+            load(a, scale, scales);
             let parts = [low(high_mid), high(high_mid), high(high_low)];
             math::parts(a, ENV, scale, parts, [Bm(12), Bm(13)]);
             a.emit(vmov(low(high_low), low(high_mid)));
@@ -1226,6 +1264,12 @@ fn gemm_norm(a: &mut Coder) {
         });
     });
 }
+
+/// Where the scales of 4 tokens at a time of a GEMM's norm go, past the
+/// squares of the tokens at [`memory::TILES`].
+const QUADS: u32 = (PAIRED_TOKENS * 64 / 2) as u32;
+const _: () =
+    assert!(QUADS as usize + PAIRED_TOKENS * 16 <= (memory::W[0] - memory::TILES) as usize);
 
 /// Splits a step of `x` into [`memory::PARTS`]: two tokens of 8 columns
 /// make the lanes of an accumulator, and their high or low parts half of
