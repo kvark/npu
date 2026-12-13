@@ -16,6 +16,8 @@ use serde_json::Value;
 
 /// Longest sequence the KV cache holds.
 const CONTEXT: usize = 1024;
+/// Most tokens of a prompt in a chunk.
+const CHUNK: usize = 256;
 
 struct Config {
     hidden: usize,
@@ -52,61 +54,90 @@ impl Config {
 
 /// The Llama architecture, for `tokens` new tokens per run, its matrices
 /// of `matrices` type. Outputs the logits of the last token, then the
-/// caches.
-fn build(c: &Config, tokens: usize, matrices: DType) -> Graph {
+/// caches. The tokens go in `chunks`, each at its own position (`pos`, then
+/// `pos.1` and on), for the NPU to take the products of one while the CPU
+/// attends to another.
+fn build(c: &Config, tokens: usize, chunks: usize, matrices: DType) -> Graph {
     let mut g = Graph::new();
     let head_dim = c.hidden / c.heads;
+    let kv_dim = c.kv_heads * head_dim;
     let weight = |g: &mut Graph, name: &str, shape: &[usize]| {
         let dtype = [DType::BF16, matrices][(shape.len() == 2) as usize];
         g.parameter(name, TensorType::new(shape, dtype))
     };
     let ids = g.input("tokens", TensorType::new(&[tokens], DType::U32));
-    let pos = g.input("pos", TensorType::new(&[1], DType::U32));
     let embed = weight(&mut g, "model.embed_tokens.weight", &[c.vocab, c.hidden]);
-    let mut x = g.gather(embed, ids);
+    let x = g.gather(embed, ids);
+    let size = tokens.div_ceil(chunks);
+    let mut parts: Vec<(_, _, usize)> = (0..tokens)
+        .step_by(size)
+        .enumerate()
+        .map(|(i, first)| {
+            let rows = size.min(tokens - first);
+            let name = if i == 0 {
+                "pos".to_string()
+            } else {
+                format!("pos.{i}")
+            };
+            let pos = g.input(&name, TensorType::new(&[1], DType::U32));
+            let x = if rows == tokens {
+                x
+            } else {
+                g.slice(x, 0, first, rows)
+            };
+            (x, pos, rows)
+        })
+        .collect();
     let mut caches = Vec::new();
     for layer in 0..c.layers {
         let p = format!("model.layers.{layer}.");
-        let linear = |g: &mut Graph, x, name: &str, outputs: usize, inputs: usize| {
-            let w = weight(g, &format!("{p}{name}.weight"), &[outputs, inputs]);
-            g.matmul_bt(x, w)
-        };
-        let kv_dim = c.kv_heads * head_dim;
-        let norm_weight = weight(&mut g, &format!("{p}input_layernorm.weight"), &[c.hidden]);
-        let h = g.rms_norm(x, norm_weight, c.eps);
-        let q = linear(&mut g, h, "self_attn.q_proj", c.hidden, c.hidden);
-        let k = linear(&mut g, h, "self_attn.k_proj", kv_dim, c.hidden);
-        let v = linear(&mut g, h, "self_attn.v_proj", kv_dim, c.hidden);
-        let q = g.reshape(q, &[tokens, c.heads, head_dim]);
-        let k = g.reshape(k, &[tokens, c.kv_heads, head_dim]);
-        let v = g.reshape(v, &[tokens, c.kv_heads, head_dim]);
-        let q = g.rope(q, pos, c.rope_theta);
-        let k = g.rope(k, pos, c.rope_theta);
+        let mut w =
+            |name: &str, shape: &[usize]| weight(&mut g, &format!("{p}{name}.weight"), shape);
+        let input_norm = w("input_layernorm", &[c.hidden]);
+        let [q_proj, k_proj, v_proj, o_proj] = [
+            ("self_attn.q_proj", c.hidden),
+            ("self_attn.k_proj", kv_dim),
+            ("self_attn.v_proj", kv_dim),
+            ("self_attn.o_proj", c.hidden),
+        ]
+        .map(|(name, outputs)| w(name, &[outputs, c.hidden]));
+        let post_norm = w("post_attention_layernorm", &[c.hidden]);
+        let [gate_proj, up_proj] =
+            ["mlp.gate_proj", "mlp.up_proj"].map(|name| w(name, &[c.intermediate, c.hidden]));
+        let down_proj = w("mlp.down_proj", &[c.hidden, c.intermediate]);
         let cache_ty = TensorType::f32(&[CONTEXT, c.kv_heads, head_dim]);
-        let k_cache = g.state(&format!("{p}k_cache"), cache_ty.clone());
-        let v_cache = g.state(&format!("{p}v_cache"), cache_ty);
-        let k = g.write(k_cache, k, pos);
-        let v = g.write(v_cache, v, pos);
-        caches.extend([k, v]);
-        let a = g.attention(q, k, v, pos);
-        let a = g.reshape(a, &[tokens, c.hidden]);
-        let o = linear(&mut g, a, "self_attn.o_proj", c.hidden, c.hidden);
-        x = g.add(x, o);
+        let mut k_cache = g.state(&format!("{p}k_cache"), cache_ty.clone());
+        let mut v_cache = g.state(&format!("{p}v_cache"), cache_ty);
+        for (x, pos, rows) in parts.iter_mut() {
+            let (pos, rows) = (*pos, *rows);
+            let h = g.rms_norm(*x, input_norm, c.eps);
+            let q = g.matmul_bt(h, q_proj);
+            let k = g.matmul_bt(h, k_proj);
+            let v = g.matmul_bt(h, v_proj);
+            let q = g.reshape(q, &[rows, c.heads, head_dim]);
+            let k = g.reshape(k, &[rows, c.kv_heads, head_dim]);
+            let v = g.reshape(v, &[rows, c.kv_heads, head_dim]);
+            let q = g.rope(q, pos, c.rope_theta);
+            let k = g.rope(k, pos, c.rope_theta);
+            k_cache = g.write(k_cache, k, pos);
+            v_cache = g.write(v_cache, v, pos);
+            let a = g.attention(q, k_cache, v_cache, pos);
+            let a = g.reshape(a, &[rows, c.hidden]);
+            let o = g.matmul_bt(a, o_proj);
+            *x = g.add(*x, o);
 
-        let norm_weight = weight(
-            &mut g,
-            &format!("{p}post_attention_layernorm.weight"),
-            &[c.hidden],
-        );
-        let h = g.rms_norm(x, norm_weight, c.eps);
-        let gate = linear(&mut g, h, "mlp.gate_proj", c.intermediate, c.hidden);
-        let up = linear(&mut g, h, "mlp.up_proj", c.intermediate, c.hidden);
-        let gate = g.unary(Unary::Silu, gate);
-        let h = g.mul(gate, up);
-        let down = linear(&mut g, h, "mlp.down_proj", c.hidden, c.intermediate);
-        x = g.add(x, down);
+            let h = g.rms_norm(*x, post_norm, c.eps);
+            let gate = g.matmul_bt(h, gate_proj);
+            let up = g.matmul_bt(h, up_proj);
+            let gate = g.unary(Unary::Silu, gate);
+            let h = g.mul(gate, up);
+            let down = g.matmul_bt(h, down_proj);
+            *x = g.add(*x, down);
+        }
+        caches.extend([k_cache, v_cache]);
     }
-    let x = g.slice(x, 0, tokens - 1, 1);
+    let &(x, _, rows) = parts.last().unwrap();
+    let x = g.slice(x, 0, rows - 1, 1);
     let norm_weight = weight(&mut g, "model.norm.weight", &[c.hidden]);
     let x = g.rms_norm(x, norm_weight, c.eps);
     let head = if c.tied_embeddings {
@@ -214,11 +245,16 @@ fn main() {
 
     // The prompt in one run, then a token at a time, with the caches it
     // filled. Sessions take the whole NPU, one at a time.
-    let mut prefill = session(build(&config, prompt_ids.len(), matrices), &desc, &weights);
+    let tokens = prompt_ids.len();
+    let chunks = tokens.div_ceil(CHUNK);
+    let mut prefill = session(build(&config, tokens, chunks, matrices), &desc, &weights);
     describe(&prefill);
     let start = Instant::now();
     prefill.set("tokens", prompt_ids);
     prefill.set("pos", &[0u32]);
+    for i in 1..chunks {
+        prefill.set(&format!("pos.{i}"), &[(i * tokens.div_ceil(chunks)) as u32]);
+    }
     let before = prefill.timing();
     prefill.run();
     let prompt_time = start.elapsed();
@@ -228,7 +264,7 @@ fn main() {
         .map(|i| prefill.output::<f32>(i).to_vec())
         .collect();
     drop(prefill);
-    let mut decode = session(build(&config, 1, matrices), &desc, &weights);
+    let mut decode = session(build(&config, 1, 1, matrices), &desc, &weights);
     for (i, cache) in caches.iter().enumerate() {
         let name = format!("model.layers.{}.{}_cache", i / 2, ["k", "v"][i % 2]);
         decode.set(&name, cache);
