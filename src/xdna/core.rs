@@ -1363,32 +1363,12 @@ fn gemm_rows(a: &mut Coder) {
             }
         }
         a.bind(plain);
-        // Two tokens at a time: the first goes on to `A2` and `B2`.
+        // Two tokens at a time, the first in `A2` and `B2`, through the
+        // routine.
         param(a, tokens, 2);
         a.emit(mova(scalar, 1));
         a.emit(lshl(tokens, tokens, scalar));
-        repeat(a, tokens, |a| {
-            let two = R(17);
-            a.emit(mova(two, 2));
-            repeat(a, two, |a| {
-                copy_acc(a, A2, A);
-                copy_acc(a, B2, B);
-                let (scaled, loaded) = (a.label(), a.label());
-                load(a, B, b);
-                a.emit(jz(int8, scaled));
-                scaled_by(a, B, 0);
-                a.bind(scaled);
-                a.emit(add_imm(scalar, blocks, -1));
-                a.emit(or(scalar, scalar, residual));
-                a.emit(jz(scalar, loaded));
-                a.emit(mov(P(4), at));
-                load_at(a, A, P(4), 0);
-                a.emit(add(at, at, a_token));
-                a.emit(jnz(residual, loaded));
-                a.emit(jz(int8, loaded));
-                scaled_by(a, A, 128);
-                a.bind(loaded);
-            });
+        let outputs = |a: &mut Coder| {
             a.emit(mov(P(4), routine));
             a.emit(call(P(4)));
             for d in [D2, D] {
@@ -1407,7 +1387,44 @@ fn gemm_rows(a: &mut Coder) {
                 }
                 a.emit(add(y, y, stride));
             }
+        };
+        // Of `bf16` weights, without a turn: `A` comes from the products
+        // when the routine takes none.
+        let (scaled_rows, unit_done) = (a.label(), a.label());
+        a.emit(jnz(int8, scaled_rows));
+        repeat(a, tokens, |a| {
+            for (b_reg, a_reg) in [(B2, A2), (B, A)] {
+                load(a, b_reg, b);
+                a.emit(mov(P(4), at));
+                load_at(a, a_reg, P(4), 0);
+                a.emit(add(at, at, a_token));
+            }
+            outputs(a);
         });
+        a.emit(jump(unit_done));
+        a.bind(scaled_rows);
+        repeat(a, tokens, |a| {
+            let two = R(17);
+            a.emit(mova(two, 2));
+            repeat(a, two, |a| {
+                copy_acc(a, A2, A);
+                copy_acc(a, B2, B);
+                let loaded = a.label();
+                load(a, B, b);
+                scaled_by(a, B, 0);
+                a.emit(add_imm(scalar, blocks, -1));
+                a.emit(or(scalar, scalar, residual));
+                a.emit(jz(scalar, loaded));
+                a.emit(mov(P(4), at));
+                load_at(a, A, P(4), 0);
+                a.emit(add(at, at, a_token));
+                a.emit(jnz(residual, loaded));
+                scaled_by(a, A, 128);
+                a.bind(loaded);
+            });
+            outputs(a);
+        });
+        a.bind(unit_done);
         a.emit(add(b_unit, b_unit, b_step));
         a.emit(add(a_unit, a_unit, a_step));
         a.emit(add(y_unit, y_unit, y_step));
