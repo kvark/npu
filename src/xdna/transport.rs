@@ -103,8 +103,6 @@ pub(super) struct Transport {
     sources: Vec<Source>,
     /// Whether each part of the output, in order, goes to host memory.
     written: Vec<bool>,
-    /// Bytes from one row of the output to the next in the pool.
-    stride: usize,
     /// How many operations before is the last that writes what it streams.
     depends: Option<usize>,
 }
@@ -122,6 +120,8 @@ struct Part {
     offset: usize,
     words: usize,
     position: usize,
+    /// Bytes from one row to the next in the pool.
+    stride: usize,
 }
 
 /// Parts of an operation's output, with the words and writers of each half.
@@ -131,11 +131,12 @@ fn parts(operation: &Operation) -> (Vec<Part>, [usize; 2], [u8; 2]) {
     for task in &operation.tasks {
         let half = task.core / (CORES / 2);
         assert!(words[1] == 0 || half == 1, "Tasks out of order");
-        for &(offset, count) in &task.outputs {
+        for &(offset, count, stride) in &task.outputs {
             parts.push(Part {
                 offset,
                 words: count,
                 position,
+                stride,
             });
             position += count;
             words[half] += count;
@@ -158,8 +159,8 @@ struct Entry {
     sources: Vec<(usize, usize, usize)>,
     parts: Vec<Part>,
     words: [usize; 2],
-    /// Rows of the output, and bytes from one to the next in the pool.
-    rows: (usize, usize),
+    /// Rows of the output.
+    rows: usize,
     writers: [u8; 2],
     /// What it streams from the pool.
     streamed: Vec<Range>,
@@ -185,8 +186,7 @@ impl Entry {
 
     /// The bytes of the pool that a part of the output takes.
     fn span(&self, part: &Part) -> Range {
-        let (rows, stride) = self.rows;
-        (part.offset, (rows - 1) * stride + part.words * 4)
+        (part.offset, (self.rows - 1) * part.stride + part.words * 4)
     }
 }
 
@@ -208,7 +208,7 @@ fn find(
         if parts.is_empty() {
             continue;
         }
-        if entry.rows.0 > 1 {
+        if entry.rows > 1 {
             return None;
         }
         parts.sort_by_key(|p| p.offset);
@@ -288,7 +288,7 @@ fn plan_within(
             address: RESERVED,
             lock: 0,
             words: entry.words,
-            rows: entry.rows.0,
+            rows: entry.rows,
             writers: entry.writers,
         };
         let bytes = slot.bytes();
@@ -343,7 +343,6 @@ fn plan_within(
             slot: slots[index],
             sources,
             written,
-            stride: entry.rows.1,
             depends,
         };
         match entry.load {
@@ -501,7 +500,6 @@ fn encode(
         slot,
         ref sources,
         ref written,
-        stride,
         ..
     } = *transport;
     let place = sequence % DEPTH;
@@ -589,7 +587,7 @@ fn encode(
 
     // Outputs to the slot, a gather each.
     let mut position = [0; 2];
-    let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut runs: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
     let mut written = written.iter();
     for task in &operation.tasks {
         let words: usize = task.outputs.iter().map(|o| o.1).sum();
@@ -636,8 +634,9 @@ fn encode(
             p.buffer_descriptor(memory, id, &gather);
             p.start_dma(memory, Direction::S2MM, channel, id, 1, false);
         }
-        // Runs of what goes down: half, first word, words and offset.
-        for &(offset, count) in &task.outputs {
+        // Runs of what goes down: half, first word, words, offset and
+        // stride.
+        for &(offset, count, stride) in &task.outputs {
             let end = offset + count * 4;
             assert!(end <= sizes[ARG_POOL as usize], "Past the buffer: {task:?}");
             if *written.next().unwrap() {
@@ -645,11 +644,12 @@ fn encode(
                     Some(run)
                         if run.0 == half
                             && run.1 + run.2 == position[half]
-                            && run.3 + run.2 * 4 == offset =>
+                            && run.3 + run.2 * 4 == offset
+                            && run.4 == stride =>
                     {
                         run.2 += count
                     }
-                    _ => runs.push((half, position[half], count, offset)),
+                    _ => runs.push((half, position[half], count, offset, stride)),
                 }
             }
             position[half] += count;
@@ -709,7 +709,7 @@ fn encode(
         };
         writes.push((address(ARG_POOL, host.receipt), receipt));
     }
-    for (i, &(half, first, words, offset)) in runs.iter().enumerate() {
+    for (i, &(half, first, words, offset, stride)) in runs.iter().enumerate() {
         let mut bd = read(slot, place, half, first, words);
         // Runs of a half after its first.
         if i > 0 && runs[i - 1].0 == half {
