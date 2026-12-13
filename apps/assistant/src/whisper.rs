@@ -234,7 +234,16 @@ pub struct Whisper {
     /// From the shortest audio to the longest.
     sizes: Vec<Size>,
     pub tokenizer: Tokenizer,
+    /// The tokens of [`LANGUAGES`], where the model knows many languages.
+    languages: Vec<u32>,
+    /// The language of the last audio heard, as its token's text.
+    pub language: String,
 }
+
+/// The languages the assistant hears, of the multilingual models: Whisper
+/// picks the likeliest. Among all it knows, it takes short questions for
+/// a neighbour's language, as Russian for Ukrainian or Bulgarian.
+pub const LANGUAGES: [&str; 2] = ["<|en|>", "<|ru|>"];
 
 /// The encoder and the decoder for audio of up to `frames`.
 struct Size {
@@ -280,11 +289,19 @@ impl Whisper {
                 decoder,
             });
         }
+        // A model of one language forces no language's token.
+        let all: Vec<u32> = LANGUAGES.iter().filter_map(|l| tokenizer.id(l)).collect();
+        let languages = match config.forced.iter().any(|t| all.contains(t)) {
+            true => all,
+            false => Vec::new(),
+        };
         Ok(Self {
             mel: Mel::new(config.bands),
             config,
             sizes,
             tokenizer,
+            languages,
+            language: String::new(),
         })
     }
 
@@ -302,7 +319,6 @@ impl Whisper {
     pub fn transcribe(&mut self, audio: &[f32]) -> String {
         let longest = self.seconds();
         let c = &self.config;
-        let profile = std::env::var_os("ASSISTANT_PROFILE").is_some();
         let start = std::time::Instant::now();
         // The shortest size the audio fits, or the longest.
         let frames = audio.len().div_ceil(crate::wav::RATE / 50);
@@ -314,15 +330,13 @@ impl Whisper {
         size.encoder.set("mel", &mel);
         size.encoder.set("positions", &size.positions);
         size.encoder.run();
-        if profile {
-            eprintln!(
-                "mel {mel_time:?}, encoder of {} frames {:?} ({} of its operations on the CPU, decoder {})",
-                size.frames,
-                start.elapsed() - mel_time,
-                size.encoder.cpu_nodes(),
-                size.decoder.cpu_nodes(),
-            );
-        }
+        log::debug!(
+            "mel {mel_time:?}, encoder of {} frames {:?} ({} of its operations on the CPU, decoder {})",
+            size.frames,
+            start.elapsed() - mel_time,
+            size.encoder.cpu_nodes(),
+            size.decoder.cpu_nodes(),
+        );
         let start = std::time::Instant::now();
         for layer in 0..c.decoder_layers {
             for (i, part) in ["k", "v"].iter().enumerate() {
@@ -334,18 +348,39 @@ impl Whisper {
         decoder.reset();
         let mut prompt = vec![c.start];
         prompt.extend(&c.forced);
-        // Speech is rarely past 5 tokens a second: more is a loop of the
-        // decoder's, as are phrases that repeat.
+        // The language's place in the prompt, where the model knows many:
+        // the likeliest of those the assistant hears, after the start.
+        let language = prompt.iter().position(|t| self.languages.contains(t));
+        // Speech is rarely past 5 tokens a second in English, and 12 in
+        // Russian, whose words take more: more is a loop of the decoder's,
+        // as are phrases that repeat.
         let seconds = audio.len() as f32 / crate::wav::RATE as f32;
-        let most = prompt.len() + 8 + (seconds.min(longest) * 5.0) as usize;
+        let most = |prompt: &[u32]| {
+            let english = self.tokenizer.id("<|en|>");
+            let rate = match language.is_none_or(|i| Some(prompt[i]) == english) {
+                true => 5.0,
+                false => 12.0,
+            };
+            c.context
+                .min(prompt.len() + 8 + (seconds.min(longest) * rate) as usize)
+        };
         let mut tokens = Vec::new();
         let mut token = prompt[0];
-        for pos in 0..c.context.min(most) {
+        let mut pos = 0;
+        while pos < most(&prompt) {
             decoder.set("token", &[token]);
             decoder.set("pos", &[pos as u32]);
             decoder.run();
-            if let Some(&next) = prompt.get(pos + 1) {
+            pos += 1;
+            if let Some(&next) = prompt.get(pos) {
                 token = next;
+                if language == Some(pos) {
+                    let logits = decoder.output::<f32>(0);
+                    let likeliest = (self.languages.iter())
+                        .max_by(|&&a, &&b| logits[a as usize].total_cmp(&logits[b as usize]));
+                    token = *likeliest.unwrap();
+                    prompt[pos] = token;
+                }
                 continue;
             }
             let mut logits = decoder.output::<f32>(0).to_vec();
@@ -354,7 +389,7 @@ impl Whisper {
             for &id in &c.suppress {
                 logits[id as usize] = f32::NEG_INFINITY;
             }
-            if pos + 1 == prompt.len() {
+            if pos == prompt.len() {
                 for &id in &c.begin_suppress {
                     logits[id as usize] = f32::NEG_INFINITY;
                 }
@@ -371,13 +406,16 @@ impl Whisper {
                 break;
             }
         }
-        if profile {
-            eprintln!(
-                "decoder: {} tokens in {:?}",
-                tokens.len() + prompt.len(),
-                start.elapsed()
-            );
-        }
+        self.language = match language {
+            Some(i) => String::from_utf8_lossy(&self.tokenizer.decode(prompt[i])).into_owned(),
+            None => String::new(),
+        };
+        log::debug!(
+            "decoder ({}): {} tokens in {:?}",
+            self.language,
+            tokens.len() + prompt.len(),
+            start.elapsed()
+        );
         let text: Vec<u8> = tokens
             .iter()
             .flat_map(|&t| self.tokenizer.decode(t))

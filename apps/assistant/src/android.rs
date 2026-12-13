@@ -114,7 +114,7 @@ struct Logcat;
 
 impl log::Log for Logcat {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Info
+        metadata.level() <= log::max_level()
     }
 
     fn log(&self, record: &log::Record) {
@@ -124,7 +124,9 @@ impl log::Log for Logcat {
         let priority = match record.level() {
             log::Level::Error => 6,
             log::Level::Warn => 5,
-            _ => 4,
+            log::Level::Info => 4,
+            log::Level::Debug => 3,
+            log::Level::Trace => 2,
         };
         const TAG: &CStr = c"assistant";
         if let Ok(text) = CString::new(record.args().to_string().replace('\0', " ")) {

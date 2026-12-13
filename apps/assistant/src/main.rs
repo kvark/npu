@@ -1,7 +1,10 @@
 //! Asks the assistant the question of a WAV file, or one typed.
 //!
-//! Usage: assistant [--cpu] [--int8] [--live] [--frames N] <whisper-dir>
+//! Usage: assistant [--cpu] [--int8] [--hear] [--live] [--frames N] <whisper-dir>
 //!        <chat-dir> <question.wav | "typed question">...
+//!
+//! With `--hear`, it only hears WAV files, printing each file's name, its
+//! language and its text, a line each.
 //!
 //! With `--live`, it hears the WAV files after it as they play, in real time, as the app
 //! hears a question while its button is held, and times the answer from the
@@ -16,7 +19,11 @@ use std::{
 use assistant::{Assistant, wav};
 
 fn main() {
-    assistant::log_to_stderr(log::LevelFilter::Warn);
+    // ASSISTANT_LOG=debug shows the backend's pools, among others.
+    let level = std::env::var("ASSISTANT_LOG")
+        .ok()
+        .and_then(|l| l.parse().ok());
+    assistant::log_to_stderr(level.unwrap_or(log::LevelFilter::Warn));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     let frames = (args.iter().position(|a| a == "--frames"))
@@ -28,7 +35,7 @@ fn main() {
         .collect();
     let [(whisper, _), (chat, _), questions @ ..] = &rest[..] else {
         eprintln!(
-            "Usage: assistant [--cpu] [--int8] [--live] [--frames N] <whisper-dir> \
+            "Usage: assistant [--cpu] [--int8] [--hear] [--live] [--frames N] <whisper-dir> \
              <chat-dir> <question.wav | \"typed question\">..."
         );
         std::process::exit(2);
@@ -63,6 +70,11 @@ fn main() {
                 eprintln!("{question}: {e}");
                 std::process::exit(1)
             });
+            if flag("--hear") {
+                let text = assistant.whisper.transcribe(&audio);
+                println!("{question}\t{}\t{text}", assistant.whisper.language);
+                continue;
+            }
             let seconds = audio.len() as f32 / wav::RATE as f32;
             let mut late = 0.0;
             if live {
