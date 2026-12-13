@@ -499,6 +499,8 @@ pub(super) struct Lowerer {
     refusals: HashMap<NodeId, String>,
     /// Offset of the table of each rope node.
     ropes: HashMap<NodeId, usize>,
+    /// Rope nodes that run in the operation of the first, by it.
+    together: HashMap<NodeId, Vec<NodeId>>,
     pub tables: Vec<Table>,
     pub placements: HashMap<NodeId, Vec<Placement>>,
     pub weights_size: usize,
@@ -544,6 +546,7 @@ impl Lowerer {
             attention: HashSet::new(),
             refusals: HashMap::new(),
             ropes: HashMap::new(),
+            together: HashMap::new(),
             tables: Vec::new(),
             placements: HashMap::new(),
             weights_size: 0,
@@ -781,6 +784,26 @@ impl Lowerer {
                     offset
                 });
             lowerer.ropes.insert(id, offset);
+        }
+        // Ropes of the products of an operation, by one table, go in one
+        // operation: two at most, with a buffer of input each.
+        let mut groups = BTreeMap::<(usize, NodeId), Vec<NodeId>>::new();
+        for id in 0..nodes.len() as NodeId {
+            let Some(&table) = lowerer.ropes.get(&id) else {
+                continue;
+            };
+            let product = source(graph, graph.node(id).inputs[0]);
+            let linear = (linears.iter())
+                .find(|(_, l)| matches!(l.end, End::Plain) && l.products.contains(&product));
+            if let Some((&first, _)) = linear {
+                groups.entry((table, first)).or_default().push(id);
+            }
+        }
+        for ids in groups.values() {
+            for ids in ids.chunks(memory::IN.len()) {
+                lowerer.absorbed.extend(&ids[1..]);
+                lowerer.together.insert(ids[0], ids.to_vec());
+            }
         }
         lowerer.linears = linears;
         lowerer
@@ -1212,35 +1235,55 @@ impl Context<'_> {
                 Some(operations.collect())
             }
             Op::Rope { .. } if takes_rope(graph, id).is_ok() => {
-                let dim = node.ty.shape[2];
-                let (table, head) = (self.lowerer.ropes[&id], dim * 4);
-                let y = self.destination(id);
-                let task = |(core, first, heads): (usize, usize, usize)| Task {
-                    core,
-                    command: vec![
-                        command::ROPE,
-                        heads as u32,
-                        (dim / 32) as u32,
-                        input_address(0, first * head),
-                        core::chunks(head) as u32,
-                        (head / 2) as u32,
-                    ],
-                    inputs: vec![input(ARG_POOL, table, head)],
-                    local: memory::Y,
-                    apart: None,
-                    outputs: vec![(y + first * head, heads * dim)],
-                };
-                let heads = node.ty.shape[1];
-                Some(vec![Operation {
-                    tasks: shares(heads).map(task).collect(),
-                    broadcasts: vec![(offset(0), heads * head)],
-                    rows: (1, 0),
-                }])
+                let ids = self.lowerer.together.get(&id).cloned();
+                Some(vec![self.ropes(&ids.unwrap_or(vec![id]))])
             }
             Op::Attention { .. } if self.lowerer.attention.contains(&id) => {
                 Some(self.attention(id))
             }
             _ => None,
+        }
+    }
+
+    /// Rope nodes in one operation, each on cores in proportion to its
+    /// heads, at least one, and from a buffer of input of its own.
+    fn ropes(&self, ids: &[NodeId]) -> Operation {
+        let heads = |id: NodeId| self.graph.node(id).ty.shape[1];
+        let total: usize = ids.iter().map(|&id| heads(id)).sum();
+        let mut cores: Vec<usize> = (ids.iter())
+            .map(|&id| (heads(id) * CORES / total).max(1))
+            .collect();
+        while cores.iter().sum::<usize>() > CORES {
+            *cores.iter_mut().max().unwrap() -= 1;
+        }
+        let (mut tasks, mut broadcasts, mut base) = (Vec::new(), Vec::new(), 0);
+        for (i, (&id, &count)) in ids.iter().zip(&cores).enumerate() {
+            let node = self.graph.node(id);
+            let dim = node.ty.shape[2];
+            let (table, head) = (self.lowerer.ropes[&id], dim * 4);
+            let y = self.destination(id);
+            tasks.extend(parts(heads(id), count).map(|(core, first, heads)| Task {
+                core: base + core,
+                command: vec![
+                    command::ROPE,
+                    heads as u32,
+                    (dim / 32) as u32,
+                    input_address(i, first * head),
+                    core::chunks(head) as u32,
+                    (head / 2) as u32,
+                ],
+                inputs: vec![input(ARG_POOL, table, head)],
+                local: memory::Y,
+                apart: None,
+                outputs: vec![(y + first * head, heads * dim)],
+            }));
+            broadcasts.push((self.offset(node.inputs[0]), heads(id) * head));
+            base += count;
+        }
+        Operation {
+            tasks,
+            broadcasts,
+            rows: (1, 0),
         }
     }
 
@@ -1377,10 +1420,10 @@ mod tests {
         }
         // norm, q k v, rope q k, write k v, attention, o add, norm,
         // gate up silu mul, down add
-        assert_eq!(kinds, "-n--nn--nn--n---n-");
-        let rope_k = g.node(k).inputs[1];
+        assert_eq!(kinds, "-n--n---nn--n---n-");
         let attention = g.node(a).inputs[0];
-        assert_eq!(dynamic, [qkv, rope_k, attention]);
+        let rope_q = g.node(attention).inputs[0];
+        assert_eq!(dynamic, [qkv, rope_q, attention]);
 
         // Every core reads all of its input, at any position.
         for position in [0, 5, 8, 63] {
@@ -1403,8 +1446,9 @@ mod tests {
         };
         let row = 3 * 64 * 4;
         let cache = |state: NodeId| offsets[state as usize] + 5 * row;
-        let rope = lowered(rope_k);
-        assert_eq!(rope[0].tasks[0].outputs, [(cache(k_cache), 64)]);
+        // Heads of k on the last two cores, past 9 of q on six.
+        let rope = lowered(rope_q);
+        assert_eq!(rope[0].tasks[6].outputs, [(cache(k_cache), 2 * 64)]);
         let qkv = lowered(qkv);
         let last = qkv[0].tasks.last().unwrap();
         // The last of 60 blocks over 8 cores: 7 blocks, of the rows of v.
