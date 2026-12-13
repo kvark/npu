@@ -10,8 +10,8 @@ other leaves.
 
 | | Prompt of 512 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
 |---|---|---|
-| NPU `bf16` | 0.30 s | 86, 71 |
-| NPU `int8` | 0.31 s | 133, 100 |
+| NPU `bf16` | 0.25 s | 86, 71 |
+| NPU `int8` | 0.26 s | 133, 100 |
 | CPU `bf16` | 0.57 s | 82, 64 |
 | CPU `int8` | 0.58 s | 137, 94 |
 
@@ -27,28 +27,45 @@ channels feed a core each. GEMMs are bound by the cores. Of 1500 tokens,
 of rows, 0.64 of parts and 0.62 waiting for the stream (measured). Each
 core takes about 1.7 GB/s of its channel's 4.
 
-Done: rows 4 and 5 take the streams of rows 2 and 3, broadcast. A core
-and its partner share a channel, a command and its weights, and split the
-tokens of GEMMs past 16: each runs its loop over the chunks of `x` and of
-the residual of both, its body on its own half. Commands stay 8; outputs
-and gathers of GEMMs are 16 (memory tile channels 2 and 3). Partners drop
-the chunks of other commands, which the low half of the first word counts.
-Decode keeps 8 tasks an operation, and its speed. The prompt of 512 tokens
-takes 0.30 s, not 0.39 (`int8` 0.31, not 0.42; with `bf16` activations
-0.27, not 0.37); GEMMs of 1500 tokens by 1280 by 1280, 8.5 ms, not 9.0
-(measured).
+Done, all measured:
+- Rows 4 and 5 take the streams of rows 2 and 3, broadcast. A core and its
+  partner share a channel, a command and its weights, and split the tokens
+  of GEMMs past 16: each runs its loop over the chunks of `x` and of the
+  residual of both, its body on its own half. Partners drop the chunks of
+  other commands, which the low half of the first word counts, and take
+  attention of a token, which the cores drop. The prompt: 0.30 s, not
+  0.39.
+- What streams. The parts of `x` take as long with their split skipped:
+  they wait for `x`, which every pair streams whole, with its units'
+  weights, at 4 B a cycle. So q, k and v share a GEMM (k and v took a pass
+  each, for 12 units of rows), and an operation takes two groups of tokens,
+  one on each half of the cores, which take twice the units: `x` streams
+  to a pair for half as many operations. Halves of outputs take 192 KB of a
+  memory tile, not 128. The prompt: 0.25 s.
+- The rows of `bf16` weights take no turns between tokens.
 
-Each core takes 32 tokens at most, for the halves of a step of `x` in `f32`
-to fit the ring of 8 chunks together: at 64 each, the core splits its 8
-chunks while the partner waits, then the other way. At 64, products take
-half as long a token (measured, with `x` in `bf16`), but the core passes
-over twice the chunks of the other half. Next:
-1. The halves of a step by turns of chunks, for 64 tokens a core.
-2. The norms, ropes and attention of a prompt on the NPU, 70 to 80 ms that
-   the CPU takes, with the NPU idle (estimated, section 2).
-3. The products: a chunk's 32 products of 16 tokens load their 1 KB of
-   tiles and the parts of `x` twice over, 64 loads in one slot, for 32
-   products (`bf16`): at most half the multiplier's peak.
+The prompt of 512 tokens takes 0.25 s (`int8` 0.26, `bf16` activations
+0.24); GEMMs of 1500 tokens by 1280 by 1280, as in Whisper's encoder,
+5.7 ms (4.8 with `x` in `bf16`: 1.0 TFLOPS). Decode keeps its speed. Of
+the prompt, the cores take 182 ms: products 89, rows 33, parts 20, idle
+between commands 17, waits 10; the CPU 71 ms, with the NPU idle:
+attention 60 (over 16 threads), norms 5, rope 4, writes to the cache 2.
+
+Next:
+1. Attention of a prompt on the NPU. With `f32` kept by 3 products of
+   `bf16` parts, 13.6 G products over the prompt: 6.6 ms at the
+   multipliers' peak (estimated). Blocks of 16 tokens of a head of `k` and
+   `v` on a core, their scores by blocks of rows with a running maximum
+   and sum, so `k` and `v` stream once a block. Then norms and ropes, and
+   a layer stays on the NPU.
+2. Silu, most of the rows: about 650 cycles for 32 values (estimated),
+   its `exp`, reciprocal and products in parts.
+3. The products: 400 cycles a chunk of weights, for 256 at the peak. A
+   chunk's 32 products of 16 tokens load their 1 KB of tiles and the parts
+   of `x` twice over, 64 loads in one slot.
+4. The halves of a step by turns of chunks, for 64 tokens a core: each
+   takes 32 at most, for the halves of a step of `x` in `f32` to fit the
+   ring of 8 chunks together.
 
 ## 2. GEMMs over a prompt
 
@@ -175,9 +192,10 @@ NPU takes the products today, at 0.6 TFLOPS: about 15 s for 94 s of audio,
 where a Radeon 840M takes 1.9 s (reported) and a 780M should take about 1.
 With 16 cores and faster products, about 4 s (estimated).
 
-1. Attention of many rows of `q`, unmasked, on the NPU: the scores of a
-   block of rows, then the values, by the kernel of attention over a cache.
-2. The assistant's Whisper on the NPU of this machine, timed by parts, with
+1. GEMMs past 2048 columns, as Whisper's down products of 5120: a
+   descriptor repeats a step 64 times at most, so they go to the CPU.
+2. Attention of many rows of `q`, unmasked, on the NPU (section 1).
+3. The assistant's Whisper on the NPU of this machine, timed by parts, with
    what stays on the CPU.
 
 ## 6. Memory shared with the GPU
