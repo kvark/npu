@@ -6,12 +6,15 @@ whether they are measured or estimated.
 
 | | Prompt of 512 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
 |---|---|---|
-| NPU `bf16` | 0.39 s | 78, 62 |
-| NPU `int8` | 0.42 s | 113, 83 |
+| NPU `bf16` | 0.39 s | 78, 66 |
+| NPU `int8` | 0.42 s | 113, 90 |
 | CPU `bf16` | 0.57 s | 82, 64 |
 | CPU `int8` | 0.58 s | 137, 94 |
 
-The NPU leads over a prompt, and the CPU, by less, as it generates.
+The NPU leads over a prompt, and the CPU, by less, as it generates. As it
+generates, products of matrices take 8.9 ms of a token's 15.4 after the
+prompt, on all cores, with little waiting (measured): a product of 1536 x
+576 streams its weights at about 16 GB/s, and `int8` takes half the time.
 
 ## 1. GEMMs over a prompt
 
@@ -88,21 +91,21 @@ Done: scores and values as products of 4 x 8 by 8 x 4 matrices, exact in
 Scores are four rows by four heads, of rows of `k` by `q` transposed, and
 outputs four heads by four columns, of the weights by rows of `v`. Shuffles
 take each between layouts: `q` once a command, the scores of 8 rows, and
-rows of `v` to 4 columns of 8 rows. A row of the cache takes 0.21 us a layer
-(`bench attention`, 512 rows against 64), not 0.90: 62 tokens/s after the
-prompt, not 38 (`int8` 83, not 45), and the same text. The NPU takes heads
-of 64, and up to 4 of `q` for each of `k`.
+rows of `v` to 4 columns of 8 rows. `exp` and the division by the sum take
+two vectors at a time. A row of the cache takes 0.16 us a layer (`bench
+attention`, 512 rows against 64), not 0.90: 66 tokens/s after the prompt,
+not 38 (`int8` 90, not 45), and the same text. The NPU takes heads of 64,
+and up to 4 of `q` for each of `k`.
 
-What a row costs is now about the CPU's: 6.2 us over 30 layers, against 6.
-Next:
-1. All 8 cores: the rows of a group of heads divide among its cores (3, 3
-   and 2), each giving its sums and its maximum, and an operation merges
-   them. Up to 2.7x, less the merge, about 0.5 ms a token over 30 layers.
-   Sums in another order: the same text is likely, not certain.
-2. The kernel: about 200 cycles a row, of a bound of about 50 (estimated),
-   as each turn of its loops, two blocks of 8 columns, waits on its chains
-   of latency. More blocks a turn need program memory: the program with
-   timing has 32 bytes left, the plain one 1 KB.
+A layer at 560 rows, on each of 3 cores: 45k cycles of scores, 21k of the
+softmax and 42k of the outputs, with little waiting (measured). Next:
+1. All 8 cores: the rows of a head of `k` divide among 2 cores (3 heads),
+   each giving its sums and its maximum, and an operation merges them.
+   1.8 ms a token at 660 rows, less 0.45 ms of the merge: about 9%, more
+   past it (estimated). The merge needs `exp` in a kernel of its own,
+   0.5 to 1 KB, and the program with timing has 80 bytes left.
+2. The kernel: each turn of its loops waits on its chains of latency.
+   More turns at once need registers and program memory.
 
 ## 3. Memory shared with the GPU
 
