@@ -184,4 +184,11 @@ checkpoints: the system keeps the compiled programs, about as large as their
 1.4 GB of `fp16` weights, and each program's weights stay in the app's
 temporary directory only while it compiles. The system finds the programs
 again after the app is updated. In memory, the models take 1.2 GB at most on
-a Mac, under the 2.2 GB an app may use on that iPhone.
+a Mac while they load, under the 2.2 GB an app may use on that iPhone, and
+0.8 GB once the programs hold their weights and the app lets go of them.
+
+Left idle for a dozen seconds, the phone lets go of the programs' weights
+in turn, and reads them again at their next run: when the app kept a copy
+of the weights, the first token after half a minute came 2 to 3 s late, in
+0.2 s otherwise. Holding the button runs the programs that answer once, as
+the question is asked, and the first token comes in 0.1 s.

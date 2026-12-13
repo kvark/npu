@@ -20,6 +20,8 @@ pub const WHISPERS: [&str; 3] = ["whisper-base", "whisper-tiny", "whisper-tiny.e
 pub const CHAT: &str = "Qwen3-0.6B";
 
 enum Question {
+    /// A question about to be asked.
+    Coming,
     /// The start of a question still being asked.
     Start(Vec<f32>),
     Audio(Vec<f32>),
@@ -95,6 +97,18 @@ impl Worker {
         self.send(Question::Audio(audio), String::new())
     }
 
+    /// Readies the models for a question about to be asked, where the NPU
+    /// runs them, unless they are loading or busy.
+    pub fn warm(&self) -> bool {
+        {
+            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.ready || s.busy || !s.live {
+                return false;
+            }
+        }
+        self.questions.send(Question::Coming).is_ok()
+    }
+
     /// Hears `audio`, the start of a question still being asked, showing
     /// its text and reading it ahead of the answer, unless the models are
     /// loading, busy, or hearing the start already.
@@ -167,6 +181,10 @@ fn answer_all(models: &std::path::Path, questions: mpsc::Receiver<Question>, upd
     for question in questions {
         let mut answer = |piece: &str| update(&mut |s| s.answer.push_str(piece));
         let times = match question {
+            Question::Coming => {
+                assistant.warm();
+                continue;
+            }
             Question::Start(audio) => {
                 let text = assistant.listen(&audio);
                 let seconds = audio.len() as f32 / crate::wav::RATE as f32;

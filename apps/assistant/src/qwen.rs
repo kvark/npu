@@ -254,6 +254,19 @@ impl Chat {
         }
     }
 
+    /// Reads the last tokens of the caches again, which writes their rows
+    /// as they were, for the programs that a question about to be asked
+    /// runs: the system lets go of the weights of programs unused for a
+    /// while, and reads them again at their next run, in seconds on a
+    /// phone, which the question would wait for.
+    pub fn warm(&mut self) {
+        let start = self.cached.len().saturating_sub(PROMPT);
+        let tokens = self.cached[start..].to_vec();
+        if !tokens.is_empty() {
+            self.read(&tokens, start);
+        }
+    }
+
     /// Writes the caches of `ids`, from the first that the caches do not
     /// hold, or from the last. Returns where it started, and on the NPU,
     /// the token after the last.
