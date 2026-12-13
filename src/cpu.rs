@@ -408,6 +408,132 @@ fn threads() -> usize {
 }
 
 /// Threads for `count` pieces of `work` multiply-adds in all.
+/// A job of the pool: a function of the seat that runs it, whose borrows
+/// last until every seat is done.
+#[derive(Clone, Copy)]
+struct Job(*const (dyn Fn(usize) + Sync));
+unsafe impl Send for Job {}
+
+/// The pool's round: its job, the seats left and those running it.
+struct Round {
+    number: u64,
+    job: Option<Job>,
+    seats: usize,
+    busy: usize,
+    panicked: bool,
+}
+
+/// Threads kept for the process, as spawning them takes about 10 us each.
+struct Pool {
+    /// The number of the round, for workers to watch without the lock.
+    number: std::sync::atomic::AtomicU64,
+    round: std::sync::Mutex<Round>,
+    start: std::sync::Condvar,
+    end: std::sync::Condvar,
+    /// One round at a time.
+    caller: std::sync::Mutex<()>,
+}
+
+fn pool() -> &'static Pool {
+    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        for _ in 1..threads() {
+            std::thread::spawn(|| work_in(pool()));
+        }
+        Pool {
+            number: std::sync::atomic::AtomicU64::new(0),
+            round: std::sync::Mutex::new(Round {
+                number: 0,
+                job: None,
+                seats: 0,
+                busy: 0,
+                panicked: false,
+            }),
+            start: std::sync::Condvar::new(),
+            end: std::sync::Condvar::new(),
+            caller: std::sync::Mutex::new(()),
+        }
+    })
+}
+
+/// A worker: takes a seat at each round that has one left. Between rounds
+/// it naps, to start the next at once and at speed, and after a while of
+/// none it sleeps.
+fn work_in(pool: &Pool) {
+    use std::sync::atomic::Ordering;
+    const NAP: std::time::Duration = std::time::Duration::from_micros(20);
+    const NAPS: std::time::Duration = std::time::Duration::from_millis(5);
+    let mut seen = 0;
+    loop {
+        let since = std::time::Instant::now();
+        while pool.number.load(Ordering::Acquire) == seen && since.elapsed() < NAPS {
+            std::thread::sleep(NAP);
+        }
+        let round = pool.round.lock().unwrap();
+        let mut round = pool.start.wait_while(round, |r| r.number == seen).unwrap();
+        seen = round.number;
+        let Some(job) = round.job.filter(|_| round.seats > 0) else {
+            continue;
+        };
+        let seat = round.seats;
+        (round.seats, round.busy) = (seat - 1, round.busy + 1);
+        drop(round);
+        let run = std::panic::AssertUnwindSafe(|| unsafe { (*job.0)(seat) });
+        let ok = std::panic::catch_unwind(run).is_ok();
+        let mut round = pool.round.lock().unwrap();
+        round.busy -= 1;
+        round.panicked |= !ok;
+        pool.end.notify_all();
+    }
+}
+
+/// Runs `f` on `threads` threads at once, each with its seat, this one with
+/// seat 0.
+fn on_threads(threads: usize, f: &(dyn Fn(usize) + Sync)) {
+    let pool = pool();
+    let caller = match threads > 1 {
+        true => pool.caller.try_lock().ok(),
+        false => return f(0),
+    };
+    // Another round is on: threads of its own.
+    let Some(_caller) = caller else {
+        return std::thread::scope(|scope| {
+            for seat in 1..threads {
+                scope.spawn(move || f(seat));
+            }
+            f(0)
+        });
+    };
+    // The job ends before this returns, with every seat that took it.
+    let job = Job(unsafe {
+        std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync)>(f)
+    });
+    {
+        let mut round = pool.round.lock().unwrap();
+        round.number += 1;
+        (round.job, round.seats, round.panicked) = (Some(job), threads - 1, false);
+        pool.number
+            .store(round.number, std::sync::atomic::Ordering::Release);
+        pool.start.notify_all();
+    }
+    // Seats no worker took yet, this one takes.
+    let mut seat = 0;
+    let mut ok = true;
+    loop {
+        ok &= std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(seat))).is_ok();
+        let mut round = pool.round.lock().unwrap();
+        if round.seats == 0 {
+            break;
+        }
+        seat = round.seats;
+        round.seats -= 1;
+    }
+    let round = pool.round.lock().unwrap();
+    let mut round = pool.end.wait_while(round, |r| r.busy > 0).unwrap();
+    round.job = None;
+    assert!(ok && !round.panicked, "A thread of the pool panicked");
+}
+
 fn threads_for(count: usize, work: usize) -> usize {
     threads().min(count).min(work / MIN_WORK_PER_THREAD).max(1)
 }
@@ -510,15 +636,11 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
         return compute(0, n, out);
     }
     let out_ptr = out.as_mut_ptr() as usize;
-    std::thread::scope(|scope| {
-        for t in 0..threads {
-            let (n0, n1) = (t * columns, ((t + 1) * columns).min(n));
-            scope.spawn(move || {
-                // Threads write disjoint columns of every row.
-                let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, m * n) };
-                compute(n0, n1, out)
-            });
-        }
+    on_threads(threads, &|t| {
+        let (n0, n1) = (t * columns, ((t + 1) * columns).min(n));
+        // Threads write disjoint columns of every row.
+        let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, m * n) };
+        compute(n0, n1, out)
     });
 }
 
@@ -637,14 +759,7 @@ fn parallel(out: &mut [f32], len: usize, work: usize, f: impl Fn(usize, &mut [f3
             f(i, piece);
         }
     };
-    if threads <= 1 {
-        return work();
-    }
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(work);
-        }
-    });
+    on_threads(threads, &|_| work());
 }
 
 /// A convolution, given the channels of the input and of the output, and
@@ -695,30 +810,34 @@ fn rope_work(rows: usize, heads: usize, dim: usize) -> usize {
 }
 
 /// Rotations of `rows` from position `pos`, each row's cosines then sines,
-/// kept for the next rope at the same positions: of `q` and `k`, in every
-/// layer.
+/// kept for the next ropes at the same positions: of `q` and `k`, in every
+/// layer, of each chunk of tokens.
 fn rotations(pos: u32, rows: usize, theta: f32, dim: usize) -> std::sync::Arc<[f32]> {
     type Table = ((u32, usize, u32, usize), std::sync::Arc<[f32]>);
+    const KEPT: usize = 8;
     thread_local! {
-        static LAST: std::cell::RefCell<Option<Table>> = const { std::cell::RefCell::new(None) };
+        static LAST: std::cell::RefCell<Vec<Table>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let key = (pos, rows, theta.to_bits(), dim);
-    LAST.with_borrow_mut(|last| match last {
-        Some((k, table)) if *k == key => table.clone(),
-        _ => {
-            let half = dim / 2;
-            let frequencies: Vec<f32> = (0..half).map(|i| frequency(i, theta, dim)).collect();
-            let table: std::sync::Arc<[_]> = (0..rows)
-                .flat_map(|t| {
-                    let position = (pos as usize + t) as f32;
-                    let (cos, sin): (Vec<_>, Vec<_>) =
-                        frequencies.iter().map(|&f| rotation(position, f)).unzip();
-                    [cos, sin].concat()
-                })
-                .collect();
-            *last = Some((key, table.clone()));
-            table
+    LAST.with_borrow_mut(|last| {
+        if let Some((_, table)) = last.iter().find(|(k, _)| *k == key) {
+            return table.clone();
         }
+        let half = dim / 2;
+        let frequencies: Vec<f32> = (0..half).map(|i| frequency(i, theta, dim)).collect();
+        let table: std::sync::Arc<[_]> = (0..rows)
+            .flat_map(|t| {
+                let position = (pos as usize + t) as f32;
+                let (cos, sin): (Vec<_>, Vec<_>) =
+                    frequencies.iter().map(|&f| rotation(position, f)).unzip();
+                [cos, sin].concat()
+            })
+            .collect();
+        if last.len() == KEPT {
+            last.remove(0);
+        }
+        last.push((key, table.clone()));
+        table
     })
 }
 
@@ -810,6 +929,21 @@ fn attention_row_any(
                     *o += p * x;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_seat_runs() {
+        let threads = super::threads().min(8);
+        for _ in 0..200 {
+            let seats = std::sync::Mutex::new(Vec::new());
+            super::on_threads(threads, &|seat| seats.lock().unwrap().push(seat));
+            let mut seats = seats.into_inner().unwrap();
+            seats.sort_unstable();
+            assert_eq!(seats, (0..threads).collect::<Vec<_>>());
         }
     }
 }
