@@ -11,7 +11,7 @@ mod tokenizer;
 
 use std::{io::Write as _, path::Path, time::Instant};
 
-use npu::{Bf16, DType, Graph, Op, Session, SessionDesc, TensorType, Unary};
+use npu::{Bf16, DType, Graph, NodeId, Op, Session, SessionDesc, TensorType, Unary};
 use serde_json::Value;
 
 /// Longest sequence the KV cache holds.
@@ -57,6 +57,21 @@ impl Config {
 /// caches. The tokens go in `chunks`, each at its own position (`pos`, then
 /// `pos.1` and on), for the NPU to take the products of one while the CPU
 /// attends to another.
+/// Weights and states of a layer.
+struct Layer {
+    input_norm: NodeId,
+    q: NodeId,
+    k: NodeId,
+    v: NodeId,
+    o: NodeId,
+    post_norm: NodeId,
+    gate: NodeId,
+    up: NodeId,
+    down: NodeId,
+    k_cache: NodeId,
+    v_cache: NodeId,
+}
+
 fn build(c: &Config, tokens: usize, chunks: usize, matrices: DType) -> Graph {
     let mut g = Graph::new();
     let head_dim = c.hidden / c.heads;
@@ -88,32 +103,43 @@ fn build(c: &Config, tokens: usize, chunks: usize, matrices: DType) -> Graph {
             (x, pos, rows)
         })
         .collect();
+    let layers: Vec<Layer> = (0..c.layers)
+        .map(|layer| {
+            let p = format!("model.layers.{layer}.");
+            let mut w =
+                |name: &str, shape: &[usize]| weight(&mut g, &format!("{p}{name}.weight"), shape);
+            let cache_ty = TensorType::f32(&[CONTEXT, c.kv_heads, head_dim]);
+            Layer {
+                input_norm: w("input_layernorm", &[c.hidden]),
+                q: w("self_attn.q_proj", &[c.hidden, c.hidden]),
+                k: w("self_attn.k_proj", &[kv_dim, c.hidden]),
+                v: w("self_attn.v_proj", &[kv_dim, c.hidden]),
+                o: w("self_attn.o_proj", &[c.hidden, c.hidden]),
+                post_norm: w("post_attention_layernorm", &[c.hidden]),
+                gate: w("mlp.gate_proj", &[c.intermediate, c.hidden]),
+                up: w("mlp.up_proj", &[c.intermediate, c.hidden]),
+                down: w("mlp.down_proj", &[c.hidden, c.intermediate]),
+                k_cache: g.state(&format!("{p}k_cache"), cache_ty.clone()),
+                v_cache: g.state(&format!("{p}v_cache"), cache_ty),
+            }
+        })
+        .collect();
+    let qkv = |g: &mut Graph, layer: &Layer, x: NodeId| {
+        let h = g.rms_norm(x, layer.input_norm, c.eps);
+        [layer.q, layer.k, layer.v].map(|w| g.matmul_bt(h, w))
+    };
+    // Each chunk's products for the next layer follow its own, for the NPU
+    // to take them while the CPU attends to another chunk.
+    let mut heads: Vec<_> = parts
+        .iter()
+        .map(|&(x, _, _)| qkv(&mut g, &layers[0], x))
+        .collect();
     let mut caches = Vec::new();
-    for layer in 0..c.layers {
-        let p = format!("model.layers.{layer}.");
-        let mut w =
-            |name: &str, shape: &[usize]| weight(&mut g, &format!("{p}{name}.weight"), shape);
-        let input_norm = w("input_layernorm", &[c.hidden]);
-        let [q_proj, k_proj, v_proj, o_proj] = [
-            ("self_attn.q_proj", c.hidden),
-            ("self_attn.k_proj", kv_dim),
-            ("self_attn.v_proj", kv_dim),
-            ("self_attn.o_proj", c.hidden),
-        ]
-        .map(|(name, outputs)| w(name, &[outputs, c.hidden]));
-        let post_norm = w("post_attention_layernorm", &[c.hidden]);
-        let [gate_proj, up_proj] =
-            ["mlp.gate_proj", "mlp.up_proj"].map(|name| w(name, &[c.intermediate, c.hidden]));
-        let down_proj = w("mlp.down_proj", &[c.hidden, c.intermediate]);
-        let cache_ty = TensorType::f32(&[CONTEXT, c.kv_heads, head_dim]);
-        let mut k_cache = g.state(&format!("{p}k_cache"), cache_ty.clone());
-        let mut v_cache = g.state(&format!("{p}v_cache"), cache_ty);
-        for (x, pos, rows) in parts.iter_mut() {
+    for (index, layer) in layers.iter().enumerate() {
+        let (mut k_cache, mut v_cache) = (layer.k_cache, layer.v_cache);
+        for ((x, pos, rows), head) in parts.iter_mut().zip(&mut heads) {
             let (pos, rows) = (*pos, *rows);
-            let h = g.rms_norm(*x, input_norm, c.eps);
-            let q = g.matmul_bt(h, q_proj);
-            let k = g.matmul_bt(h, k_proj);
-            let v = g.matmul_bt(h, v_proj);
+            let [q, k, v] = *head;
             let q = g.reshape(q, &[rows, c.heads, head_dim]);
             let k = g.reshape(k, &[rows, c.kv_heads, head_dim]);
             let v = g.reshape(v, &[rows, c.kv_heads, head_dim]);
@@ -123,16 +149,19 @@ fn build(c: &Config, tokens: usize, chunks: usize, matrices: DType) -> Graph {
             v_cache = g.write(v_cache, v, pos);
             let a = g.attention(q, k_cache, v_cache, pos);
             let a = g.reshape(a, &[rows, c.hidden]);
-            let o = g.matmul_bt(a, o_proj);
+            let o = g.matmul_bt(a, layer.o);
             *x = g.add(*x, o);
 
-            let h = g.rms_norm(*x, post_norm, c.eps);
-            let gate = g.matmul_bt(h, gate_proj);
-            let up = g.matmul_bt(h, up_proj);
+            let h = g.rms_norm(*x, layer.post_norm, c.eps);
+            let gate = g.matmul_bt(h, layer.gate);
+            let up = g.matmul_bt(h, layer.up);
             let gate = g.unary(Unary::Silu, gate);
             let h = g.mul(gate, up);
-            let down = g.matmul_bt(h, down_proj);
+            let down = g.matmul_bt(h, layer.down);
             *x = g.add(*x, down);
+            if let Some(next) = layers.get(index + 1) {
+                *head = qkv(&mut g, next, *x);
+            }
         }
         caches.extend([k_cache, v_cache]);
     }
