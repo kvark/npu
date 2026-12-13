@@ -177,8 +177,10 @@ fn setup(core: &core::Core) -> Program {
     for column in 0..COLUMNS {
         let [shim, memory, low, high, low_partner, high_partner] =
             [0, 1, 2, 3, 4, 5].map(|row| Tile::new(column, row));
-        for channel in 0..2 {
+        for channel in 0..4 {
             p.reset_channel(memory, Direction::S2MM, channel);
+        }
+        for channel in 0..2 {
             p.reset_channel(memory, Direction::MM2S, channel);
         }
         let inputs = [0, 1].map(|ch| p.shim_dma_port(shim, Direction::MM2S, ch));
@@ -202,6 +204,16 @@ fn setup(core: &core::Core) -> Program {
         p.connect(high, Port::Dma(0), Port::South(1));
         p.connect(low, Port::North(1), Port::South(1));
         p.connect(memory, Port::North(1), Port::Dma(1));
+        // And those of the partners, to channels 2 and 3.
+        p.connect(low_partner, Port::Dma(0), Port::South(2));
+        p.connect(high, Port::North(2), Port::South(2));
+        p.connect(low, Port::North(2), Port::South(2));
+        p.connect(memory, Port::North(2), Port::Dma(2));
+        p.connect(high_partner, Port::Dma(0), Port::South(3));
+        p.connect(low_partner, Port::North(3), Port::South(3));
+        p.connect(high, Port::North(3), Port::South(3));
+        p.connect(low, Port::North(3), Port::South(3));
+        p.connect(memory, Port::North(3), Port::Dma(3));
         // Packets from memory tile 1, along the low cores.
         let from = match column {
             0 => Port::East(0),

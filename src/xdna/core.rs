@@ -67,6 +67,9 @@ const RING: u32 = memory::W.len() as u32 * CHUNK_BYTES as u32;
 const _: () = assert!(RING.is_power_of_two() && memory::W[0].is_multiple_of(RING));
 /// Most tokens of a GEMM, by their parts.
 pub const GEMM_TOKENS: usize = (memory::SCALES - memory::PARTS) as usize / (4 * CHUNK);
+/// Most tokens of a core in a GEMM with its partner: the halves of a step
+/// of `x` in `f32` fit the ring together, for both to take theirs at once.
+pub const PAIRED_TOKENS: usize = RING as usize / 2 / (4 * CHUNK);
 /// Tokens of a GEMM go this many at a time, the last maybe in part.
 pub const GEMM_GROUP: usize = 16;
 /// Most `f32` values of an input buffer.
@@ -158,6 +161,11 @@ pub mod command {
     /// The residual streams first, into the output. Then every step: the
     /// step's columns of `x`, a row of each token after the other, the
     /// scales, and a chunk of each block, as for `MATRIX`.
+    ///
+    /// A core and its partner take the same command, and as many tokens
+    /// each: the core the first, the partner the next. The residual and
+    /// each step of `x` stream for both, their chunks counting a half; for
+    /// a core alone, they stream twice.
     pub const GEMM: u32 = 7;
 }
 
@@ -200,7 +208,7 @@ pub fn input_bytes(command: &[u32]) -> usize {
         command::ROPE => word(4),
         command::ATTENTION => 2 * word(attention::CHUNKS as usize),
         command::LOAD => word(1),
-        command::GEMM => word(10) + word(1) * (word(3) + word(9) + word(4)),
+        command::GEMM => 2 * word(10) + word(1) * (2 * word(3) + word(9) + word(4)),
         other => panic!("No command {other}"),
     };
     chunks * CHUNK_BYTES
@@ -264,6 +272,10 @@ struct Coder {
     normalize: Label,
     /// Parts of `x` that GEMMs take: 1 to round it to `bf16`, or 2.
     parts: i32,
+    /// For the program of a partner, which takes the second half of the
+    /// tokens of GEMMs: what to add to the address of a routine of the
+    /// cores' program for its own.
+    partner: Option<u32>,
 }
 
 impl std::ops::Deref for Coder {
@@ -470,21 +482,42 @@ pub fn input_address(index: usize, offset: usize) -> u32 {
 
 /// The program, for the settings of a session.
 pub fn program(desc: &SessionDesc) -> Core {
+    let (code, routines) = build(desc, None);
+    // The partner's routines are where the cores' are, by as many bytes as
+    // its code before them takes apart.
+    let (_, theirs) = build(desc, Some(0));
+    let delta = theirs[0].wrapping_sub(routines[0]);
+    let (partner, theirs) = build(desc, Some(delta));
+    let apart = theirs.map(|address| address.wrapping_sub(delta));
+    assert_eq!(apart, routines, "Routines apart");
+    Core {
+        code,
+        partner,
+        routines,
+    }
+}
+
+/// The program of cores, or with `partner`, of their partners, and the
+/// addresses of its routines. A partner shares the stream of a core,
+/// broadcast: it takes the second half of the tokens of each GEMM, and
+/// drops the chunks of other commands, which the low half of their first
+/// word counts, below the kernel.
+fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES]) {
     let mut assembler = Assembler::default();
     let routines = [(); ROUTINES].map(|_| assembler.label());
     let normalize_rows = assembler.label();
+    let counted = (desc.timing && partner.is_none()).then(|| Marks {
+        open: assembler.label(),
+        acquire: assembler.label(),
+    });
     let mut a = Coder {
         assembler,
-        marks: None,
+        marks: counted,
         routines,
         normalize: normalize_rows,
         parts: if desc.bf16_activations { 1 } else { 2 },
+        partner,
     };
-    let timing = desc.timing;
-    if timing {
-        let (open, acquire) = (a.label(), a.label());
-        a.marks = Some(Marks { open, acquire });
-    }
     a.emit(mova(R(6), ROUND_TO_EVEN));
     a.emit(mov_rounding(R(6)));
     a.emit(mova(MINUS_ONE, -1));
@@ -499,7 +532,7 @@ pub fn program(desc: &SessionDesc) -> Core {
     a.emit(lda(COMMAND_POINTER, P(0), 0));
     a.emit(movxm(NEXT, local(memory::W[0])));
     a.emit(movxm(CONSTANTS, local(memory::CONSTANTS) + 1024));
-    if timing {
+    if a.marks.is_some() {
         let times = P(1);
         a.emit(movxm(times, local(memory::TIMES)));
         for i in 0..timing::LAST.div_ceil(8) {
@@ -510,36 +543,52 @@ pub fn program(desc: &SessionDesc) -> Core {
         a.emit(mov_cycles(R(28)));
         a.emit(st(R(28), times, 4 * timing::LAST as i32));
     }
-    // Take a command, with what it takes, and its kernel.
+    // Take a command, with what it takes, and its kernel, above the chunks
+    // that partners drop.
     let top = a.label();
     a.bind(top);
     let (kernel, test) = (R(19), R(20));
+    let drops = partner.map(|_| a.label());
     for _ in 0..PACKETS {
         a.emit(acquire(lock(lock::IN_FULL), MINUS_ONE));
     }
     open(&mut a, timing::OTHER);
-    // The kernel, below the chunks that partners drop.
     a.emit(lda(kernel, COMMAND_POINTER, 0));
-    a.emit(mova(test, 16));
-    a.emit(lshl(kernel, kernel, test));
     a.emit(lshl(kernel, kernel, SHIFT_HALF));
+    // A partner takes a GEMM with no chunks to drop.
+    let low_half = R(6);
+    if let Some(drops) = drops {
+        a.emit(lda(low_half, COMMAND_POINTER, 0));
+        a.emit(mova(test, 16));
+        a.emit(lshl(low_half, low_half, test));
+        a.emit(lshl(low_half, low_half, SHIFT_HALF));
+        a.emit(jnz(low_half, drops));
+    }
     type Kernel = fn(&mut Coder);
-    let kernels: [(u32, Kernel); 8] = [
-        (command::MATRIX, matrix),
-        (command::GEMM, gemm),
-        (command::MAP, map),
-        (command::RMS_NORM, rms_norm),
-        (command::ROPE, rope),
-        (command::ATTENTION, attention),
-        (command::LOAD, load_values),
-        (command::TIMES, times),
-    ];
+    let kernels: &[(u32, Kernel)] = match partner {
+        None => &[
+            (command::MATRIX, matrix),
+            (command::GEMM, gemm),
+            (command::MAP, map),
+            (command::RMS_NORM, rms_norm),
+            (command::ROPE, rope),
+            (command::ATTENTION, attention),
+            (command::LOAD, load_values),
+            (command::TIMES, times),
+        ],
+        Some(_) => &[(command::GEMM, gemm)],
+    };
     let (labels, finish): (Vec<_>, _) = (kernels.iter().map(|_| a.label()).collect(), a.label());
     for (&(id, _), &label) in kernels.iter().zip(&labels) {
         a.emit(add_imm(test, kernel, -(id as i32)));
         a.emit(jz(test, label));
     }
     a.emit(jump(finish));
+    if let Some(drops) = drops {
+        a.bind(drops);
+        drop_chunks(&mut a, low_half);
+        a.emit(jump(finish));
+    }
     for (&(_, kernel), &label) in kernels.iter().zip(&labels) {
         a.bind(label);
         kernel(&mut a);
@@ -581,42 +630,39 @@ pub fn program(desc: &SessionDesc) -> Core {
         marks(&mut a, routines);
     }
     let code = a.assembler.finish();
-    Core {
-        routines: routines.map(|label| code.address(label)),
-        code: code.bytes,
-        partner: partner(),
-    }
+    let routines = routines.map(|label| code.address(label));
+    (code.bytes, routines)
 }
 
-/// The program of a core that shares the stream of another, broadcast: it
-/// takes the packets of each command, and drops the chunks that the high
-/// half of the command's first word counts.
-fn partner() -> Vec<u8> {
-    let mut a = Assembler::default();
-    let (count, top, take, done) = (R(6), a.label(), a.label(), a.label());
-    a.emit(mova(MINUS_ONE, -1));
-    a.emit(mova(ONE, 1));
-    a.emit(mova(SHIFT_HALF, -16));
-    a.emit(movxm(P(0), local(memory::OWN)));
-    a.emit(lda(COMMAND_POINTER, P(0), 0));
+/// Drops `chunks` chunks of input, at least one.
+fn drop_chunks(a: &mut Coder, chunks: Reg) {
+    let (count, scalar, top) = (R(23), R(25), a.label());
+    a.emit(mov(count, chunks));
     a.bind(top);
-    for _ in 0..PACKETS {
-        a.emit(acquire(lock(lock::IN_FULL), MINUS_ONE));
-    }
-    a.emit(lda(count, COMMAND_POINTER, 0));
-    a.emit(lshl(count, count, SHIFT_HALF));
-    a.emit(jz(count, done));
-    a.bind(take);
     a.emit(acquire(lock(lock::W_FULL), MINUS_ONE));
     a.emit(release(lock(lock::W_FREE), ONE));
+    next_buffer(a, scalar);
     a.emit(add_imm(count, count, -1));
-    a.emit(jnz(count, take));
-    a.bind(done);
-    for _ in 0..PACKETS {
-        a.emit(release(lock(lock::IN_FREE), ONE));
-    }
-    a.emit(jump(top));
-    a.finish().bytes
+    a.emit(jnz(count, top));
+}
+
+/// Runs `body` on the chunks of the core's half of twice `chunks` chunks of
+/// input, `p` pointing at each: the first half, or a partner's the second.
+/// It drops the others.
+fn each_own_chunk(a: &mut Coder, chunks: Reg, p: Reg, body: impl FnOnce(&mut Coder)) {
+    let (all, first, count) = (R(24), R(24), R(23));
+    a.emit(lshl(all, chunks, ONE));
+    each_chunk(a, all, p, |a| {
+        let other = a.label();
+        a.emit(lt(first, chunks, count));
+        let skip = match a.partner {
+            None => jz(first, other),
+            Some(_) => jnz(first, other),
+        };
+        a.emit(skip);
+        body(a);
+        a.bind(other);
+    });
 }
 
 /// `A = silu(A)` and `A2 = silu(A2)`, with `silu(x) = x / (1 + exp(-x))`.
@@ -710,17 +756,20 @@ fn copy_input(a: &mut Coder, chunks: Reg, address: u32) {
 
 /// Copies `chunks` chunks of input to where `target` points, with the
 /// registers it takes.
-fn copy_chunks(a: &mut Coder, chunks: Reg, [source, target]: [Reg; 2], count: Reg) {
-    each_chunk(a, chunks, source, |a| {
-        a.emit(mova(count, (CHUNK_BYTES / 256) as i32));
-        repeat(a, count, |a| {
-            for i in 0..8 {
-                a.emit(vlda(W(i), source, 32 * i as i32));
-                a.emit(vst(W(i), target, 32 * i as i32));
-            }
-            a.emit(padda(source, 256));
-            a.emit(padds(target, 256));
-        });
+fn copy_chunks(a: &mut Coder, chunks: Reg, pointers: [Reg; 2], count: Reg) {
+    each_chunk(a, chunks, pointers[0], |a| copy_chunk(a, pointers, count));
+}
+
+/// Copies a chunk from where `source` points to where `target` points.
+fn copy_chunk(a: &mut Coder, [source, target]: [Reg; 2], count: Reg) {
+    a.emit(mova(count, (CHUNK_BYTES / 256) as i32));
+    repeat(a, count, |a| {
+        for i in 0..8 {
+            a.emit(vlda(W(i), source, 32 * i as i32));
+            a.emit(vst(W(i), target, 32 * i as i32));
+        }
+        a.emit(padda(source, 256));
+        a.emit(padds(target, 256));
     });
 }
 
@@ -956,7 +1005,7 @@ fn gemm(a: &mut Coder) {
     param(a, chunks, 10);
     a.emit(jz(chunks, residual));
     a.emit(lda(P(3), COMMAND_POINTER, 4 * 11));
-    copy_chunks(a, chunks, [P(0), P(3)], R(7));
+    each_own_chunk(a, chunks, P(0), |a| copy_chunk(a, [P(0), P(3)], R(7)));
     a.bind(residual);
     let tiles = P(2);
     a.emit(movxm(tiles, local(memory::ACCS)));
@@ -1020,7 +1069,7 @@ fn gemm_parts(a: &mut Coder) {
         a.emit(jump(done));
         a.bind(split);
     }
-    each_chunk(a, chunks, x, |a| {
+    each_own_chunk(a, chunks, x, |a| {
         // Unrolled, for the quads to overlap each other and the next chunk.
         for quad in 0..CHUNK_BYTES as i32 / (4 * row) {
             // Groups of 8 columns in registers of their own, to overlap.
@@ -1066,7 +1115,7 @@ fn gemm_parts_bf16(a: &mut Coder) {
     let row = (2 * CHUNK) as i32;
     a.emit(mova(low_mode, shuffle::ZIP_128_LOW));
     a.emit(mova(high_mode, shuffle::ZIP_128_HIGH));
-    each_chunk(a, chunks, x, |a| {
+    each_own_chunk(a, chunks, x, |a| {
         let quads = CHUNK_BYTES as i32 / (4 * row);
         for quad in 0..quads {
             let rows = [X(0), X(1), X(2), X(3)];
@@ -1257,6 +1306,10 @@ fn gemm_rows(a: &mut Coder) {
     param(a, residual, 12);
     param(a, int8, 9);
     param(a, routine, 8);
+    if let Some(delta) = a.partner {
+        a.emit(movxm(scalar, delta));
+        a.emit(add(routine, routine, scalar));
+    }
     // `B` is a block in, the last of the unit.
     param(a, a_step, 13);
     a.emit(movxm(b_unit, local(memory::ACCS)));
