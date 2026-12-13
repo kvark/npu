@@ -171,6 +171,9 @@ for each call at once; the others find it where the first leaves it, so a
 buffer may take about 1.5 GB of the DSP's 3.5 GB of addresses. Weights that
 only HMX reads stay out of it, in their packed copies. Weights stay `bf16`, read straight from the checkpoint, or come as
 `int8` with a scale per row; matrix rows are fetched into L2 ahead of use.
+HMX multiplies `f16`, yet packed `int8` weights stay `int8`, half the
+memory, and become `f16` on their way into VTCM, exactly, by integer
+operations on their bits: Qwen3 0.6B's pool takes 0.78 GB rather than 1.53.
 
 HVX on v68 computes `f32` in a format of its own, `qf32`, whose results are
 within a step of IEEE ones, so results follow the CPU's to about 1e-5 of
@@ -210,7 +213,8 @@ and `adb shell` are allowed: its DSP is a Hexagon v68 with 4 HVX contexts,
 4 MiB of VTCM and HMX. An app maps less of the DSP's memory than `adb
 shell` does there, by a margin that is not simply a total: it refused a
 pool of 720 MB beside about 1.5 GB of others, which `adb shell` took, yet
-it holds 2.2 GB in five pools for Whisper base and Qwen3. On the Quest 3S, only
+it holds 2.2 GB in five pools for Whisper base and Qwen3 0.6B. Beside a
+pool of 1.94 GB, made first, it maps not even one of 66 MB. On the Quest 3S, only
 Meta's own apps are allowed, and there is no NNAPI driver: the DSP is out of
 reach.
 

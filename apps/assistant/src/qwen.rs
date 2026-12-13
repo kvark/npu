@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use npu::{DType, Graph, NodeId, Session, TensorType};
+use npu::{Bf16, DType, Graph, NodeId, Session, TensorType};
 use serde_json::Value;
 
 use crate::{
@@ -61,7 +61,8 @@ impl Config {
     }
 }
 
-/// The model for `tokens` tokens per run, its matrices of `matrices` type:
+/// The model for `tokens` tokens per run, of their embeddings (see
+/// [`Embeddings`]), its matrices of `matrices` type:
 /// the logits of the last token if `logits`, otherwise the caches of every
 /// layer, keys then values.
 fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
@@ -70,10 +71,8 @@ fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
         let dtype = [DType::BF16, matrices][(shape.len() == 2) as usize];
         g.parameter(name, TensorType::new(shape, dtype))
     };
-    let ids = g.input("tokens", TensorType::new(&[tokens], DType::U32));
+    let mut x = g.input("embeddings", TensorType::f32(&[tokens, c.hidden]));
     let pos = g.input("pos", TensorType::new(&[1], DType::U32));
-    let embed = weight(&mut g, "model.embed_tokens.weight", &[c.vocab, c.hidden]);
-    let mut x = g.gather(embed, ids);
     let mut caches = Vec::new();
     for layer in 0..c.layers {
         let p = format!("model.layers.{layer}.");
@@ -137,14 +136,77 @@ fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
     }
     let norm = weight(&mut g, "model.norm.weight", &[c.hidden]);
     let x = g.rms_norm(x, norm, c.eps);
-    let head: NodeId = if c.tied_embeddings {
-        embed
-    } else {
-        weight(&mut g, "lm_head.weight", &[c.vocab, c.hidden])
+    let head: NodeId = match c.tied_embeddings {
+        true => weight(&mut g, "model.embed_tokens.weight", &[c.vocab, c.hidden]),
+        false => weight(&mut g, "lm_head.weight", &[c.vocab, c.hidden]),
     };
     let logits = g.matmul_bt(x, head);
     g.set_outputs(&[logits]);
     g
+}
+
+/// The table of the tokens' embeddings, which the host keeps: a run takes
+/// the rows of its tokens as input. A lookup on the DSP would keep a second
+/// copy of the table beside the one the logits read, as tiles: 311 MB more
+/// for Qwen3 1.7B, whose pool of 2.25 GB `rpcmem_alloc` then refuses.
+enum Embeddings {
+    /// As `npu::quantize_q8` gives them: the rows' scales, then the codes.
+    Q8 {
+        bytes: Vec<u8>,
+        rows: usize,
+        hidden: usize,
+    },
+    Bf16 {
+        values: Vec<Bf16>,
+        hidden: usize,
+    },
+}
+
+impl Embeddings {
+    /// The table of `weights`, in the type of the model's `matrices`.
+    fn read(weights: &mut Weights, c: &Config, matrices: DType) -> Result<Self, String> {
+        let name = "model.embed_tokens.weight";
+        Ok(match matrices {
+            DType::Q8 => Self::Q8 {
+                bytes: weights.read_q8(name, c.vocab, c.hidden)?,
+                rows: c.vocab,
+                hidden: c.hidden,
+            },
+            _ => {
+                let mut values = Vec::with_capacity(c.vocab * c.hidden);
+                weights.read_rows(name, |rows| {
+                    values.extend(rows.iter().map(|&v| Bf16::from_f32(v)))
+                })?;
+                Self::Bf16 {
+                    values,
+                    hidden: c.hidden,
+                }
+            }
+        })
+    }
+
+    /// The rows of `tokens`, one after another.
+    fn rows(&self, tokens: &[u32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        for &t in tokens {
+            let t = t as usize;
+            match self {
+                Self::Q8 {
+                    bytes,
+                    rows,
+                    hidden,
+                } => {
+                    let scale = f32::from_le_bytes(bytes[4 * t..4 * t + 4].try_into().unwrap());
+                    let codes = &bytes[4 * rows + t * hidden..][..*hidden];
+                    out.extend(codes.iter().map(|&c| c as i8 as f32 * scale));
+                }
+                Self::Bf16 { values, hidden } => {
+                    out.extend(values[t * hidden..][..*hidden].iter().map(|v| v.to_f32()));
+                }
+            }
+        }
+        out
+    }
 }
 
 /// A model that answers.
@@ -160,6 +222,7 @@ pub struct Chat {
     /// Writes the answer, of one token a run, where the CPU runs the model:
     /// its time grows with the rows.
     answering: Option<Session>,
+    embeddings: Embeddings,
     pub tokenizer: Tokenizer,
     stops: Vec<u32>,
     /// The tokens whose caches the session that reads prompts holds, from
@@ -199,6 +262,7 @@ impl Chat {
             answering = Some(new(build(&config, 1, matrices, true)));
         }
         let mut weights = Weights::open(dir)?;
+        let embeddings = Embeddings::read(&mut weights, &config, matrices)?;
         let same = |name: &str| Some(name.to_string());
         weights.bind(&mut prompt, same)?;
         if let Some(answering) = &mut answering {
@@ -212,6 +276,7 @@ impl Chat {
             config,
             prompt,
             answering,
+            embeddings,
             tokenizer,
             stops,
             cached: Vec::new(),
@@ -231,7 +296,9 @@ impl Chat {
             .into_iter()
             .flatten()
             .collect();
-        crate::weights::convert(from, to, &sessions, &[])
+        // The table of embeddings is no parameter of untied models.
+        let embeddings = ["model.embed_tokens.weight"];
+        crate::weights::convert(from, to, &sessions, &embeddings)
     }
 
     /// The tokens of the prompt of `question`, with room in the caches for
@@ -288,7 +355,7 @@ impl Chat {
     fn read(&mut self, tokens: &[u32], pos: usize) {
         let mut chunk = tokens.to_vec();
         chunk.resize(PROMPT, 0);
-        self.prompt.set("tokens", &chunk);
+        self.prompt.set("embeddings", &self.embeddings.rows(&chunk));
         self.prompt.set("pos", &[pos as u32]);
         self.prompt.run();
     }
@@ -345,7 +412,7 @@ impl Chat {
     fn next(&mut self, tokens: &[u32], pos: usize) -> u32 {
         let session = match &mut self.answering {
             Some(answering) => {
-                answering.set("tokens", tokens);
+                answering.set("embeddings", &self.embeddings.rows(tokens));
                 answering.set("pos", &[pos as u32]);
                 answering.run();
                 answering

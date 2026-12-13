@@ -22,7 +22,7 @@
 //! buffers each, in turn. At last, all convert the last results.
 
 use super::{
-    asm::{Asm, D, P, Q, R, V},
+    asm::{Asm, D, P, Q, R, V, W},
     hmx::{Activation, TILE},
     kernels::{repeat, splat},
     program::{DATA_CONTEXT, DATA_VTCM, HMX_LOCK, HMX_UNLOCK, barrier, call_import},
@@ -54,8 +54,10 @@ pub(super) fn layout(m: usize, k: usize) -> ([usize; 6], usize) {
 /// HMX takes them: for each group of 32 columns, `K / 32` tiles, each
 /// element (row, column) at `f16` index `64 (row / 2) + 2 column + row %
 /// 2`, the row of the tile along `K`. `values(n, k)` is element `k` of
-/// column `n`, divided by `scales[n]`, which `f16` holds exactly.
-pub(super) fn pack(n: usize, k: usize, value: impl Fn(usize, usize) -> u16, out: &mut [u16]) {
+/// column `n`, divided by `scales[n]`, which `f16` holds exactly. Codes of
+/// `int8` weights take the same places, a byte each, which the kernel
+/// widens to `f16` as it copies them.
+pub(super) fn pack<T: Copy>(n: usize, k: usize, value: impl Fn(usize, usize) -> T, out: &mut [T]) {
     let depth = k / 32;
     for group in 0..n / 32 {
         for tile in 0..depth {
@@ -504,19 +506,49 @@ fn row_bias(a: &mut Asm, row: R, start: R, bias: V, bias10: V) {
 }
 
 /// This worker's vectors of the weight tiles of `group`, to its buffer in
-/// VTCM. Changes `r6` to `r13`.
+/// VTCM: `f16` tiles as they are, `int8` ones widened to `f16` (marked by
+/// bit 0 of the weights' offset). Changes `r6` to `r13`, `v0` to `v12`.
 fn copy_weights(a: &mut Asm, group: R, helpers: bool) {
+    let (int8, done) = (a.label(), a.label());
+    field(a, r(13), 2);
+    a.andi(r(13), r(13), 1).end();
+    a.cmp_eqi(P0, r(13), 1).end();
+    a.jump_if(P0, int8).end();
+    copy_weights_of(a, group, helpers, false);
+    a.jump(done).end();
+    a.bind(int8);
+    copy_weights_of(a, group, helpers, true);
+    a.bind(done);
+}
+
+/// [`copy_weights`], of `int8` tiles or `f16` ones. A vector of `int8`
+/// becomes two of `f16`, in order, of bits built from each code `c`, which
+/// `f16` holds exactly: of `a = |c|` with `z` leading zeros (of 16), the
+/// mantissa is `a << (z - 5)`, whose top bit, at bit 10, adds 1 to the
+/// exponent `(29 - z) << 10`; for `a = 0` that is 0, and so is the
+/// exponent, the smaller (unsigned) of it and the mantissa `<< 5`. Then the
+/// sign of `c`. (The `qf16` subtraction of `1152` from `1152 + c` is no
+/// exact path: its results that are multiples of 4 come out 1 higher.)
+fn copy_weights_of(a: &mut Asm, group: R, helpers: bool, int8: bool) {
+    // A group's tiles in the pool: 2^shift bytes each.
+    let shift = if int8 { 10 } else { 11 };
     // r6: the first vector; r7: vectors; r8: from; r9: to.
-    a.asli(r(9), DEPTH, 4).end();
+    a.asli(r(9), DEPTH, shift - 7).end();
     range(a, r(6), r(7), r(9), 9, helpers);
     a.mpyi(r(8), group, DEPTH).end();
-    a.asli(r(8), r(8), 11).end();
+    a.asli(r(8), r(8), shift).end();
     address(a, r(9), 2);
+    if int8 {
+        a.addi(r(9), r(9), -1).end();
+    }
     a.add(r(8), r(8), r(9)).end();
     a.asli(r(28), r(6), 7).end();
     a.add(r(8), r(8), r(28)).end();
     weight_buffer(a, r(9), group);
     a.add(r(9), r(9), r(28)).end();
+    if int8 {
+        a.add(r(9), r(9), r(28)).end();
+    }
     // This worker's part of the next group, if any (of r24), fetched to L2
     // ahead: r11:10 is `width : width << 16 | 1`, of fewer than 2^16
     // bytes. Not past the weights: that faults.
@@ -529,13 +561,43 @@ fn copy_weights(a: &mut Asm, group: R, helpers: bool) {
     a.asli(r(11), r(7), 7).end();
     a.asli(r(10), r(11), 16).end();
     a.addi(r(10), r(10), 1).end();
-    a.asli(r(12), DEPTH, 11).end();
+    a.asli(r(12), DEPTH, shift).end();
     a.add(r(12), r(8), r(12)).end();
     a.l2fetch(r(12), D(10)).end();
     a.bind(none);
+    // The constants of the widening: 5, 29 and the sign, in halves; shifts
+    // of 10 and 5.
+    let (c5, c29, sign) = (v(4), v(5), v(6));
+    if int8 {
+        splat(a, c5, 0x0005_0005, r(12));
+        splat(a, c29, 0x001d_001d, r(12));
+        splat(a, sign, 0x8000_8000, r(12));
+        a.tfri(r(12), 10).end();
+        a.tfri(r(13), 5).end();
+    }
     repeat(a, r(7), |a| {
         a.vmem_pi(v(0), r(8), 1).end();
-        a.vmem_st_pi(r(9), 1, v(0)).end();
+        if int8 {
+            let (abs, zeros, shift, mantissa, exponent, top) =
+                (v(7), v(8), v(9), v(10), v(11), v(12));
+            a.vunpack_b(W(2), v(0)).end();
+            for t in [v(2), v(3)] {
+                a.vabs_h(abs, t).end();
+                a.vcl0_h(zeros, abs).end();
+                a.vsub_h(shift, zeros, c5).end();
+                a.vasl_hv(mantissa, abs, shift).end();
+                a.vsub_h(exponent, c29, zeros).end();
+                a.vasl_h(exponent, exponent, r(12)).end();
+                a.vasl_h(top, mantissa, r(13)).end();
+                a.vmin_uh(exponent, exponent, top).end();
+                a.vadd_h(exponent, exponent, mantissa).end();
+                a.vand(t, t, sign).end();
+                a.vor(t, t, exponent).end();
+                a.vmem_st_pi(r(9), 1, t).end();
+            }
+        } else {
+            a.vmem_st_pi(r(9), 1, v(0)).end();
+        }
     });
 }
 

@@ -33,7 +33,8 @@ On a OnePlus 9 (Snapdragon 888), all on the DSP:
 | Hearing it all again, if needed (Whisper tiny.en) | 0.35–0.45 s |
 | From the end of a Russian question of 4–6 s to the first token (Whisper base) | 0.2–2 s |
 | Reading the question, to the first token, if needed (Qwen3 0.6B) | 0.3–0.4 s |
-| Answering | 4.5–6 tokens/s |
+| Answering, Qwen3 0.6B | 4.5–6 tokens/s |
+| Answering, Qwen3 1.7B | about 1 token/s |
 
 The CLI times the first row with `--live`, hearing WAV files as they play.
 
@@ -51,6 +52,7 @@ safetensors files, as on Hugging Face:
 ```sh
 hf download openai/whisper-base config.json tokenizer.json model.safetensors --local-dir whisper-base
 hf download Qwen/Qwen3-0.6B config.json tokenizer.json model.safetensors --local-dir Qwen3-0.6B
+hf download Qwen/Qwen3-1.7B config.json tokenizer.json model-00001-of-00002.safetensors model-00002-of-00002.safetensors --local-dir Qwen3-1.7B
 ```
 
 The app takes the first Whisper of its directory of models among
@@ -73,9 +75,15 @@ Whisper's words were wrong at these rates:
 | small | 34% | (does not fit beside Qwen3) |
 
 The same as Hugging Face's `transformers` within 2 points. Whisper small would
-hear Russian best, but its pools take 2 GB of the DSP's memory, and Qwen3's
-1.5 GB no longer fits. Qwen3 0.6B answers Russian fluently, if with facts
-that are often wrong.
+hear Russian best, but its pools take 2 GB of the DSP's memory.
+
+The app answers with `Qwen3-1.7B` if its directory has it, else with
+`Qwen3-0.6B`. 0.6B answers English, but of Russian questions, misheard or
+not, it repeats about half rather than answering them; 1.7B answers them
+(who wrote "War and Peace", how many planets the Sun has, how to cook
+borscht), a quarter as fast. Its pool of 1.94 GB leaves Whisper's pools no
+room on the DSP in the app, so Whisper hears on the CPU there: for 5 s of
+audio, tiny in 1.8 s and base in 2.7 s. The models load in about 40 s.
 
 For a phone, `--save` writes them again with each weight in the type the
 app takes: Qwen3's matrices in `int8`, with the scales of their rows, and
@@ -118,7 +126,7 @@ that Blade's Vulkan backend draws with.
 cargo run --release --bin app -- <models>
 ```
 
-`<models>` is the directory of `whisper-base` and `Qwen3-0.6B`, `models`
+`<models>` is the directory of `whisper-base` and `Qwen3-0.6B` (or 1.7B), `models`
 by default. A second argument names a WAV file to ask on start, for tests.
 On Linux, `cpal` needs ALSA's headers (`libasound2-dev`).
 
@@ -141,18 +149,19 @@ bash android/build.sh
 adb install -r android/build/assistant.apk
 adb shell am start -n dev.npu.assistant/android.app.NativeActivity   # makes its directory
 D=/sdcard/Android/data/dev.npu.assistant/files
-adb push whisper-base Qwen3-0.6B $D/
+adb push whisper-base Qwen3-0.6B $D/   # or Qwen3-1.7B
 ```
 
 The app asks for the microphone on the first press of the button, and loads
-the models in about 10 s. It reaches the DSP through the vendor's
+the models in about 10 s (40 s with Qwen3 1.7B). It reaches the DSP through the vendor's
 `libcdsprpc.so`, which an app without code may load only if it targets SDK
 30, as this one does; without it, the models run on the CPU, slowly.
 
-For tests, the app asks a WAV file on start:
+For tests, the app asks a WAV file on start; `--es log debug` adds its
+timings and the DSP's pools to the log:
 
 ```sh
-adb shell am start -n dev.npu.assistant/android.app.NativeActivity --es wav $D/question.wav
+adb shell am start -n dev.npu.assistant/android.app.NativeActivity --es wav $D/question.wav --es log debug
 ```
 
 The library's messages go to the system log, under `assistant`.

@@ -648,6 +648,60 @@ impl Asm {
         word |= Self::scatter(v.0 as u32, &[16, 17, 18, 19, 20]);
         self.emit(word)
     }
+    /// `Vd.h = vadd(Vu.h, Vv.h)`
+    pub fn vadd_h(&mut self, d: V, u: V, v: V) -> &mut Self {
+        let mut word = 0x1fa000e0;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
+        word |= Self::scatter(v.0 as u32, &[16, 17, 18, 19, 20]);
+        self.emit(word)
+    }
+    /// `Vd.h = vsub(Vu.h, Vv.h)`
+    pub fn vsub_h(&mut self, d: V, u: V, v: V) -> &mut Self {
+        let mut word = 0x1c4000c0;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
+        word |= Self::scatter(v.0 as u32, &[16, 17, 18, 19, 20]);
+        self.emit(word)
+    }
+    /// `Vd.h = vasl(Vu.h, Rt)`
+    pub fn vasl_h(&mut self, d: V, u: V, t: R) -> &mut Self {
+        let mut word = 0x19800000;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
+        word |= Self::scatter(t.0 as u32, &[16, 17, 18, 19, 20]);
+        self.emit(word)
+    }
+    /// `Vd.h = vasl(Vu.h, Vv.h)`
+    pub fn vasl_hv(&mut self, d: V, u: V, v: V) -> &mut Self {
+        let mut word = 0x1fa000a0;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
+        word |= Self::scatter(v.0 as u32, &[16, 17, 18, 19, 20]);
+        self.emit(word)
+    }
+    /// `Vd.h = vabs(Vu.h)`
+    pub fn vabs_h(&mut self, d: V, u: V) -> &mut Self {
+        let mut word = 0x1e000000;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
+        self.emit(word)
+    }
+    /// `Vd.uh = vcl0(Vu.uh)`
+    pub fn vcl0_h(&mut self, d: V, u: V) -> &mut Self {
+        let mut word = 0x1e0200e0;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
+        self.emit(word)
+    }
+    /// `Vd.uh = vmin(Vu.uh, Vv.uh)`
+    pub fn vmin_uh(&mut self, d: V, u: V, v: V) -> &mut Self {
+        let mut word = 0x1f000040;
+        word |= Self::scatter(d.0 as u32, &[0, 1, 2, 3, 4]);
+        word |= Self::scatter(u.0 as u32, &[8, 9, 10, 11, 12]);
+        word |= Self::scatter(v.0 as u32, &[16, 17, 18, 19, 20]);
+        self.emit(word)
+    }
     /// `Vd.w = vasl(Vu.w, Rt)`
     pub fn vasl_w(&mut self, d: V, u: V, t: R) -> &mut Self {
         let mut word = 0x196000e0;

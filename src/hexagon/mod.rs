@@ -29,7 +29,7 @@ use std::sync::{Mutex, OnceLock, mpsc};
 #[cfg(target_os = "android")]
 use crate::{
     Device, NotSupportedError,
-    ir::{DType, Graph, NodeId},
+    ir::{Graph, NodeId},
     session::Step,
 };
 #[cfg(target_os = "android")]
@@ -330,38 +330,39 @@ impl Backend {
     }
 
     /// Keeps `f32` copies of `bf16` weights that the DSP reads as such.
-    pub(crate) fn set_parameter(&mut self, graph: &Graph, id: NodeId, data: &[u8]) {
+    pub(crate) fn set_parameter(&mut self, _graph: &Graph, id: NodeId, data: &[u8]) {
         for packed in self.plan.packed.iter().filter(|p| p.id == id) {
             let (n, k) = (packed.n, packed.k);
+            if packed.int8 {
+                // The codes, in the places of the tiles, and their scales.
+                let (head, codes) = data.split_at(4 * n);
+                unsafe {
+                    let tiles =
+                        std::slice::from_raw_parts_mut(self.pool.ptr.add(packed.offset), n * k);
+                    matmul_hmx::pack(n, k, |c, i| codes[c * k + i], tiles);
+                    let out = self.pool.ptr.add(packed.scales);
+                    out.copy_from_nonoverlapping(head.as_ptr(), 4 * n);
+                }
+                continue;
+            }
+            // bf16 weights, as f16.
             let mut values = vec![0u16; n * k];
             let mut scales = vec![0f32; n];
-            match graph.node(id).ty.dtype {
-                DType::Q8 => {
-                    let (head, codes) = data.split_at(4 * n);
-                    for (scale, bytes) in scales.iter_mut().zip(head.as_chunks::<4>().0) {
-                        *scale = f32::from_le_bytes(*bytes);
-                    }
-                    let value = |c: usize, i: usize| matmul_hmx::f16(codes[c * k + i] as i8 as f32);
-                    matmul_hmx::pack(n, k, value, &mut values);
-                }
-                _ => {
-                    let w = |i: usize| u16::from_le_bytes([data[2 * i], data[2 * i + 1]]);
-                    // A column's scale brings its largest value to [1, 2).
-                    for (c, scale) in scales.iter_mut().enumerate() {
-                        let largest = (0..k).map(|i| w(c * k + i) & 0x7fff).max().unwrap_or(0);
-                        let exponent = (largest >> 7) as u32;
-                        *scale = if exponent == 0 {
-                            1.0
-                        } else {
-                            f32::from_bits(exponent << 23)
-                        };
-                    }
-                    let value = |c: usize, i: usize| {
-                        matmul_hmx::f16(f32::from_bits((w(c * k + i) as u32) << 16) / scales[c])
-                    };
-                    matmul_hmx::pack(n, k, value, &mut values);
-                }
+            let w = |i: usize| u16::from_le_bytes([data[2 * i], data[2 * i + 1]]);
+            // A column's scale brings its largest value to [1, 2).
+            for (c, scale) in scales.iter_mut().enumerate() {
+                let largest = (0..k).map(|i| w(c * k + i) & 0x7fff).max().unwrap_or(0);
+                let exponent = (largest >> 7) as u32;
+                *scale = if exponent == 0 {
+                    1.0
+                } else {
+                    f32::from_bits(exponent << 23)
+                };
             }
+            let value = |c: usize, i: usize| {
+                matmul_hmx::f16(f32::from_bits((w(c * k + i) as u32) << 16) / scales[c])
+            };
+            matmul_hmx::pack(n, k, value, &mut values);
             unsafe {
                 let out = self.pool.ptr.add(packed.offset) as *mut u16;
                 out.copy_from_nonoverlapping(values.as_ptr(), values.len());

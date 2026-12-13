@@ -17,7 +17,9 @@ pub const FRAMES: usize = 512;
 /// Whisper's, the first of them there: the multilingual hear English and
 /// Russian, base better than tiny.
 pub const WHISPERS: [&str; 3] = ["whisper-base", "whisper-tiny", "whisper-tiny.en"];
-pub const CHAT: &str = "Qwen3-0.6B";
+/// The models that answer, the first found: 1.7B answers Russian
+/// questions where 0.6B repeats them, a quarter as fast.
+pub const CHATS: [&str; 2] = ["Qwen3-1.7B", "Qwen3-0.6B"];
 
 enum Question {
     /// The start of a question still being asked.
@@ -133,12 +135,13 @@ type Update<'a> = &'a dyn Fn(&mut dyn FnMut(&mut State));
 
 fn answer_all(models: &std::path::Path, questions: mpsc::Receiver<Question>, update: Update) {
     let whisper = WHISPERS.iter().map(|w| models.join(w)).find(|w| w.is_dir());
-    let chat = models.join(CHAT);
-    let (Some(whisper), true) = (whisper, chat.is_dir()) else {
+    let chat = CHATS.iter().map(|c| models.join(c)).find(|c| c.is_dir());
+    let (Some(whisper), Some(chat)) = (whisper, chat) else {
         let text = format!(
-            "The models go in {}: {} and {CHAT}",
+            "The models go in {}: {} and {}",
             models.display(),
             WHISPERS.join(" or "),
+            CHATS.join(" or "),
         );
         update(&mut |s| s.status = text.clone());
         return;

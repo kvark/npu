@@ -79,7 +79,7 @@ impl Weights {
     /// The values of tensor `name` as `f32`, passed to `rows` a block of
     /// whole rows at a time, so that large tensors are never all in memory
     /// as `f32`. Returns the shape.
-    fn read_rows(
+    pub fn read_rows(
         &mut self,
         name: &str,
         mut rows: impl FnMut(&[f32]),
@@ -129,6 +129,28 @@ impl Weights {
             rows(&values);
         }
         Ok(tensor.shape.clone())
+    }
+
+    /// Tensor `name`, of `rows` rows of `columns`, as [`npu::quantize_q8`]
+    /// gives it: the scales of all rows, then their integers. Converted a
+    /// block of rows at a time, unless stored so.
+    pub fn read_q8(&mut self, name: &str, rows: usize, columns: usize) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0; rows * 4 + rows * columns];
+        let (scales, integers) = bytes.split_at_mut(rows * 4);
+        if self.tensors.get(name).is_some_and(|t| t.dtype == "I8") {
+            self.raw(&format!("{name}.scales"), scales)?;
+            self.raw(name, integers)?;
+            return Ok(bytes);
+        }
+        let mut row = 0;
+        self.read_rows(name, |values| {
+            let quantized = npu::quantize_q8(values, columns);
+            let count = values.len() / columns;
+            scales[row * 4..][..count * 4].copy_from_slice(&quantized[..count * 4]);
+            integers[row * columns..][..count * columns].copy_from_slice(&quantized[count * 4..]);
+            row += count;
+        })?;
+        Ok(bytes)
     }
 
     /// The bytes of tensor `name` as they are stored, into `bytes`.
@@ -186,26 +208,8 @@ impl Weights {
                         session.set(&name, &values);
                     }
                     DType::Q8 => {
-                        // The scales of all rows, then their integers.
                         let columns = *ty.shape.last().unwrap();
-                        let rows = ty.num_elements() / columns;
-                        let mut bytes = vec![0; rows * 4 + rows * columns];
-                        let (scales, integers) = bytes.split_at_mut(rows * 4);
-                        if self.tensors[&tensor].dtype == "I8" {
-                            self.raw(&format!("{tensor}.scales"), scales)?;
-                            self.raw(&tensor, integers)?;
-                            session.set_bytes(&name, &bytes);
-                            continue;
-                        }
-                        let mut row = 0;
-                        self.read_rows(&tensor, |values| {
-                            let quantized = npu::quantize_q8(values, columns);
-                            let count = values.len() / columns;
-                            scales[row * 4..][..count * 4].copy_from_slice(&quantized[..count * 4]);
-                            integers[row * columns..][..count * columns]
-                                .copy_from_slice(&quantized[count * 4..]);
-                            row += count;
-                        })?;
+                        let bytes = self.read_q8(&tensor, ty.num_elements() / columns, columns)?;
                         session.set_bytes(&name, &bytes);
                     }
                     DType::U32 => return Err(format!("{name}: integer weights")),

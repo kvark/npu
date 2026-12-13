@@ -66,9 +66,12 @@ impl Assistant {
         int8: bool,
         cpu: bool,
     ) -> Result<Self, String> {
+        // The chat's pool first, the largest by far: the DSP maps an app's
+        // pools to fewer places than adb shell's.
+        let chat = qwen::Chat::load(chat, int8, cpu)?;
         Ok(Self {
             whisper: whisper::Whisper::load(whisper, frames, cpu)?,
-            chat: qwen::Chat::load(chat, int8, cpu)?,
+            chat,
             heard: None,
         })
     }
