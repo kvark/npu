@@ -77,13 +77,22 @@ hear Russian best, but its pools take 2 GB of the DSP's memory, and Qwen3's
 1.5 GB no longer fits. Qwen3 0.6B answers Russian fluently, if with facts
 that are often wrong.
 
+For a phone, `--save` writes them again with each weight in the type the
+app takes: Qwen3's matrices in `int8`, with the scales of their rows, and
+Whisper's in `bf16`. Qwen3 then takes 0.6 GB rather than 1.5 GB, and
+Whisper half its room; they load converting nothing, and answer the same:
+
+```sh
+cargo run --release -- --cpu --int8 --save models whisper-base Qwen3-0.6B
+```
+
 ## The command line
 
 On a computer, or on the phone from `adb shell`, the same pipeline answers
 WAV files and typed questions:
 
 ```sh
-cargo run --release -- [--cpu] [--int8] [--hear] [--live] [--frames N] whisper-base Qwen3-0.6B question.wav "Or a typed question?"
+cargo run --release -- [--cpu] [--int8] [--hear] [--live] [--frames N] [--save DIR] whisper-base Qwen3-0.6B question.wav "Or a typed question?"
 ```
 
 `--frames` is how much audio Whisper hears, in 20 ms frames: 1500 (30 s) by
@@ -111,8 +120,14 @@ cargo run --release --bin app -- <models>
 
 `<models>` is the directory of `whisper-base` and `Qwen3-0.6B`, `models`
 by default. A second argument names a WAV file to ask on start, for tests.
-On Linux, `cpal` needs ALSA's headers (`libasound2-dev`). On a Mac the
-crate tries the Neural Engine, which has not run these models yet.
+On Linux, `cpal` needs ALSA's headers (`libasound2-dev`).
+
+On a Mac, both models run on the Neural Engine, all but the embedding
+lookups and Whisper's convolution windows, layer norms, GELU and attention
+over the audio, which the CPU takes. On an M3, a question of 1.7 s is heard
+in 0.5 s, and the answer comes at 28 tokens/s (the CPU: 44), as one session
+of 16 rows reads the prompt and answers. The first question compiles the
+programs, in about 20 s; the system keeps them for later runs.
 
 ### On Android
 
@@ -146,16 +161,26 @@ The library's messages go to the system log, under `assistant`.
 
 The `app` binary, in a bundle with [`Info.plist`](ios/Info.plist), which
 asks for the microphone and shows the app's documents in the Files app,
-where the two model directories go. The crate tries the Neural Engine there,
-as on a Mac; neither has run these models yet. On a Mac with Xcode, for a
-device of a team of yours:
+where the two model directories go. [`build.sh`](ios/build.sh) builds it,
+has Xcode sign it with automatic provisioning, as `dev.npu.assistant` of
+the team of your development certificate, and installs it on the connected
+device. `MODELS` names a directory to copy into its documents, best the
+one `--save` writes:
 
 ```sh
-cargo build --release --target aarch64-apple-ios --bin app
-mkdir -p Assistant.app
-cp target/aarch64-apple-ios/release/app ios/Info.plist Assistant.app/
-codesign -s "Apple Development" Assistant.app   # with a provisioning profile as Assistant.app/embedded.mobileprovision
-xcrun devicectl device install app --device <device> Assistant.app
+MODELS=models bash ios/build.sh
+xcrun devicectl device process launch --device <device> --console dev.npu.assistant questions/q.wav   # a WAV file in the documents, for tests
 ```
 
-This path is untested: the code builds for iOS, but no iPhone has run it.
+A new bundle identifier needs an Apple ID signed in to Xcode (Settings >
+Accounts); `BUNDLE_ID` picks another. Messages go to the console.
+
+On an iPhone SE (3rd generation, A15), both models run on the Neural
+Engine: the app is ready in 8 s, a question of 1.4 s is heard in 1.0 s, and
+the answer comes at 15 to 19 tokens/s. The first start compiles the programs, in a
+few minutes, and needs room on the phone besides the 0.7 GB of the saved
+checkpoints: the system keeps the compiled programs, about as large as their
+1.4 GB of `fp16` weights, and each program's weights stay in the app's
+temporary directory only while it compiles. The system finds the programs
+again after the app is updated. In memory, the models take 1.2 GB at most on
+a Mac, under the 2.2 GB an app may use on that iPhone.

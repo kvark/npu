@@ -71,6 +71,16 @@ impl Assistant {
         })
     }
 
+    /// Writes the models of `whisper` and `chat` into directories of their
+    /// names in `dir`, each weight in the type its session takes: a
+    /// checkpoint of `int8` matrices takes half the room of `bf16`'s, and
+    /// loads converting nothing.
+    pub fn save(&self, whisper: &Path, chat: &Path, dir: &Path) -> Result<(), String> {
+        let named = |path: &Path| dir.join(path.file_name().unwrap_or_default());
+        self.whisper.save(whisper, &named(whisper))?;
+        self.chat.save(chat, &named(chat))
+    }
+
     /// The text of `audio`, or none where it is too quiet: Whisper hears
     /// words in silence ("you").
     fn hear(&mut self, audio: &[f32]) -> String {

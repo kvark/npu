@@ -224,6 +224,16 @@ impl Chat {
         Ok(chat)
     }
 
+    /// Writes the model of `from` into `to`, its weights in the types its
+    /// sessions take; see [`crate::weights::convert`].
+    pub fn save(&self, from: &Path, to: &Path) -> Result<(), String> {
+        let sessions: Vec<&Session> = [Some(&self.prompt), self.answering.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        crate::weights::convert(from, to, &sessions, &[])
+    }
+
     /// The tokens of the prompt of `question`, with room in the caches for
     /// an answer of `max` tokens and the rows past it of a run.
     fn prompt(&self, question: &str, max: usize) -> Vec<u32> {

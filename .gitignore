@@ -2,3 +2,4 @@
 Cargo.lock
 /apps/assistant/target
 /apps/assistant/android/build
+/apps/assistant/ios/build

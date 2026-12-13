@@ -245,6 +245,9 @@ pub struct Whisper {
 /// a neighbour's language, as Russian for Ukrainian or Bulgarian.
 pub const LANGUAGES: [&str; 2] = ["<|en|>", "<|ru|>"];
 
+/// The encoder's positions, which the host adds.
+const POSITIONS: &str = "model.encoder.embed_positions.weight";
+
 /// The encoder and the decoder for audio of up to `frames`.
 struct Size {
     frames: usize,
@@ -267,7 +270,7 @@ impl Whisper {
         let config = Config::load(&dir.join("config.json"))?;
         let tokenizer = Tokenizer::load(&dir.join("tokenizer.json"))?;
         let mut weights = Weights::open(dir)?;
-        let (positions, _) = weights.read("model.encoder.embed_positions.weight")?;
+        let (positions, _) = weights.read(POSITIONS)?;
         let mut sizes = Vec::new();
         for frames in [SHORT.min(frames), frames] {
             if sizes.last().is_some_and(|s: &Size| s.frames == frames) {
@@ -303,6 +306,15 @@ impl Whisper {
             languages,
             language: String::new(),
         })
+    }
+
+    /// Writes the model of `from` into `to`, its weights in the types its
+    /// sessions take; see [`crate::weights::convert`].
+    pub fn save(&self, from: &Path, to: &Path) -> Result<(), String> {
+        let sessions: Vec<&Session> = (self.sizes.iter())
+            .flat_map(|s| [&s.encoder, &s.decoder])
+            .collect();
+        crate::weights::convert(from, to, &sessions, &[POSITIONS])
     }
 
     /// Seconds of audio it hears at most.
