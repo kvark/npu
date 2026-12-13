@@ -80,13 +80,123 @@ pub struct Session {
     pool: Pool,
     base: *mut u8,
     plan: Vec<Step>,
-    /// Threads kept awake through each step, for the host's work after it.
-    awake: Vec<usize>,
+    /// Steps before each in the plan that it must follow.
+    waits: Vec<Vec<usize>>,
+    /// Threads that each step of the CPU takes.
+    widths: Vec<usize>,
     /// Inputs, parameters and states by name.
     names: HashMap<String, NodeId>,
     /// Parameters without space in the pool, which only the NPU reads, from
     /// copies of its own.
     unstored: Vec<NodeId>,
+}
+
+/// Bytes of the pool: offset and size.
+type Range = (usize, usize);
+
+/// Ranges in order, with those that touch merged.
+fn merged(mut ranges: Vec<Range>) -> Vec<Range> {
+    ranges.retain(|r| r.1 > 0);
+    ranges.sort_unstable();
+    let mut out: Vec<Range> = Vec::with_capacity(ranges.len());
+    for (offset, size) in ranges {
+        match out.last_mut() {
+            Some(last) if offset <= last.0 + last.1 => last.1 = last.1.max(offset + size - last.0),
+            _ => out.push((offset, size)),
+        }
+    }
+    out
+}
+
+/// Whether ranges in order share a byte.
+fn meet(a: &[Range], b: &[Range]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].0 + a[i].1 <= b[j].0 {
+            i += 1;
+        } else if b[j].0 + b[j].1 <= a[i].0 {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// For each step, those before it that it must follow: that write what it
+/// reads or writes, or read what it writes. A segment of the NPU takes the
+/// nodes from where it is in the plan to the next step of the CPU; plans
+/// where a segment comes back, or a step takes what a later one computes,
+/// run in order.
+fn waits(graph: &Graph, offsets: &[usize], plan: &[Step]) -> Vec<Vec<usize>> {
+    let in_order = || (0..plan.len()).map(|i| (i > 0).then(|| i - 1).into_iter().collect());
+    let mut nodes = vec![Vec::new(); plan.len()];
+    let mut next = 0;
+    for id in (0..graph.nodes().len() as NodeId).filter(|&id| graph.node(id).op.computes()) {
+        let starts = match plan.get(next) {
+            Some(&Step::Cpu(cpu)) => cpu == id,
+            Some(&Step::Npu(_)) => true,
+            None => false,
+        };
+        if starts {
+            next += 1;
+        }
+        match next.checked_sub(1) {
+            Some(step) if starts || matches!(plan[step], Step::Npu(_)) => nodes[step].push(id),
+            _ => return in_order().collect(),
+        }
+    }
+    let mut segments: Vec<usize> = (plan.iter())
+        .filter_map(|step| match *step {
+            Step::Npu(index) => Some(index),
+            Step::Cpu(_) => None,
+        })
+        .collect();
+    let count = segments.len();
+    segments.sort_unstable();
+    segments.dedup();
+    // Each step takes what it computes or what steps before it did.
+    let mut owner = vec![0; graph.nodes().len()];
+    for (step, ids) in nodes.iter().enumerate() {
+        ids.iter().for_each(|&id| owner[id as usize] = step);
+    }
+    let follows = nodes.iter().enumerate().all(|(step, ids)| {
+        let inputs = ids.iter().flat_map(|&id| &graph.node(id).inputs);
+        inputs
+            .filter(|&&i| graph.node(i).op.computes())
+            .all(|&i| owner[i as usize] <= step)
+    });
+    if next < plan.len() || segments.len() < count || !follows {
+        return in_order().collect();
+    }
+    // Parameters are only read, and some have no storage.
+    let storage = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
+    let read_only = |id: NodeId| matches!(graph.node(id).op, Op::Parameter { .. });
+    let writes: Vec<Vec<Range>> = (nodes.iter())
+        .map(|ids| merged(ids.iter().map(|&id| storage(id)).collect()))
+        .collect();
+    let reads: Vec<Vec<Range>> = (nodes.iter())
+        .map(|ids| {
+            let inputs = ids.iter().flat_map(|&id| &graph.node(id).inputs);
+            merged(
+                inputs
+                    .filter(|&&i| !read_only(i))
+                    .map(|&i| storage(i))
+                    .collect(),
+            )
+        })
+        .collect();
+    (0..plan.len())
+        .map(|j| {
+            (0..j)
+                .filter(|&i| {
+                    meet(&writes[i], &reads[j])
+                        || meet(&writes[i], &writes[j])
+                        || meet(&reads[i], &writes[j])
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Offsets of the values of `graph` in a pool, and its size, leaving out
@@ -135,14 +245,13 @@ impl Session {
             }
         }
         let mut session = Self::with_pool(graph, names, desc);
-        // Through a segment, the threads that the host takes before the next.
-        let mut width = 1;
-        for (i, step) in session.plan.iter().enumerate().rev() {
-            match *step {
-                Step::Cpu(id) => width = width.max(cpu::width(&session.graph, id)),
-                Step::Npu(_) => session.awake[i] = std::mem::replace(&mut width, 1),
-            }
-        }
+        session.waits = waits(&session.graph, &session.offsets, &session.plan);
+        session.widths = (session.plan.iter())
+            .map(|step| match *step {
+                Step::Cpu(id) => cpu::width(&session.graph, id),
+                Step::Npu(_) => 1,
+            })
+            .collect();
         for id in 0..session.graph.nodes().len() as NodeId {
             if let Op::Constant { ref data } = session.graph.node(id).op {
                 let data = data.clone();
@@ -167,8 +276,9 @@ impl Session {
                     offsets,
                     pool: Pool::Npu(Box::new(backend)),
                     base,
-                    awake: vec![1; plan.len()],
                     plan,
+                    waits: Vec::new(),
+                    widths: Vec::new(),
                     names,
                     unstored,
                 };
@@ -187,8 +297,9 @@ impl Session {
             offsets,
             pool: Pool::Host { _memory: host },
             base,
-            awake: vec![1; plan.len()],
             plan,
+            waits: Vec::new(),
+            widths: Vec::new(),
             names,
             unstored: Vec::new(),
         }
@@ -338,35 +449,73 @@ impl Session {
         unsafe { std::slice::from_raw_parts(data, ty.num_elements()) }
     }
 
+    /// Runs the plan: the CPU takes each of its steps once what it takes is
+    /// done, the first in the plan first, while the NPU runs the first
+    /// segment that can.
     pub fn run(&mut self) {
         let tensor = |id: NodeId| cpu::Tensor {
             data: unsafe { self.base.add(self.offsets[id as usize]) },
             ty: &self.graph.node(id).ty,
         };
+        let (mut done, mut first) = (vec![false; self.plan.len()], 0);
+        let mut running: Option<usize> = None;
         let mut inputs = Vec::new();
-        for (step, &awake) in self.plan.iter().zip(&self.awake) {
-            match *step {
-                Step::Cpu(id) => {
-                    let node = self.graph.node(id);
-                    inputs.clear();
-                    inputs.extend(node.inputs.iter().map(|&input| tensor(input)));
-                    // Distinct nodes have distinct storage unless they alias.
-                    unsafe { cpu::execute(node, &inputs, tensor(id)) };
-                }
-                #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
-                Step::Npu(segment) => match self.pool {
-                    Pool::Npu(ref mut backend) => cpu::awake(awake, || {
-                        backend.run_segment(segment, &self.graph, &self.offsets)
-                    }),
-                    Pool::Host { .. } => unreachable!(),
-                },
-                #[cfg(not(any(
-                    target_os = "linux",
-                    target_vendor = "apple",
-                    target_os = "android"
-                )))]
-                Step::Npu(_) => unreachable!("{awake}"),
+        loop {
+            while done.get(first) == Some(&true) {
+                first += 1;
             }
+            // A segment done goes, for the next to start.
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+            if let Some(i) = running
+                && let Pool::Npu(ref mut backend) = self.pool
+                && backend.segment_done()
+            {
+                backend.finish_segment();
+                (done[i], running) = (true, None);
+            }
+            let ready = |i: usize| !done[i] && self.waits[i].iter().all(|&w| done[w]);
+            let next = |npu: bool| {
+                (first..self.plan.len())
+                    .find(|&i| matches!(self.plan[i], Step::Npu(_)) == npu && ready(i))
+            };
+            let (start, cpu) = (running.map_or_else(|| next(true), |_| None), next(false));
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+            if let Some(i) = start
+                && let Pool::Npu(ref mut backend) = self.pool
+            {
+                let Step::Npu(segment) = self.plan[i] else {
+                    unreachable!()
+                };
+                backend.start_segment(segment, &self.graph, &self.offsets);
+                running = Some(i);
+            }
+            let _ = start;
+            if let Some(i) = cpu {
+                let Step::Cpu(id) = self.plan[i] else {
+                    unreachable!()
+                };
+                let node = self.graph.node(id);
+                inputs.clear();
+                inputs.extend(node.inputs.iter().map(|&input| tensor(input)));
+                // Distinct nodes have distinct storage unless they alias.
+                unsafe { cpu::execute(node, &inputs, tensor(id)) };
+                done[i] = true;
+                continue;
+            }
+            let Some(i) = running.take() else {
+                break;
+            };
+            // Threads stay awake for the host's work after.
+            let width = (first..self.plan.len())
+                .find(|&j| !done[j] && j != i)
+                .map_or(1, |j| self.widths[j]);
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+            if let Pool::Npu(ref mut backend) = self.pool {
+                cpu::awake(width, || backend.finish_segment());
+            }
+            let _ = width;
+            done[i] = true;
         }
+        assert!(done.iter().all(|&d| d), "Steps wait for each other");
     }
 }

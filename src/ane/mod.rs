@@ -670,6 +670,18 @@ impl Backend {
         );
     }
 
+    /// Runs a segment of the plan whole: the host waits for it.
+    pub(crate) fn start_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
+        self.run_segment(index, graph, offsets);
+    }
+
+    /// Nothing runs past [`Self::start_segment`].
+    pub(crate) fn finish_segment(&mut self) {}
+
+    pub(crate) fn segment_done(&self) -> bool {
+        true
+    }
+
     /// Runs a segment of the plan, at the positions the pool holds.
     pub(crate) fn run_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
         if self.compiled.is_empty() {
