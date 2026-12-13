@@ -587,7 +587,8 @@ impl Graph {
         self.add_node(op, inputs, TensorType::f32(&shape))
     }
 
-    /// `len` entries of `x` along `axis`, from `start`.
+    /// `len` entries of `x` along `axis`, from `start`: `x` itself if
+    /// that is all of them.
     #[track_caller]
     pub fn slice(&mut self, x: NodeId, axis: usize, start: usize, len: usize) -> NodeId {
         let mut shape = self.shape(x).to_vec();
@@ -596,6 +597,9 @@ impl Graph {
             "slice past the end of {shape:?}"
         );
         assert_eq!(self.ty(x).dtype, DType::F32, "slice of f32 only");
+        if len == shape[axis] {
+            return x;
+        }
         shape[axis] = len;
         let op = Op::Slice { axis, start };
         self.add_node(op, &[x], TensorType::f32(&shape))
