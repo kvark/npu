@@ -348,10 +348,10 @@ fn takes_rope(graph: &Graph, id: NodeId) -> Result<(), String> {
     require(fits, || format!("{heads} heads of {dim}, too many"))
 }
 
-/// Vectors of 16 scores of a head over `length` rows: past those of the
-/// chunks of 4 rows, which the cores take two at a time.
+/// Vectors of 16 scores of a head over `length` rows: an even number, which
+/// the cores take two at a time.
 fn attention_vectors(length: usize) -> usize {
-    length.next_multiple_of(8).div_ceil(16)
+    length.next_multiple_of(32) / 16
 }
 
 /// Whether the NPU takes attention, of one token, given the rows of `k` and

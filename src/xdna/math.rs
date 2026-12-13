@@ -68,7 +68,6 @@ pub struct Chain {
 const L0: Left = Left([X(0), X(1), X(2)]);
 const L1: Left = Left([X(5), X(6), X(7)]);
 const R0: Right = Right([X(3), X(4)]);
-const K0: Right = Right([X(5), X(6)]);
 const SPLIT: [Reg; 2] = [Bm(16), Bm(17)];
 /// The registers of one value at a time.
 const CHAIN: Chain = Chain {
@@ -222,11 +221,6 @@ pub fn load_x(a: &mut Assembler, e: Env, d: Reg, offset: i32) {
 fn load_right(a: &mut Assembler, e: Env, Right([b1, b3]): Right, offset: i32) {
     load_x(a, e, b1, offset);
     load_x(a, e, b3, offset + 64);
-}
-
-/// `d = exp(±x)`, for `x` clamped to `±80`.
-pub fn exp(a: &mut Assembler, e: Env, d: Reg, x: Reg, negate: bool) {
-    exps(a, e, &[(CHAIN, d, x)], negate, K0, Bm(13));
 }
 
 /// `d = exp(±x)` for each `(chain, d, x)`, with the parts `k` and the
