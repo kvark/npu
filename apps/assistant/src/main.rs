@@ -1,7 +1,11 @@
 //! Asks the assistant the question of a WAV file, or one typed.
 //!
-//! Usage: assistant [--cpu] [--int8] [--hear] [--live] [--frames N] <whisper-dir>
-//!        <chat-dir> <question.wav | "typed question">...
+//! Usage: assistant [--cpu] [--int8] [--hear] [--live] [--frames N]
+//!        [--save DIR] <whisper-dir> <chat-dir> <question.wav | "typed question">...
+//!
+//! With `--save`, it writes the models into `DIR`, each weight in the type
+//! its session takes, as the app on a phone would rather load them: with
+//! `--int8`, the chat model's matrices take half the room.
 //!
 //! With `--hear`, it only hears WAV files, printing each file's name, its
 //! language and its text, a line each.
@@ -26,17 +30,18 @@ fn main() {
     assistant::log_to_stderr(level.unwrap_or(log::LevelFilter::Warn));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let frames = (args.iter().position(|a| a == "--frames"))
-        .map_or(1500, |i| args[i + 1].parse().expect("--frames"));
+    let value = |name: &str| (args.iter().position(|a| a == name)).map(|i| &args[i + 1]);
+    let frames = value("--frames").map_or(1500, |f| f.parse().expect("--frames"));
+    let valued = |i: usize| i > 0 && ["--frames", "--save"].contains(&args[i - 1].as_str());
     // Arguments, each with whether --live came before it.
     let rest: Vec<(&String, bool)> = (args.iter().enumerate())
-        .filter(|&(i, a)| !a.starts_with("--") && (i == 0 || args[i - 1] != "--frames"))
+        .filter(|&(i, a)| !a.starts_with("--") && !valued(i))
         .map(|(i, a)| (a, args[..i].iter().any(|a| a == "--live")))
         .collect();
     let [(whisper, _), (chat, _), questions @ ..] = &rest[..] else {
         eprintln!(
-            "Usage: assistant [--cpu] [--int8] [--hear] [--live] [--frames N] <whisper-dir> \
-             <chat-dir> <question.wav | \"typed question\">..."
+            "Usage: assistant [--cpu] [--int8] [--hear] [--live] [--frames N] [--save DIR] \
+             <whisper-dir> <chat-dir> <question.wav | \"typed question\">..."
         );
         std::process::exit(2);
     };
@@ -57,6 +62,13 @@ fn main() {
         start.elapsed(),
         assistant.on_npu()
     );
+    if let Some(dir) = value("--save") {
+        let saved = assistant.save(Path::new(whisper), Path::new(chat), Path::new(dir));
+        saved.unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1)
+        });
+    }
     let print = |text: &str| {
         print!("{text}");
         std::io::stdout().flush().unwrap();

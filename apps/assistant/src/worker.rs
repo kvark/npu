@@ -57,8 +57,16 @@ impl Worker {
         let (questions, receiver) = mpsc::channel();
         let shared = state.clone();
         std::thread::spawn(move || {
+            // Changes of the status go to the log too, for where the
+            // screen is out of sight.
             let update = |f: &mut dyn FnMut(&mut State)| {
-                f(&mut shared.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let status = state.status.clone();
+                f(&mut state);
+                if state.status != status {
+                    log::info!("{}", state.status);
+                }
+                drop(state);
                 changed();
             };
             let run = catch_unwind(AssertUnwindSafe(|| answer_all(&models, receiver, &update)));
@@ -190,6 +198,7 @@ fn answer_all(models: &std::path::Path, questions: mpsc::Receiver<Question>, upd
         };
         let rate = times.answer_tokens as f32 / times.answering.max(1e-3);
         update(&mut |s| {
+            log::info!("Q: {}\nA: {}", s.question, s.answer.trim());
             s.busy = false;
             s.status = if times.answer_tokens == 0 && s.question.is_empty() {
                 "Heard nothing: hold the button while you speak".into()

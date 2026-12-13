@@ -1,7 +1,7 @@
 //! The app on a computer or an iPhone: the models are in the directory the
 //! first argument names, `models` by default; on iOS, in the app's
-//! documents, where the Files app puts them. A second argument names a WAV
-//! file to ask, for tests.
+//! documents, where the Files app puts them. The next argument names a WAV
+//! file to ask, for tests; on iOS, relative to the documents.
 
 fn main() {
     assistant::log_to_stderr(log::LevelFilter::Info);
@@ -13,7 +13,10 @@ fn main() {
     };
     let mut platform = assistant::app::Platform::desktop(models);
     // For tests: a WAV file to ask.
-    platform.question = args.next().map(Into::into);
+    platform.question = args.next().map(|path| match cfg!(target_os = "ios") {
+        true => platform.models.join(path),
+        false => path.into(),
+    });
     if cfg!(target_os = "ios") {
         // The status bar and the home indicator.
         platform.insets = Box::new(|_| (48.0, 24.0));
