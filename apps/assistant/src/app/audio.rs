@@ -75,6 +75,12 @@ impl Recording {
         self.samples.lock().unwrap().len() as f32 / self.rate as f32
     }
 
+    /// What it heard so far, at 16 kHz.
+    pub fn heard(&self) -> Vec<f32> {
+        let samples = self.samples.lock().unwrap().clone();
+        crate::wav::resample(&samples, self.rate)
+    }
+
     /// Stops, with what it heard at 16 kHz.
     pub fn stop(self) -> Vec<f32> {
         let samples = std::mem::take(&mut *self.samples.lock().unwrap());

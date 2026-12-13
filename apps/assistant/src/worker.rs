@@ -18,6 +18,8 @@ pub const WHISPER: &str = "whisper-tiny.en";
 pub const CHAT: &str = "Qwen3-0.6B";
 
 enum Question {
+    /// The start of a question still being asked.
+    Start(Vec<f32>),
     Audio(Vec<f32>),
     Text(String),
 }
@@ -32,6 +34,12 @@ pub struct State {
     pub ready: bool,
     /// A question is being answered.
     pub busy: bool,
+    /// The start of a question is being heard.
+    pub hearing: bool,
+    /// Whether it hears questions as they are asked: where the NPU runs
+    /// the models. On the CPU, hearing takes longer than speaking, and what
+    /// it heard is stale by the end.
+    pub live: bool,
 }
 
 pub struct Worker {
@@ -60,6 +68,7 @@ impl Worker {
                     s.status = format!("Failed: {message}");
                     s.ready = false;
                     s.busy = false;
+                    s.hearing = false;
                 });
             }
         });
@@ -74,6 +83,20 @@ impl Worker {
     /// loading or busy.
     pub fn ask(&self, audio: Vec<f32>) -> bool {
         self.send(Question::Audio(audio), String::new())
+    }
+
+    /// Hears `audio`, the start of a question still being asked, showing
+    /// its text and reading it ahead of the answer, unless the models are
+    /// loading, busy, or hearing the start already.
+    pub fn listen(&self, audio: Vec<f32>) -> bool {
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.ready || s.busy || s.hearing || !s.live {
+                return false;
+            }
+            s.hearing = true;
+        }
+        self.questions.send(Question::Start(audio)).is_ok()
     }
 
     /// Asks a typed question, unless the models are loading or busy.
@@ -126,10 +149,25 @@ fn answer_all(models: &std::path::Path, questions: mpsc::Receiver<Question>, upd
     update(&mut |s| {
         s.status = format!("Ready: on {device}, loaded in {seconds:.0} s");
         s.ready = true;
+        s.live = assistant.on_npu();
     });
     for question in questions {
         let mut answer = |piece: &str| update(&mut |s| s.answer.push_str(piece));
         let times = match question {
+            Question::Start(audio) => {
+                let text = assistant.listen(&audio);
+                let seconds = audio.len() as f32 / crate::wav::RATE as f32;
+                log::debug!("Heard so far, of {seconds:.1} s: {text:?}");
+                update(&mut |s| {
+                    s.hearing = false;
+                    if !text.is_empty() {
+                        s.status = "Listening…".into();
+                        s.answer.clear();
+                        s.question = text.clone();
+                    }
+                });
+                continue;
+            }
             Question::Audio(audio) => {
                 update(&mut |s| s.status = "Listening…".into());
                 let mut heard = |text: &str| {
