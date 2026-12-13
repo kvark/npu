@@ -479,11 +479,10 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
             // split between halves: three at a time fit the four runs an
             // operation writes. Rows of several tokens go one product at a
             // time, and stream in with the weights of a norm or a residual:
-            // not both. GEMMs take no norm, and three products, as tokens
-            // alone do.
+            // not both. GEMMs take three products, as tokens alone do.
             let gemm = gemm(tokens, w.ty.shape[1]);
             let together = if single || gemm { 3 } else { 1 };
-            if gemm || !single && matches!(end, Some(End::Residual { .. })) {
+            if !gemm && !single && matches!(end, Some(End::Residual { .. })) {
                 norm = None;
             }
             let ends = match end {
@@ -883,7 +882,9 @@ impl Lowerer {
             !graph.outputs().contains(&id)
                 && users[id as usize].iter().all(|u| products.contains(u))
         };
-        let inputs: Vec<NodeId> = gemms.iter().map(|&l| input(l)).collect();
+        // Those of norms that GEMMs take stream as they are.
+        let normed = gemms.iter().filter(|l| l.norm.is_none());
+        let inputs: Vec<NodeId> = normed.map(|&l| input(l)).collect();
         for x in inputs {
             if self.halves.contains_key(&x) {
                 continue;
@@ -1131,6 +1132,9 @@ impl Context<'_> {
                     None => (unit, (units > 1).then_some((blocks * block / 4, unit / 4))),
                 };
                 let mut inputs = Vec::new();
+                if let Some((weight, _)) = norm {
+                    inputs.push(input(ARG_POOL, self.offset(weight), columns * 2));
+                }
                 if let Some(residual) = residual {
                     let offset = self.offset(residual) + (first_token * total + start) * 4;
                     inputs.push(Input {
@@ -1140,7 +1144,7 @@ impl Context<'_> {
                 }
                 let x_row = core::CHUNK * x_size;
                 let step = (scales + units * blocks) * core::CHUNK_BYTES;
-                let x = x_half.unwrap_or(self.offset(x)) + first_token * columns * x_size;
+                let x = x_half.unwrap_or(self.offset(source)) + first_token * columns * x_size;
                 inputs.extend([
                     Input {
                         rows: Some((x_row, columns * x_size, count)),
@@ -1152,24 +1156,22 @@ impl Context<'_> {
                         ..input(ARG_WEIGHTS, share.weights.0, step)
                     },
                 ]);
-                let command = vec![
+                let mut command = vec![
                     command::GEMM,
                     steps as u32,
                     quads as u32,
                     core::chunks(padded * x_row) as u32,
                     (units * blocks) as u32,
-                    (units * blocks * quads) as u32,
+                    token as u32,
                     blocks as u32,
                     units as u32,
                     self.lowerer.routines[routine as usize],
                     scales as u32,
                     residual.map_or(0, |_| core::chunks(padded * row)) as u32,
                     core::local(address),
-                    residual.is_some() as u32,
-                    block as u32,
-                    token as u32,
-                    flags,
                 ];
+                command.extend(norm.map_or([0; 3], |(_, words)| words));
+                command.push(flags);
                 let end = start + units * core::BLOCK;
                 let outputs = (results.iter())
                     .filter_map(|&(row, rows, node)| {

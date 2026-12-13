@@ -70,6 +70,8 @@ pub const GEMM_TOKENS: usize = (memory::SCALES - memory::PARTS) as usize / (4 * 
 /// Most tokens of a core in a GEMM with its partner: the halves of a step
 /// of `x` in `f32` fit the ring together, for both to take theirs at once.
 pub const PAIRED_TOKENS: usize = RING as usize / 2 / (4 * CHUNK);
+// The squares of each token of a GEMM with a norm, 16 lanes each.
+const _: () = assert!(PAIRED_TOKENS * 64 <= (memory::W[0] - memory::TILES) as usize);
 /// Tokens of a GEMM go this many at a time, the last maybe in part.
 pub const GEMM_GROUP: usize = 16;
 /// Most `f32` values of an input buffer.
@@ -150,17 +152,17 @@ pub mod command {
     /// Products of tokens of `x`, a multiple of 8, with blocks of 16 rows
     /// of `W` in `bf16`, in units through a routine as for [`MATRIX`].
     /// Words: steps of [`CHUNK`](super::CHUNK) columns, tokens / 4, chunks
-    /// of `x` a step, blocks, blocks times tokens / 4, blocks per unit,
-    /// units, the routine, chunks of scales a step for `int8` rows or 0,
-    /// chunks of the residual, the address of the output, whether `A` is
-    /// the residual's row, bytes of the products of a block, bytes from a
-    /// token of the output to the next, and for programs that round `x` to
-    /// `bf16`, [`gemm`](super::gemm) flags. See
-    /// [`gemm_output`](super::gemm_output).
+    /// of `x` a step, blocks, bytes from a token of the output to the next,
+    /// blocks per unit, units, the routine, chunks of scales a step for
+    /// `int8` rows or 0, chunks of the residual, which is then `A`, the
+    /// address of the output, the settings of an RMS norm of `x` or zeros,
+    /// as for `RMS_NORM`, and for programs that round `x` to `bf16`,
+    /// [`gemm`](super::gemm) flags. See [`gemm_output`](super::gemm_output).
     ///
-    /// The residual streams first, into the output. Then every step: the
-    /// step's columns of `x`, a row of each token after the other, the
-    /// scales, and a chunk of each block, as for `MATRIX`.
+    /// The weights of the norm stream first, then the residual, into the
+    /// output. Then every step: the step's columns of `x`, a row of each
+    /// token after the other, the scales, and a chunk of each block, as for
+    /// `MATRIX`. Products of the norm's tokens go by `1 / rms` of each.
     ///
     /// A core and its partner take the same command, and as many tokens
     /// each: the core the first, the partner the next. The residual and
@@ -193,6 +195,11 @@ pub fn own_command(index: usize) -> u32 {
     local(memory::COMMANDS) + (index * COMMAND_WORDS * 4) as u32
 }
 
+/// Chunks of the weights of a norm of `x` in a GEMM of `steps`.
+pub fn gemm_norm_chunks(steps: usize) -> usize {
+    chunks(steps * CHUNK * 2)
+}
+
 /// Bytes of input a command streams: the streams of its task must add up to
 /// them, or the core waits forever, or leaves some for the next command.
 pub fn input_bytes(command: &[u32]) -> usize {
@@ -208,7 +215,14 @@ pub fn input_bytes(command: &[u32]) -> usize {
         command::ROPE => word(4),
         command::ATTENTION => 2 * word(attention::CHUNKS as usize),
         command::LOAD => word(1),
-        command::GEMM => 2 * word(10) + word(1) * (2 * word(3) + word(9) + word(4)),
+        command::GEMM => {
+            let norm = if word(12) != 0 {
+                gemm_norm_chunks(word(1))
+            } else {
+                0
+            };
+            norm + 2 * word(10) + word(1) * (2 * word(3) + word(9) + word(4))
+        }
         other => panic!("No command {other}"),
     };
     chunks * CHUNK_BYTES
@@ -881,23 +895,7 @@ fn normalize(a: &mut Coder) {
         load(a, x, first);
         math::square(a, ENV, sum, Some(sum), x);
     });
-    math::sum_lanes(a, ENV, t, sum, scalar);
-    // h = (mean(x^2) + eps) / 2, then 1 / sqrt(2 h).
-    let [b1, b3] = right.0;
-    a.emit(lda(scalar, settings, 0));
-    a.emit(lshl(odd, scalar, SHIFT_HALF));
-    a.emit(vbcst16(b1, scalar));
-    a.emit(vbcst16(b3, odd));
-    a.emit(vmov(high(b1), low(b3)));
-    a.emit(lda(scalar, settings, 4));
-    a.emit(vbcst16(b3, scalar));
-    a.emit(vmov(high(b3), low(b1)));
-    a.emit(lda(scalar, settings, 8));
-    a.emit(vbcst32(X(10), scalar));
-    a.emit(vmov_x(u, X(10)));
-    math::split_left(a, ENV, t, left);
-    math::product(a, ENV, sum, Some(u), left, right);
-    math::reciprocal_sqrt(a, ENV, t, sum, [scalar, odd]);
+    reciprocal_rms(a, t, sum, settings, [scalar, odd]);
     math::split_right(a, ENV, t, right);
     // x / sqrt(..) * w, 16 weights at a time.
     let (pair, single) = (X(8), X(9));
@@ -917,6 +915,32 @@ fn normalize(a: &mut Coder) {
         math::scale(a, ENV, sum, u, pair, single);
         store(a, sum, y);
     });
+}
+
+/// `d = 1 / sqrt(mean + eps)` in every lane, for the mean of the squares
+/// that the lanes of `sum` add up to, by the settings of a norm that
+/// `settings` points to. It takes `sum`, `X(0)` to `X(4)`, `Bm(3)` and the
+/// scratch of [`math`].
+fn reciprocal_rms(a: &mut Coder, d: Reg, sum: Reg, settings: Reg, [scalar, odd]: [Reg; 2]) {
+    let (left, right) = (Left([X(0), X(1), X(2)]), Right([X(3), X(4)]));
+    let u = Bm(3);
+    math::sum_lanes(a, ENV, d, sum, scalar);
+    // h = (mean(x^2) + eps) / 2, then 1 / sqrt(2 h).
+    let [b1, b3] = right.0;
+    a.emit(lda(scalar, settings, 0));
+    a.emit(lshl(odd, scalar, SHIFT_HALF));
+    a.emit(vbcst16(b1, scalar));
+    a.emit(vbcst16(b3, odd));
+    a.emit(vmov(high(b1), low(b3)));
+    a.emit(lda(scalar, settings, 4));
+    a.emit(vbcst16(b3, scalar));
+    a.emit(vmov(high(b3), low(b1)));
+    a.emit(lda(scalar, settings, 8));
+    a.emit(vbcst32(X(10), scalar));
+    a.emit(vmov_x(u, X(10)));
+    math::split_left(a, ENV, d, left);
+    math::product(a, ENV, sum, Some(u), left, right);
+    math::reciprocal_sqrt(a, ENV, d, sum, [scalar, odd]);
 }
 
 /// See [`command::MATRIX`].
@@ -1005,21 +1029,36 @@ fn gemm(a: &mut Coder) {
     open(a, timing::OUTPUT);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     open(a, timing::GEMM);
-    let residual = a.label();
+    // The weights of the norm: of 16 steps a chunk.
+    let (plain, residual) = (a.label(), a.label());
+    let steps_a_chunk = CHUNK_BYTES / (2 * CHUNK);
+    param(a, chunks, NORM);
+    a.emit(jz(chunks, plain));
+    param(a, chunks, 1);
+    a.emit(add_imm(chunks, chunks, steps_a_chunk as i32 - 1));
+    a.emit(mova(R(7), -(steps_a_chunk.trailing_zeros() as i32)));
+    a.emit(lshl(chunks, chunks, R(7)));
+    copy_input(a, chunks, memory::X);
+    a.bind(plain);
     param(a, chunks, 10);
     a.emit(jz(chunks, residual));
     a.emit(lda(P(3), COMMAND_POINTER, 4 * 11));
     each_own_chunk(a, chunks, P(0), |a| copy_chunk(a, [P(0), P(3)], R(7)));
     a.bind(residual);
+    // The products, and the squares of each token.
     let tiles = P(2);
     a.emit(movxm(tiles, local(memory::ACCS)));
-    param(a, count, 5);
-    repeat(a, count, |a| {
+    gemm_tiles(a, count, R(7));
+    let zero = |a: &mut Coder| {
         for i in 0..8 {
             a.emit(vst([low(ZEROS), high(ZEROS)][i % 2], tiles, 32 * i as i32));
         }
         a.emit(padds(tiles, 256));
-    });
+    };
+    repeat(a, count, zero);
+    a.emit(movxm(tiles, local(memory::TILES)));
+    param(a, count, 2);
+    repeat(a, count, zero);
     let total = R(13);
     param(a, steps, 1);
     a.emit(mov(total, steps));
@@ -1043,6 +1082,11 @@ fn gemm(a: &mut Coder) {
         gemm_products(a);
     });
     open(a, timing::ROWS);
+    let plain = a.label();
+    param(a, count, NORM);
+    a.emit(jz(count, plain));
+    gemm_norm(a);
+    a.bind(plain);
     // The products took it.
     a.emit(vbcst16(ZEROS, ZERO));
     gemm_rows(a);
@@ -1051,6 +1095,136 @@ fn gemm(a: &mut Coder) {
     open(a, timing::OUTPUT);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     a.emit(release(lock(lock::Y_FREE), ONE));
+}
+
+/// The first of the words of the settings of a GEMM's norm.
+const NORM: i32 = 12;
+
+/// `count` = blocks of a GEMM times its tokens / 4, through `scalar`.
+fn gemm_tiles(a: &mut Coder, count: Reg, scalar: Reg) {
+    let quads = R(26);
+    param(a, scalar, 4);
+    param(a, quads, 2);
+    a.emit(mova(count, 0));
+    repeat(a, scalar, |a| a.emit(add(count, count, quads)));
+}
+
+/// A chunk of 8 tokens of a step of `x`, at `P(0)`, by the weights of the
+/// norm in place, 16 columns at a time by `[w|w]` in `weights`. The squares
+/// of each token add to its 16 lanes at `P(3)`, which moves past them. Of
+/// two parts each, `h + m`, two tokens at a time: `x w = [h|m] [w|w]` and
+/// `x^2 = [h|m] [h|m] + [h|m] [m|h]`.
+fn gemm_norm_chunk(a: &mut Coder, weights: [Reg; 2]) {
+    let (x, sums, count) = (P(2), P(3), R(16));
+    let row = (4 * CHUNK) as i32;
+    a.emit(mov(x, P(0)));
+    a.emit(mova(count, (CHUNK_BYTES as i32 / row) / 2));
+    repeat(a, count, |a| {
+        let totals = [Bm(12), Bm(13)];
+        for (t, &total) in totals.iter().enumerate() {
+            load_at(a, total, sums, 64 * t as i32);
+        }
+        // Memory goes in order through a pointer: loads first, for the
+        // chains to overlap.
+        let v = |c: u8| Bm(3 * c);
+        for c in 0..4u8 {
+            load_at(a, v(c), x, 64 * c as i32);
+        }
+        for c in 0..4u8 {
+            let (v, f, r) = (v(c), Bm(3 * c + 1), Bm(3 * c + 2));
+            let (hm, mh) = (X(2 * c), X(2 * c + 1));
+            let total = totals[c as usize / 2];
+            a.emit(vconv_bf16(low(hm), v));
+            a.emit(vconv_f32(f, low(hm)));
+            a.emit(vsub(r, v, f, MODE_ACC));
+            a.emit(vconv_bf16(high(hm), r));
+            a.emit(vmov(low(mh), high(hm)));
+            a.emit(vmov(high(mh), low(hm)));
+            a.emit(vmac(total, total, hm, hm, MODE_BF16));
+            a.emit(vmac(total, total, hm, mh, MODE_BF16));
+            a.emit(vmul(v, hm, weights[c as usize % 2], MODE_BF16));
+        }
+        for c in 0..4u8 {
+            store_at(a, v(c), x, 64 * c as i32);
+        }
+        for (t, &total) in totals.iter().enumerate() {
+            store_at(a, total, sums, 64 * t as i32);
+        }
+        a.emit(padda(x, 2 * row));
+        a.emit(padds(sums, 128));
+    });
+}
+
+/// The products of the tokens of a GEMM by `1 / rms` of each: of 4 tokens
+/// at a time, as [`memory::ACCS`] has them, 4 lanes each.
+fn gemm_norm(a: &mut Coder) {
+    // `1 / rms` of each token in its lanes at `memory::TILES`, over the
+    // squares of the token.
+    let (sums, scales, settings) = (P(2), P(3), P(5));
+    let (count, scalar, odd) = (R(12), R(10), R(11));
+    let (sum, t) = (Bm(1), Bm(2));
+    a.emit(movxm(sums, local(memory::TILES)));
+    a.emit(mov(scales, sums));
+    a.emit(mov(settings, COMMAND_POINTER));
+    a.emit(padda(settings, 4 * NORM));
+    param(a, count, 2);
+    a.emit(mova(scalar, 2));
+    a.emit(lshl(count, count, scalar));
+    repeat(a, count, |a| {
+        load(a, sum, sums);
+        reciprocal_rms(a, t, sum, settings, [scalar, odd]);
+        store(a, t, scales);
+    });
+
+    // Tiles of each block and 4 tokens by the scales of the tokens, the
+    // four of a block at once: of two parts `h + m` by three of the scale,
+    // `[h|h] [s_h|s_m] + [m|h] [s_h|s_l]`.
+    let (tiles, blocks, quads) = (P(2), R(12), R(13));
+    let (zip_128, zip_256) = (R(14), R(15));
+    let (scale, tokens, zip) = (Bm(14), [X(5), X(6), X(7), X(8)], X(9));
+    let [high_mid, high_low] = [X(10), X(11)];
+    a.emit(mova(zip_128, shuffle::ZIP_128_LOW));
+    a.emit(mova(zip_256, shuffle::ZIP_256_LOW));
+    a.emit(movxm(tiles, local(memory::ACCS)));
+    param(a, blocks, 4);
+    repeat(a, blocks, |a| {
+        a.emit(movxm(scales, local(memory::TILES)));
+        param(a, quads, 2);
+        repeat(a, quads, |a| {
+            let v = |j: u8| Bm(3 * j);
+            for j in 0..4 {
+                load_at(a, v(j), tiles, 64 * j as i32);
+            }
+            // 4 lanes of each of the tokens, in turn.
+            for (j, &token) in tokens.iter().enumerate() {
+                a.emit(vlda(low(token), scales, 64 * j as i32));
+            }
+            a.emit(padda(scales, 256));
+            a.emit(vshuffle(zip, tokens[0], tokens[1], zip_128));
+            a.emit(vshuffle(high_mid, tokens[2], tokens[3], zip_128));
+            a.emit(vshuffle(zip, zip, high_mid, zip_256));
+            a.emit(vmov_x(scale, zip));
+            let parts = [low(high_mid), high(high_mid), high(high_low)];
+            math::parts(a, ENV, scale, parts, [Bm(12), Bm(13)]);
+            a.emit(vmov(low(high_low), low(high_mid)));
+            for j in 0..4u8 {
+                let (v, f, r) = (v(j), Bm(3 * j + 1), Bm(3 * j + 2));
+                let (high_high, mid_high) = (X(2 * j), X(2 * j + 1));
+                a.emit(vconv_bf16(low(high_high), v));
+                a.emit(vconv_f32(f, low(high_high)));
+                a.emit(vsub(r, v, f, MODE_ACC));
+                a.emit(vconv_bf16(low(mid_high), r));
+                a.emit(vmov(high(high_high), low(high_high)));
+                a.emit(vmov(high(mid_high), low(high_high)));
+                a.emit(vmul(v, high_high, high_mid, MODE_BF16));
+                a.emit(vmac(v, v, mid_high, high_low, MODE_BF16));
+            }
+            for j in 0..4 {
+                store_at(a, v(j), tiles, 64 * j as i32);
+            }
+            a.emit(padds(tiles, 256));
+        });
+    });
 }
 
 /// Splits a step of `x` into [`memory::PARTS`]: two tokens of 8 columns
@@ -1073,7 +1247,32 @@ fn gemm_parts(a: &mut Coder) {
         a.emit(jump(done));
         a.bind(split);
     }
+    // The weights of the norm for the step's columns, the step from the
+    // steps left and in all that `gemm` counts, and the squares of each
+    // token.
+    let (normed, weights) = (R(16), P(2));
+    let pairs = [X(8), X(10)];
+    let plain = a.label();
+    param(a, normed, NORM);
+    a.emit(jz(normed, plain));
+    a.emit(sub(normed, R(13), R(8)));
+    a.emit(mova(R(17), (2 * CHUNK).trailing_zeros() as i32));
+    a.emit(lshl(normed, normed, R(17)));
+    a.emit(movxm(R(17), local(memory::X)));
+    a.emit(add(normed, normed, R(17)));
+    a.emit(mov(weights, normed));
+    for (i, &pair) in pairs.iter().enumerate() {
+        a.emit(vlda(low(pair), weights, 32 * i as i32));
+        a.emit(vmov(high(pair), low(pair)));
+    }
+    a.emit(movxm(P(3), local(memory::TILES)));
+    a.bind(plain);
     each_own_chunk(a, chunks, x, |a| {
+        let plain = a.label();
+        param(a, normed, NORM);
+        a.emit(jz(normed, plain));
+        gemm_norm_chunk(a, pairs);
+        a.bind(plain);
         // Unrolled, for the quads to overlap each other and the next chunk.
         for quad in 0..CHUNK_BYTES as i32 / (4 * row) {
             // Groups of 8 columns in registers of their own, to overlap.
@@ -1248,7 +1447,7 @@ fn gemm_rows(a: &mut Coder) {
     ]) {
         a.emit(mova(mode, zip));
     }
-    param(a, count, 5);
+    gemm_tiles(a, count, tokens);
     repeat(a, count, |a| {
         let t = [X(0), X(1), X(2), X(3)];
         for (j, &x) in t.iter().enumerate() {
@@ -1305,17 +1504,20 @@ fn gemm_rows(a: &mut Coder) {
         a.emit(mova(scalar, -1));
         a.emit(lshl(narrow, narrow, scalar));
     }
-    param(a, stride, 14);
+    param(a, stride, 5);
     param(a, blocks, 6);
-    param(a, residual, 12);
+    param(a, residual, 10);
     param(a, int8, 9);
     param(a, routine, 8);
     if let Some(delta) = a.partner {
         a.emit(movxm(scalar, delta));
         a.emit(add(routine, routine, scalar));
     }
-    // `B` is a block in, the last of the unit.
-    param(a, a_step, 13);
+    // `B` is a block in, the last of the unit. The products of a block take
+    // 256 bytes for each 4 tokens.
+    param(a, a_step, 2);
+    a.emit(mova(scalar, 8));
+    a.emit(lshl(a_step, a_step, scalar));
     a.emit(movxm(b_unit, local(memory::ACCS)));
     a.emit(mova(b_step, 0));
     a.emit(movxm(s_unit, local(memory::SCALES)));

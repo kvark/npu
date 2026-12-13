@@ -336,9 +336,7 @@ fn fused() {
         let down = g.matmul_bt(m, wd);
         let x = g.add(x, down);
         g.set_outputs(&[k, v, x]);
-        // GEMMs, past two tokens, take no norm: norms of many rows go to
-        // the CPU.
-        compare(g, if tokens > 12 { 2 } else { 0 }, 1e-4);
+        compare(g, 0, 1e-4);
     }
 }
 
