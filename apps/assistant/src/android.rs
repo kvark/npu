@@ -37,13 +37,14 @@ fn android_main(app: AndroidApp) {
             false => keyboard.hide_soft_input(true),
         }),
         // What the bars and the keyboard leave of the window.
-        insets: Box::new(move |pixels| {
+        insets: Box::new(move |_, pixels| {
             let (Some(window), rect) = (insets.native_window(), insets.content_rect()) else {
                 return (0.0, 0.0);
             };
             let bottom = (window.height() - rect.bottom).max(0);
             (rect.top.max(0) as f32 / pixels, bottom as f32 / pixels)
         }),
+        size: None,
         question,
     };
     let event_loop = EventLoop::builder()

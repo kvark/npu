@@ -6,14 +6,16 @@ mod audio;
 
 use crate::worker::{State, Worker};
 use blade_graphics as gpu;
-use egui::{Button, CentralPanel, Key, Panel, RichText, ScrollArea, TextEdit, ViewportId, vec2};
+use egui::{
+    Button, CentralPanel, Key, Panel, Pos2, Rect, RichText, ScrollArea, TextEdit, ViewportId, vec2,
+};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::PhysicalSize,
+    dpi::{LogicalSize, PhysicalSize},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::{Window, WindowId},
@@ -22,6 +24,10 @@ use winit::{
 /// Seconds of new audio before the worker hears a recording again, while
 /// its button is held.
 const STEP: f32 = 0.25;
+
+/// Points that the system's bars and keyboard take of a window, at the top
+/// and the bottom, given the pixels of a point.
+pub type Insets = Box<dyn Fn(&Window, f32) -> (f32, f32)>;
 
 /// What the platform gives the app.
 pub struct Platform {
@@ -32,22 +38,23 @@ pub struct Platform {
     /// Shows or hides the on-screen keyboard, where it does not follow text
     /// fields by itself.
     pub keyboard: Box<dyn Fn(bool)>,
-    /// Points that the system's bars and keyboard take, at the top and the
-    /// bottom, given the pixels of a point.
-    pub insets: Box<dyn Fn(f32) -> (f32, f32)>,
+    pub insets: Insets,
+    /// The size of the window, where the system does not give it the screen.
+    pub size: Option<LogicalSize<f64>>,
     /// A WAV file to ask once the models are ready, for tests.
     pub question: Option<PathBuf>,
 }
 
 impl Platform {
     /// A computer's: models in `models`, a microphone allowed by the
-    /// system, a keyboard.
+    /// system, a keyboard, a window of a phone's shape.
     pub fn desktop(models: PathBuf) -> Self {
         Self {
             models,
             microphone: Box::new(|| true),
             keyboard: Box::new(|_| {}),
-            insets: Box::new(|_| (0.0, 0.0)),
+            insets: Box::new(|_, _| (0.0, 0.0)),
+            size: Some(LogicalSize::new(440.0, 760.0)),
             question: None,
         }
     }
@@ -61,6 +68,7 @@ pub fn run(event_loop: EventLoop<()>, platform: Platform) {
         egui: egui::Context::default(),
         gpu: None,
         window: None,
+        size: PhysicalSize::default(),
         input: None,
         worker: None,
         recording: None,
@@ -221,6 +229,9 @@ struct App {
     egui: egui::Context,
     gpu: Option<Gpu>,
     window: Option<Window>,
+    /// The window's size, as its last resize gave it: on iOS, the whole
+    /// screen, where its inner size is the safe area.
+    size: PhysicalSize<u32>,
     input: Option<egui_winit::State>,
     worker: Option<Worker>,
     recording: Option<audio::Recording>,
@@ -239,9 +250,8 @@ struct App {
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // Android takes the window away on suspending: each resume makes one.
-        let attributes = Window::default_attributes()
-            .with_title("NPU Assistant")
-            .with_inner_size(winit::dpi::LogicalSize::new(440.0, 760.0));
+        let mut attributes = Window::default_attributes().with_title("NPU Assistant");
+        attributes.inner_size = self.platform.size.map(Into::into);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => window,
             Err(e) => {
@@ -275,6 +285,7 @@ impl ApplicationHandler for App {
             }));
         }
         window.request_redraw();
+        self.size = window.inner_size();
         self.window = Some(window);
     }
 
@@ -301,6 +312,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                self.size = size;
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size);
                 }
@@ -330,7 +342,12 @@ impl App {
         let (Some(window), Some(input)) = (&self.window, &mut self.input) else {
             return;
         };
-        let raw = input.take_egui_input(window);
+        let mut raw = input.take_egui_input(window);
+        // The whole window, as its last resize gave it: on iOS, the inner
+        // size leaves out the system's bars, which the insets make room for.
+        let points = egui_winit::pixels_per_point(&self.egui, window);
+        let size = vec2(self.size.width as f32, self.size.height as f32) / points;
+        raw.screen_rect = (size.min_elem() > 0.0).then(|| Rect::from_min_size(Pos2::ZERO, size));
         let egui = self.egui.clone();
         let mut output = egui.run_ui(raw, |ui| self.ui(ui));
         let (Some(window), Some(input)) = (&self.window, &mut self.input) else {
@@ -343,9 +360,8 @@ impl App {
         }
         input.handle_platform_output(window, std::mem::take(&mut output.platform_output));
         let primitives = egui.tessellate(output.shapes, output.pixels_per_point);
-        let size = window.inner_size();
         let screen = blade_egui::ScreenDescriptor {
-            physical_size: (size.width, size.height),
+            physical_size: (self.size.width, self.size.height),
             scale_factor: output.pixels_per_point,
         };
         if let Some(gpu) = &mut self.gpu {
@@ -376,7 +392,10 @@ impl App {
                 Err(e) => self.notice = Some(format!("{}: {e}", path.display())),
             }
         }
-        let (top, bottom) = (self.platform.insets)(ui.ctx().pixels_per_point());
+        let (top, bottom) = match self.window {
+            Some(ref window) => (self.platform.insets)(window, ui.ctx().pixels_per_point()),
+            None => (0.0, 0.0),
+        };
 
         Panel::bottom("controls").show_inside(ui, |ui| {
             ui.add_space(8.0);
