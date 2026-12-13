@@ -7,7 +7,7 @@
 //! attention covers the cache as it was and the rows written after it, and
 //! the host stores the rows once the program has run.
 
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, io, ops::Range};
 
 use super::mil::Builder;
 use crate::ir::{Graph, NodeId, Op, Unary};
@@ -58,7 +58,10 @@ pub(super) enum Source {
 
 pub(super) struct Program {
     pub text: String,
-    pub weights: Vec<u8>,
+    /// Bytes of the blob file of the constants.
+    pub weights: u64,
+    /// Constant tensors in the blob file.
+    pub tensors: u32,
     /// Names, sources and shapes of the inputs.
     pub inputs: Vec<(String, Source, Vec<usize>)>,
     /// Names of the outputs, with the values and the range of their last
@@ -85,17 +88,18 @@ pub(super) fn split(graph: &Graph, id: NodeId) -> bool {
         && node.ty.shape[1] > MAX_WIDTH
 }
 
-struct Lowerer<'a> {
+struct Lowerer<'a, W> {
     graph: &'a Graph,
-    parameter: &'a dyn Fn(NodeId) -> Vec<f32>,
-    b: Builder,
+    /// Elements of a parameter, in a range.
+    parameter: &'a dyn Fn(NodeId, Range<usize>) -> Vec<f32>,
+    b: Builder<W>,
     vars: HashMap<NodeId, String>,
     /// Parts of the results of split products.
     parts: HashMap<NodeId, Vec<(String, Range<usize>)>>,
     inputs: Vec<(String, Source, Vec<usize>)>,
 }
 
-impl Lowerer<'_> {
+impl<W: io::Write> Lowerer<'_, W> {
     fn shape(&self, id: NodeId) -> Vec<usize> {
         self.graph.node(id).ty.shape.clone()
     }
@@ -126,7 +130,7 @@ impl Lowerer<'_> {
                     .op(&shape, &format!("reshape(shape = {dims}, x = {source})"))
             }
             Op::Parameter { .. } => {
-                let values = (self.parameter)(id);
+                let values = (self.parameter)(id, 0..node.ty.num_elements());
                 self.b.tensor(&node.ty.shape, values.into_iter())
             }
             _ => self.input(Source::Value(id), node.ty.shape.clone()),
@@ -188,15 +192,22 @@ impl Lowerer<'_> {
                 } else {
                     // A linear layer, of weights `[N, K]`.
                     let (k, n) = (self.shape(inputs[0])[1], shape[1]);
-                    let mut w = (self.parameter)(inputs[1]);
-                    if !transpose_b {
-                        w = (0..n * k).map(|i| w[(i % k) * n + i / k]).collect();
-                    }
+                    // Transposed on the host, whole; otherwise a part at a
+                    // time, as the weights of a large vocabulary are many.
+                    let transposed = (!transpose_b).then(|| {
+                        let w = (self.parameter)(inputs[1], 0..n * k);
+                        (0..n * k)
+                            .map(|i| w[(i % k) * n + i / k])
+                            .collect::<Vec<_>>()
+                    });
                     let mut parts = Vec::new();
                     for start in (0..n).step_by(MAX_WIDTH) {
                         let end = (start + MAX_WIDTH).min(n);
-                        let rows = w[start * k..end * k].iter().copied();
-                        let weight = self.b.tensor(&[end - start, k], rows);
+                        let rows = match &transposed {
+                            Some(w) => w[start * k..end * k].to_vec(),
+                            None => (self.parameter)(inputs[1], start * k..end * k),
+                        };
+                        let weight = self.b.tensor(&[end - start, k], rows.into_iter());
                         let part = self.b.op(
                             &[shape[0], end - start],
                             &format!("linear(weight = {weight}, x = {x})"),
@@ -358,16 +369,19 @@ impl Lowerer<'_> {
     }
 }
 
-/// Lowers a segment, with `parameter` giving the values of a parameter.
-pub(super) fn lower(
+/// Lowers a segment, with `parameter` giving the values of a parameter, and
+/// its constants written to `blobs`, which say they hold `tensors`.
+pub(super) fn lower<W: io::Write>(
     graph: &Graph,
     segment: &Segment,
-    parameter: &dyn Fn(NodeId) -> Vec<f32>,
-) -> Program {
+    parameter: &dyn Fn(NodeId, Range<usize>) -> Vec<f32>,
+    blobs: W,
+    tensors: u32,
+) -> (Program, W) {
     let mut l = Lowerer {
         graph,
         parameter,
-        b: Builder::new(),
+        b: Builder::new(blobs, tensors),
         vars: HashMap::new(),
         parts: HashMap::new(),
         inputs: Vec::new(),
@@ -389,11 +403,14 @@ pub(super) fn lower(
             outputs.push((var, id, columns));
         }
     }
-    let (text, weights) = l.b.finish();
-    Program {
+    let (weights, tensors) = (l.b.size(), l.b.tensors());
+    let (text, blobs) = l.b.finish();
+    let program = Program {
         text,
         weights,
+        tensors,
         inputs: l.inputs,
         outputs,
-    }
+    };
+    (program, blobs)
 }

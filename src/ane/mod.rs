@@ -18,7 +18,9 @@ mod sys;
 
 use std::{
     collections::HashSet,
-    hash::{Hash as _, Hasher as _},
+    fs::File,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    io,
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -28,9 +30,15 @@ use crate::{
     ir::{DType, Graph, NodeId, Op, Unary},
     session::Step,
 };
-use lower::{MASKED, MAX_WIDTH, Segment, Source, root, split};
+use lower::{MASKED, MAX_WIDTH, Program, Segment, Source, root, split};
 pub(crate) use sys::temporary;
 use sys::{Layout, Model, Request, Surface};
+
+/// Bytes of `fp16` weights past which a run of operations is cut into
+/// several programs: the system compiles a large one slowly, in memory and
+/// disk space of a few times its size, which phones lack. A single
+/// operation of more weights still makes one program.
+const MAX_WEIGHTS: usize = 128 << 20;
 
 /// Values are aligned to cache lines, as in the session's own pool.
 const ALIGNMENT: usize = 64;
@@ -194,15 +202,36 @@ fn plan(graph: &Graph) -> (Vec<Step>, Vec<Segment>) {
         let mut segment_of = vec![None; count];
         let mut segments = 0;
         let mut open = false;
+        // Bytes of the constants of the open segment, and their parameters.
+        let (mut weights, mut constants) = (0, HashSet::new());
         for (id, node) in graph.nodes().iter().enumerate() {
             if !node.op.computes() {
                 continue;
             }
             if on_device[id] {
+                let new: Vec<usize> = (node.inputs.iter())
+                    .map(|&input| root(input))
+                    .filter(|&p| {
+                        let parameter = &graph.nodes()[p];
+                        matches!(parameter.op, Op::Parameter { .. })
+                            && parameter.ty.dtype != DType::U32
+                            && !constants.contains(&p)
+                    })
+                    .collect();
+                let size: usize = (new.iter())
+                    .map(|&p| graph.nodes()[p].ty.num_elements() * 2)
+                    .sum();
+                if open && weights > 0 && weights + size > MAX_WEIGHTS {
+                    open = false;
+                }
                 if !open {
                     segments += 1;
                     open = true;
+                    weights = 0;
+                    constants.clear();
                 }
+                weights += size;
+                constants.extend(new);
                 segment_of[id] = Some(segments - 1);
             } else {
                 open = false;
@@ -288,27 +317,70 @@ fn download(surface: &Surface, layout: &Layout, data: &mut [f32], columns: &Rang
     });
 }
 
-/// Writes a program where the daemon reads it, unless it is there: a
-/// directory of `base` named by the content, with the program and its
-/// weights.
-fn store(base: &Path, text: &str, weights: &[u8]) -> PathBuf {
-    let mut hasher = std::hash::DefaultHasher::new();
-    text.hash(&mut hasher);
-    weights.hash(&mut hasher);
-    let dir = base.join(format!("{:016x}", hasher.finish()));
-    if dir.join("model.mil").exists() {
-        return dir;
+/// Hashes what is written to it.
+struct Hashing(DefaultHasher);
+
+impl io::Write for Hashing {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes);
+        Ok(bytes.len())
     }
-    // Written aside first, so that a directory is complete once there.
-    let partial = base.join(format!("{:016x}-{}", hasher.finish(), std::process::id()));
-    std::fs::create_dir_all(partial.join("weights")).unwrap();
-    std::fs::write(partial.join(mil::Builder::WEIGHTS), weights).unwrap();
-    std::fs::write(partial.join("model.mil"), text).unwrap();
-    if std::fs::rename(&partial, &dir).is_err() {
-        // Written by another process meanwhile.
-        let _ = std::fs::remove_dir_all(&partial);
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
-    dir
+}
+
+/// A segment to lower, with the values of its parameters.
+struct Lowering<'a> {
+    graph: &'a Graph,
+    segment: &'a Segment,
+    parameter: &'a dyn Fn(NodeId, Range<usize>) -> Vec<f32>,
+}
+
+/// Lowers a program to name it by its content: the directory of `base`
+/// where the daemon reads it. The constants are only hashed, not kept.
+fn name(base: &Path, source: &Lowering) -> (PathBuf, Program) {
+    let blobs = Hashing(DefaultHasher::new());
+    let (program, Hashing(mut hasher)) =
+        lower::lower(source.graph, source.segment, source.parameter, blobs, 0);
+    program.text.hash(&mut hasher);
+    (base.join(format!("{:016x}", hasher.finish())), program)
+}
+
+/// Writes the text of a program into its directory, unless it is there.
+/// Files are written aside first, so that one is complete once there.
+fn write(dir: &Path, program: &Program) {
+    let path = dir.join("model.mil");
+    if path.exists() {
+        return;
+    }
+    std::fs::create_dir_all(dir).unwrap();
+    let partial = path.with_extension(std::process::id().to_string());
+    std::fs::write(&partial, &program.text).unwrap();
+    std::fs::rename(&partial, &path).unwrap();
+}
+
+/// Writes the weights of a program into its directory, unless they are
+/// there, lowering it again: they never sit in memory all at once.
+fn write_weights(dir: &Path, program: &Program, source: &Lowering) {
+    let path = dir.join(mil::WEIGHTS);
+    if path.exists() {
+        return;
+    }
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let partial = path.with_extension(std::process::id().to_string());
+    let blobs = io::BufWriter::new(File::create(&partial).unwrap());
+    let (written, blobs) = lower::lower(
+        source.graph,
+        source.segment,
+        source.parameter,
+        blobs,
+        program.tensors,
+    );
+    assert_eq!(written.text, program.text, "Lowered again, differently");
+    blobs.into_inner().unwrap();
+    std::fs::rename(&partial, &path).unwrap();
 }
 
 impl Backend {
@@ -433,14 +505,23 @@ impl Backend {
     }
 
     /// Values of a parameter, any type.
-    fn parameter(&self, graph: &Graph, offsets: &[usize], id: NodeId) -> Vec<f32> {
+    /// The elements of a parameter in `range`, of any type: no more, as
+    /// parameters of large models take much memory as `f32`.
+    fn parameter(
+        &self,
+        graph: &Graph,
+        offsets: &[usize],
+        id: NodeId,
+        range: Range<usize>,
+    ) -> Vec<f32> {
         let count = graph.node(id).ty.num_elements();
+        assert!(range.end <= count, "Elements {range:?} of {count}");
         let data = unsafe { self.pool().add(offsets[id as usize]) };
         match graph.node(root(graph, id)).ty.dtype {
-            DType::F32 => self.values(offsets, id, count).to_vec(),
+            DType::F32 => self.values(offsets, id, count)[range].to_vec(),
             DType::BF16 => {
                 let data = unsafe { std::slice::from_raw_parts(data as *const Bf16, count) };
-                data.iter().map(|v| v.to_f32()).collect()
+                data[range].iter().map(|v| v.to_f32()).collect()
             }
             DType::Q8 => {
                 // The scales of the rows, then their integers.
@@ -448,8 +529,8 @@ impl Backend {
                 let rows = count / columns;
                 let scales = unsafe { std::slice::from_raw_parts(data as *const f32, rows) };
                 let data = unsafe { std::slice::from_raw_parts(data.add(rows * 4), count) };
-                (data.chunks(columns).zip(scales))
-                    .flat_map(|(row, &scale)| row.iter().map(move |&v| v as i8 as f32 * scale))
+                range
+                    .map(|i| data[i] as i8 as f32 * scales[i / columns])
                     .collect()
             }
             DType::U32 => unreachable!(),
@@ -460,11 +541,28 @@ impl Backend {
         let start = std::time::Instant::now();
         let mut compiled = Vec::with_capacity(self.segments.len());
         for (index, segment) in self.segments.iter().enumerate() {
-            let parameter = |id| self.parameter(graph, offsets, id);
-            let program = lower::lower(graph, segment, &parameter);
-            let dir = store(&self.programs, &program.text, &program.weights);
-            let model = Model::load(&dir)
-                .unwrap_or_else(|e| panic!("Neural Engine program {}: {e}", dir.display()));
+            let parameter = |id, range| self.parameter(graph, offsets, id, range);
+            let source = Lowering {
+                graph,
+                segment,
+                parameter: &parameter,
+            };
+            let (dir, program) = name(&self.programs, &source);
+            write(&dir, &program);
+            // The weights take room, which phones lack, and only compiling
+            // reads them: written where the daemon compiles, gone once it
+            // has. Another process compiling the same program waits.
+            let lock = File::open(dir.join("model.mil")).unwrap();
+            lock.lock().unwrap();
+            let identifier = dir.file_name().unwrap().to_str().unwrap();
+            let mut fresh = false;
+            let model = Model::load(&dir, identifier, || {
+                fresh = true;
+                write_weights(&dir, &program, &source)
+            })
+            .unwrap_or_else(|e| panic!("Neural Engine program {}: {e}", dir.display()));
+            _ = std::fs::remove_file(dir.join(mil::WEIGHTS));
+            drop(lock);
             // Inputs in the order of the model: states read their copies.
             let mut inputs = Vec::new();
             let mut states = Vec::new();
@@ -501,11 +599,12 @@ impl Backend {
             let output_surfaces: Vec<&Surface> = outputs.iter().map(|o| &o.2).collect();
             let request = Request::new(&input_surfaces, &output_surfaces);
             log::debug!(
-                "Segment {index}: {} operations, {} inputs, {} outputs, {} KB of weights",
+                "Segment {index}: {} operations, {} inputs, {} outputs, {} KB of weights, {}",
                 segment.nodes.len(),
                 inputs.len(),
                 outputs.len(),
-                program.weights.len() >> 10
+                program.weights >> 10,
+                if fresh { "compiled" } else { "cached" },
             );
             compiled.push(Compiled {
                 model,

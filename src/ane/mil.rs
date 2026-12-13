@@ -3,7 +3,7 @@
 //! Every tensor is `fp16`: the Neural Engine computes in it, and its
 //! compiler takes no `bf16`.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, io};
 
 /// Bits of the `fp16` nearest to `value`, ties to even. Out of range values
 /// saturate to the largest finite one.
@@ -70,30 +70,59 @@ fn dims(shape: &[usize]) -> String {
     dims.join(", ")
 }
 
-/// A function in the making, named `main`.
-pub(super) struct Builder {
+/// Where the blob file of a program is, in its directory.
+pub(super) const WEIGHTS: &str = "weights/weight.bin";
+
+/// A function in the making, named `main`, with its constants written out
+/// as they come: none stay in memory, which programs of large models would
+/// not fit in.
+pub(super) struct Builder<W> {
     params: Vec<String>,
     body: String,
     outputs: Vec<String>,
     /// MIL blob storage: a header, then per blob a record pointing at its
     /// data, all 64-byte aligned.
-    blobs: Vec<u8>,
+    blobs: W,
+    /// Bytes of blob storage so far.
+    size: u64,
+    /// Blobs so far.
+    tensors: u32,
     count: usize,
 }
 
-impl Builder {
-    pub const WEIGHTS: &str = "weights/weight.bin";
-
-    pub fn new() -> Self {
-        let mut blobs = vec![0; 64];
-        blobs[4..8].copy_from_slice(&2u32.to_le_bytes());
-        Self {
+impl<W: io::Write> Builder<W> {
+    /// A builder whose blob storage says it holds `tensors` blobs: as many
+    /// as are to come.
+    pub fn new(blobs: W, tensors: u32) -> Self {
+        let mut builder = Self {
             params: Vec::new(),
             body: String::new(),
             outputs: Vec::new(),
             blobs,
+            size: 0,
+            tensors: 0,
             count: 0,
-        }
+        };
+        let mut header = [0; 64];
+        header[0..4].copy_from_slice(&tensors.to_le_bytes());
+        header[4..8].copy_from_slice(&2u32.to_le_bytes());
+        builder.write(&header);
+        builder
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.blobs.write_all(bytes).unwrap();
+        self.size += bytes.len() as u64;
+    }
+
+    /// Bytes of the blob storage.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Blobs in the storage.
+    pub fn tensors(&self) -> u32 {
+        self.tensors
     }
 
     fn name(&mut self) -> String {
@@ -127,27 +156,34 @@ impl Builder {
 
     /// A tensor of constants, stored in the blob file.
     pub fn tensor(&mut self, shape: &[usize], values: impl Iterator<Item = f32>) -> String {
-        let record = self.blobs.len();
-        let start = record + 64;
-        self.blobs.resize(start, 0);
-        self.blobs
-            .extend(values.flat_map(|v| f16_bits(v).to_le_bytes()));
-        let size = self.blobs.len() - start;
-        assert_eq!(size, shape.iter().product::<usize>() * 2);
-        self.blobs.resize(self.blobs.len().next_multiple_of(64), 0);
         const FLOAT16: u32 = 1;
-        let header = &mut self.blobs[record..start];
+        let record = self.size;
+        let start = record + 64;
+        let size = shape.iter().product::<usize>() as u64 * 2;
+        let mut header = [0; 64];
         header[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
         header[4..8].copy_from_slice(&FLOAT16.to_le_bytes());
-        header[8..16].copy_from_slice(&(size as u64).to_le_bytes());
-        header[16..24].copy_from_slice(&(start as u64).to_le_bytes());
-        let count = u32::from_le_bytes(self.blobs[0..4].try_into().unwrap()) + 1;
-        self.blobs[0..4].copy_from_slice(&count.to_le_bytes());
+        header[8..16].copy_from_slice(&size.to_le_bytes());
+        header[16..24].copy_from_slice(&start.to_le_bytes());
+        self.write(&header);
+        let mut chunk = Vec::with_capacity(1 << 16);
+        for value in values {
+            chunk.extend(f16_bits(value).to_le_bytes());
+            if chunk.len() == chunk.capacity() {
+                self.write(&chunk);
+                chunk.clear();
+            }
+        }
+        self.write(&chunk);
+        assert_eq!(self.size - start, size, "Values of a tensor of {shape:?}");
+        let padding = self.size.next_multiple_of(64) - self.size;
+        self.write(&vec![0; padding as usize]);
+        self.tensors += 1;
 
         let ty = format!("tensor<fp16, [{}]>", dims(shape));
         let value = format!(
             "{ty}(BLOBFILE(path = string(\"@model_path/{}\"), offset = uint64({record})))",
-            Self::WEIGHTS
+            WEIGHTS
         );
         self.constant(&ty, value)
     }
@@ -181,8 +217,8 @@ impl Builder {
         self.constant("bool", format!("bool({value})"))
     }
 
-    /// The program text and its blob file.
-    pub fn finish(self) -> (String, Vec<u8>) {
+    /// The program's text, and where its constants went.
+    pub fn finish(self) -> (String, W) {
         let mut text = String::new();
         text.push_str("program(1.3)\n");
         text.push_str(

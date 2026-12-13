@@ -362,13 +362,19 @@ pub(super) struct Model {
 
 impl Model {
     /// Compiles the MIL program in `dir` (`model.mil`, with its weights in
-    /// `weights/`), unless `aned` has it already, and loads it.
-    pub fn load(dir: &Path) -> Result<Self, String> {
+    /// `weights/`), unless `aned` has it already, and loads it. Where it
+    /// compiles, `prepare` runs first: `aned` keeps what it compiled, and
+    /// loads that without the weights.
+    ///
+    /// `aned` keeps programs of an app by `identifier`, wherever their
+    /// directory moves: iOS moves the app's own with every update.
+    pub fn load(dir: &Path, identifier: &str, prepare: impl FnOnce()) -> Result<Self, String> {
         pooled(|| unsafe {
             let url = send!(Id; class(c"NSURL"), "fileURLWithPath:isDirectory:",
                 string(dir.to_str().unwrap()) => Id, true => bool);
-            let model = Object::retain(send!(Id; class(c"_ANEModel"), "modelAtURL:key:",
-                url => Id, string("npu") => Id));
+            let model = Object::retain(send!(Id; class(c"_ANEModel"),
+                "modelAtURLWithSourceURL:sourceURL:key:cacheURLIdentifier:",
+                url => Id, url => Id, string("npu") => Id, string(identifier) => Id));
             let client = send!(Id; class(c"_ANEClient"), "sharedConnection");
             if client.is_null() {
                 return Err("No connection to aned".to_string());
@@ -376,6 +382,9 @@ impl Model {
             let client = Object::retain(client);
             let mut error: Id = ptr::null_mut();
             if !send!(bool; client.0, "compiledModelExistsFor:", model.0 => Id) {
+                // A compile cut short leaves what fails the next one.
+                send!(bool; client.0, "purgeCompiledModel:", model.0 => Id);
+                prepare();
                 let options = dictionary(&[(string("kANEFModelType"), string("kANEFModelMIL"))]);
                 if !send!(bool; client.0, "compileModel:options:qos:error:",
                     model.0 => Id, options => Id, QOS => u32, &mut error => *mut Id)
