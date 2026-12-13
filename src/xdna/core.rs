@@ -547,23 +547,21 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     // that partners drop.
     let top = a.label();
     a.bind(top);
-    let (kernel, test) = (R(19), R(20));
-    let drops = partner.map(|_| a.label());
+    let (kernel, test, low_half) = (R(19), R(20), R(6));
     for _ in 0..PACKETS {
         a.emit(acquire(lock(lock::IN_FULL), MINUS_ONE));
     }
     open(&mut a, timing::OTHER);
     a.emit(lda(kernel, COMMAND_POINTER, 0));
     a.emit(lshl(kernel, kernel, SHIFT_HALF));
-    // A partner takes a GEMM with no chunks to drop.
-    let low_half = R(6);
-    if let Some(drops) = drops {
+    let chunks_to_drop = |a: &mut Coder| {
         a.emit(lda(low_half, COMMAND_POINTER, 0));
         a.emit(mova(test, 16));
         a.emit(lshl(low_half, low_half, test));
         a.emit(lshl(low_half, low_half, SHIFT_HALF));
-        a.emit(jnz(low_half, drops));
-    }
+    };
+    // Cores take attention to their partners, which take GEMMs with no
+    // chunks to drop. Both drop the chunks of the rest.
     type Kernel = fn(&mut Coder);
     let kernels: &[(u32, Kernel)] = match partner {
         None => &[
@@ -572,23 +570,29 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
             (command::MAP, map),
             (command::RMS_NORM, rms_norm),
             (command::ROPE, rope),
-            (command::ATTENTION, attention),
             (command::LOAD, load_values),
             (command::TIMES, times),
         ],
-        Some(_) => &[(command::GEMM, gemm)],
+        Some(_) => &[(command::ATTENTION, attention), (command::GEMM, gemm)],
     };
-    let (labels, finish): (Vec<_>, _) = (kernels.iter().map(|_| a.label()).collect(), a.label());
+    let (labels, finish, drops) = (
+        kernels.iter().map(|_| a.label()).collect::<Vec<_>>(),
+        a.label(),
+        a.label(),
+    );
     for (&(id, _), &label) in kernels.iter().zip(&labels) {
+        if partner.is_some() && id == command::GEMM {
+            chunks_to_drop(&mut a);
+            a.emit(jnz(low_half, drops));
+        }
         a.emit(add_imm(test, kernel, -(id as i32)));
         a.emit(jz(test, label));
     }
+    chunks_to_drop(&mut a);
+    a.emit(jz(low_half, finish));
+    a.bind(drops);
+    drop_chunks(&mut a, low_half);
     a.emit(jump(finish));
-    if let Some(drops) = drops {
-        a.bind(drops);
-        drop_chunks(&mut a, low_half);
-        a.emit(jump(finish));
-    }
     for (&(_, kernel), &label) in kernels.iter().zip(&labels) {
         a.bind(label);
         kernel(&mut a);
