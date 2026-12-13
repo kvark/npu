@@ -16,6 +16,8 @@ use crate::{
 pub const CONTEXT: usize = 512;
 /// Tokens of the prompt per run of the graph that reads it.
 const PROMPT: usize = 16;
+/// Longest answer.
+const ANSWER: usize = CONTEXT / 2;
 
 struct Config {
     hidden: usize,
@@ -160,11 +162,12 @@ pub struct Chat {
     answering: Option<Session>,
     pub tokenizer: Tokenizer,
     stops: Vec<u32>,
-    /// The start of every prompt, up to the question, whose caches stay
-    /// from the first time it was read: answers write only rows past it.
-    prefix: Vec<u32>,
-    /// Whether the caches hold the prefix.
-    prefixed: bool,
+    /// The tokens whose caches the session that reads prompts holds, from
+    /// the first row: a prompt that starts with them reads only the rest.
+    /// Answers write only rows past their prompt.
+    cached: Vec<u32>,
+    /// The token after `cached`, where the NPU read their last row.
+    following: Option<u32>,
 }
 
 /// What the assistant is told before every question.
@@ -204,35 +207,70 @@ impl Chat {
             .iter()
             .filter_map(|s| tokenizer.id(s))
             .collect();
-        let prefix = tokenizer.encode(template("").0.as_str());
         let mut chat = Self {
             config,
             prompt,
             answering,
             tokenizer,
             stops,
-            prefix,
-            prefixed: false,
+            cached: Vec::new(),
+            following: None,
         };
-        // Read now, so that the first question waits for it no more than
-        // later ones.
-        chat.read_prefix();
+        // The start of every prompt, the system's, read now: questions read
+        // only their own tokens.
+        let head = chat.tokenizer.encode(template("").0.as_str());
+        chat.cache(&head);
         Ok(chat)
     }
 
-    /// The tokens of the prefix that every prompt starts with.
-    pub fn prefix(&self) -> usize {
-        self.prefix.len()
+    /// The tokens of the prompt of `question`, with room in the caches for
+    /// an answer of `max` tokens and the rows past it of a run.
+    fn prompt(&self, question: &str, max: usize) -> Vec<u32> {
+        let (head, tail) = template(question);
+        let mut ids = self.tokenizer.encode(&format!("{head}{tail}"));
+        ids.truncate(CONTEXT - max - PROMPT);
+        ids
     }
 
-    /// Writes the prefix's caches.
-    fn read_prefix(&mut self) {
-        let prefix = std::mem::take(&mut self.prefix);
-        for start in (0..prefix.len()).step_by(PROMPT) {
-            self.read(&prefix[start..prefix.len().min(start + PROMPT)], start);
+    /// Reads the prompt of `question`, which may be the start of one still
+    /// being asked, ahead of its answer: an answer to a question of the same
+    /// start reads only the rest.
+    pub fn prepare(&mut self, question: &str) {
+        let ids = self.prompt(question, ANSWER);
+        match self.answering {
+            None => _ = self.cache(&ids),
+            Some(_) => _ = self.cache(&ids[..ids.len() - 1]),
         }
-        self.prefix = prefix;
-        self.prefixed = true;
+    }
+
+    /// Writes the caches of `ids`, from the first that the caches do not
+    /// hold, or from the last. Returns where it started, and on the NPU,
+    /// the token after the last.
+    fn cache(&mut self, ids: &[u32]) -> (usize, Option<u32>) {
+        let same = (self.cached.iter().zip(ids))
+            .take_while(|(a, b)| a == b)
+            .count();
+        if same == ids.len() && self.cached.len() == ids.len() && self.following.is_some() {
+            return (same, self.following);
+        }
+        // Rows past the end write caches that later runs write again, and
+        // attention reads only rows before; caches need no reset either.
+        let from = same.min(ids.len() - 1);
+        let mut token = None;
+        for start in (from..ids.len()).step_by(PROMPT) {
+            let chunk = &ids[start..ids.len().min(start + PROMPT)];
+            token = match self.answering {
+                None => Some(self.next(chunk, start)),
+                Some(_) => {
+                    self.read(chunk, start);
+                    None
+                }
+            };
+        }
+        self.cached.truncate(from);
+        self.cached.extend(&ids[from..]);
+        self.following = token;
+        (from, token)
     }
 
     /// Runs the session that reads prompts on `tokens` from `pos`.
@@ -253,34 +291,17 @@ impl Chat {
         max: usize,
         mut text: impl FnMut(&str),
     ) -> (usize, usize) {
-        let (head, tail) = template(question);
-        // Room in the caches for the answer, and the rows past it of a run.
-        let max = max.min(CONTEXT / 2);
-        let ids = self.tokenizer.encode(&format!("{head}{tail}"));
-        let ids = &ids[..ids.len().min(CONTEXT - max - PROMPT)];
-        // The prompt in runs of many tokens, from past the prefix where its
-        // caches hold it. Rows past the prompt's end write caches that later
-        // runs write again, and attention reads only rows before; caches
-        // need no reset either.
-        let from = match self.prefixed && ids.starts_with(&self.prefix) {
-            true => self.prefix.len().min(ids.len() - 1),
-            false => 0,
-        };
-        // A prompt of another start writes over the prefix's rows.
-        self.prefixed &= from > 0;
-        let mut token = if self.answering.is_none() {
-            let mut token = 0;
-            for start in (from..ids.len()).step_by(PROMPT) {
-                token = self.next(&ids[start..ids.len().min(start + PROMPT)], start);
-            }
-            token
+        let max = max.min(ANSWER);
+        let ids = &self.prompt(question, max);
+        // The prompt in runs of many tokens, from what the caches lack.
+        let (from, mut token) = if self.answering.is_none() {
+            let (from, token) = self.cache(ids);
+            (from, token.unwrap())
         } else {
             // All but the last token, whose caches the session that
             // answers takes; it continues from the last.
             let read = ids.len() - 1;
-            for start in (from..read).step_by(PROMPT) {
-                self.read(&ids[start..read.min(start + PROMPT)], start);
-            }
+            let (from, _) = self.cache(&ids[..read]);
             let answering = self.answering.as_mut().unwrap();
             let row = self.config.kv_heads * self.config.head_dim * 4;
             for (i, name) in (0..self.config.layers)
@@ -292,7 +313,7 @@ impl Chat {
                     unsafe { std::slice::from_raw_parts(cache.as_ptr() as *const u8, read * row) };
                 answering.set_bytes_at(&name, 0, bytes);
             }
-            self.next(&ids[read..], read)
+            (from, self.next(&ids[read..], read))
         };
         let mut utf8 = Utf8::default();
         let mut generated = 0;
@@ -305,9 +326,6 @@ impl Chat {
             }
             generated += 1;
             text(&utf8.push(&self.tokenizer.decode(token)));
-        }
-        if !self.prefixed {
-            self.read_prefix();
         }
         (ids.len() - from, generated)
     }

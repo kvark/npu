@@ -23,6 +23,9 @@ use std::{path::Path, time::Instant};
 /// The loudness of the loudest 50 ms of speech, below which there is none.
 pub const QUIET: f32 = 0.01;
 
+/// Samples at the end of a recording that may change as it goes on.
+const EDGE: usize = 16;
+
 /// The root mean square of the loudest 50 ms of `audio`, of samples in
 /// [-1, 1].
 pub fn loudness(audio: &[f32]) -> f32 {
@@ -46,6 +49,9 @@ pub struct Times {
 pub struct Assistant {
     pub whisper: whisper::Whisper,
     pub chat: qwen::Chat,
+    /// The audio of a question still being asked when last heard, and its
+    /// text.
+    heard: Option<(Vec<f32>, String)>,
 }
 
 impl Assistant {
@@ -61,7 +67,28 @@ impl Assistant {
         Ok(Self {
             whisper: whisper::Whisper::load(whisper, frames, cpu)?,
             chat: qwen::Chat::load(chat, int8, cpu)?,
+            heard: None,
         })
+    }
+
+    /// The text of `audio`, or none where it is too quiet: Whisper hears
+    /// words in silence ("you").
+    fn hear(&mut self, audio: &[f32]) -> String {
+        match loudness(audio) < QUIET {
+            true => String::new(),
+            false => self.whisper.transcribe(audio),
+        }
+    }
+
+    /// Hears `audio`, the start of a question still being asked, and reads
+    /// its text ahead of the answer. Returns the text.
+    pub fn listen(&mut self, audio: &[f32]) -> String {
+        let text = self.hear(audio);
+        if !text.is_empty() {
+            self.chat.prepare(&text);
+        }
+        self.heard = Some((audio.to_vec(), text.clone()));
+        text
     }
 
     /// Whether the NPU runs both models.
@@ -71,7 +98,8 @@ impl Assistant {
 
     /// Hears the question in `audio` at 16 kHz, passing its text to
     /// `question`, then answers it, passing the text to `answer` as it
-    /// comes.
+    /// comes. Audio that [`Self::listen`] heard the start of is heard again
+    /// only if something loud follows it.
     pub fn ask(
         &mut self,
         audio: &[f32],
@@ -79,10 +107,19 @@ impl Assistant {
         answer: impl FnMut(&str),
     ) -> Times {
         let start = Instant::now();
-        // Whisper hears words in silence ("you"): there is none to hear.
-        let text = match loudness(audio) < QUIET {
-            true => String::new(),
-            false => self.whisper.transcribe(audio),
+        // What it heard while the question was asked stands, if nothing
+        // came after but quiet. A recording resampled again may differ in
+        // its last samples.
+        let text = match self.heard.take() {
+            Some((start, text))
+                if !text.is_empty()
+                    && (start.len().checked_sub(EDGE))
+                        .is_some_and(|n| audio.get(..n) == Some(&start[..n]))
+                    && loudness(&audio[start.len() - EDGE..]) < QUIET =>
+            {
+                text
+            }
+            _ => self.hear(audio),
         };
         let hearing = start.elapsed().as_secs_f32();
         question(&text);

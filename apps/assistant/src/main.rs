@@ -1,9 +1,17 @@
 //! Asks the assistant the question of a WAV file, or one typed.
 //!
-//! Usage: assistant [--cpu] [--int8] [--frames N] <whisper-dir> <chat-dir>
-//!        <question.wav | "typed question">...
+//! Usage: assistant [--cpu] [--int8] [--live] [--frames N] <whisper-dir>
+//!        <chat-dir> <question.wav | "typed question">...
+//!
+//! With `--live`, it hears the WAV files after it as they play, in real time, as the app
+//! hears a question while its button is held, and times the answer from the
+//! end of the audio.
 
-use std::{io::Write as _, path::Path, time::Instant};
+use std::{
+    io::Write as _,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use assistant::{Assistant, wav};
 
@@ -13,14 +21,15 @@ fn main() {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let frames = (args.iter().position(|a| a == "--frames"))
         .map_or(1500, |i| args[i + 1].parse().expect("--frames"));
-    let rest: Vec<&String> = (args.iter().enumerate())
+    // Arguments, each with whether --live came before it.
+    let rest: Vec<(&String, bool)> = (args.iter().enumerate())
         .filter(|&(i, a)| !a.starts_with("--") && (i == 0 || args[i - 1] != "--frames"))
-        .map(|(_, a)| a)
+        .map(|(i, a)| (a, args[..i].iter().any(|a| a == "--live")))
         .collect();
-    let [whisper, chat, questions @ ..] = &rest[..] else {
+    let [(whisper, _), (chat, _), questions @ ..] = &rest[..] else {
         eprintln!(
-            "Usage: assistant [--cpu] [--int8] [--frames N] <whisper-dir> <chat-dir> \
-             <question.wav | \"typed question\">..."
+            "Usage: assistant [--cpu] [--int8] [--live] [--frames N] <whisper-dir> \
+             <chat-dir> <question.wav | \"typed question\">..."
         );
         std::process::exit(2);
     };
@@ -45,7 +54,7 @@ fn main() {
         print!("{text}");
         std::io::stdout().flush().unwrap();
     };
-    for question in questions {
+    for &(question, live) in questions {
         if question.ends_with(".wav") {
             let audio = std::fs::read(question)
                 .map_err(|e| e.to_string())
@@ -54,11 +63,38 @@ fn main() {
                 eprintln!("{question}: {e}");
                 std::process::exit(1)
             });
+            let seconds = audio.len() as f32 / wav::RATE as f32;
+            let mut late = 0.0;
+            if live {
+                // As the app hears it: after 0.5 s, whenever 0.25 s more
+                // is there.
+                let (start, mut listened) = (Instant::now(), 0.0);
+                loop {
+                    let played = start.elapsed().as_secs_f32();
+                    if played >= seconds {
+                        late = played - seconds;
+                        break;
+                    }
+                    if played <= f32::max(listened + 0.25, 0.5) {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    listened = played;
+                    let text = assistant.listen(&audio[..(played * wav::RATE as f32) as usize]);
+                    eprintln!("[{played:.1} s: {text}]");
+                }
+            }
             let times = assistant.ask(&audio, |q| println!("Q: {q}\nA: "), print);
+            if live {
+                eprintln!(
+                    "\n[the first token {:.2} s after the end of the audio]",
+                    late + times.hearing + times.thinking
+                );
+            }
             eprintln!(
                 "\n[heard {:.1} s of audio in {:.2} s; {} prompt tokens in {:.2} s; \
                  {} answer tokens at {:.1}/s]",
-                audio.len() as f32 / wav::RATE as f32,
+                seconds,
                 times.hearing,
                 times.prompt_tokens,
                 times.thinking,

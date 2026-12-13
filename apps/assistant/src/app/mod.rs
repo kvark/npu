@@ -19,6 +19,10 @@ use winit::{
     window::{Window, WindowId},
 };
 
+/// Seconds of new audio before the worker hears a recording again, while
+/// its button is held.
+const STEP: f32 = 0.25;
+
 /// What the platform gives the app.
 pub struct Platform {
     /// The directory of the models.
@@ -61,6 +65,7 @@ pub fn run(event_loop: EventLoop<()>, platform: Platform) {
         worker: None,
         recording: None,
         pressing: false,
+        listened: 0.0,
         typed: String::new(),
         notice: None,
         keyboard: false,
@@ -221,6 +226,8 @@ struct App {
     recording: Option<audio::Recording>,
     /// Whether the button to talk is held.
     pressing: bool,
+    /// Seconds of the recording the worker was last given to hear.
+    listened: f32,
     typed: String,
     /// What went wrong with the microphone.
     notice: Option<String>,
@@ -405,10 +412,24 @@ impl App {
                     self.notice = Some("Allow the microphone, then hold the button again".into());
                 } else if free {
                     match audio::Recording::start() {
-                        Ok(recording) => self.recording = Some(recording),
+                        Ok(recording) => {
+                            self.recording = Some(recording);
+                            self.listened = 0.0;
+                        }
                         Err(e) => self.notice = Some(format!("The microphone failed: {e}")),
                     }
                 }
+            }
+            // What there is so far, heard again whenever the worker is
+            // free and there is more, so that the answer starts from it.
+            if let Some(recording) = &self.recording
+                && held
+                && state.live
+                && !state.hearing
+                && recording.seconds() > (self.listened + STEP).max(0.5)
+            {
+                self.listened = recording.seconds();
+                worker.listen(recording.heard());
             }
             if !held && self.pressing {
                 self.pressing = false;
