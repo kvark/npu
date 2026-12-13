@@ -2,7 +2,8 @@
 //!
 //! The array is set up once per session: eight cores (two rows of four
 //! columns) run the same [program](core::program), each fed by a shim DMA
-//! channel of its own, and the memory tiles keep values between operations,
+//! channel of its own, which also feeds a partner in the rows above, and
+//! the memory tiles keep values between operations,
 //! see [`transport`]. An operation splits into tasks for the cores: rows of
 //! a matrix product, slices of a lane-wise one. A run of consecutive
 //! operations the NPU supports becomes one transaction, which writes the
@@ -35,6 +36,8 @@ use crate::{
 const COLUMNS: u8 = 4;
 /// Rows of the cores in use, each fed by one shim DMA channel.
 const CORE_ROWS: [u8; 2] = [2, 3];
+/// Rows of their partners, which take the same streams, broadcast.
+const PARTNER_ROWS: [u8; 2] = [4, 5];
 const CORES: usize = COLUMNS as usize * CORE_ROWS.len();
 const PARTITION: Partition = Partition {
     columns: COLUMNS,
@@ -110,14 +113,19 @@ fn core_tile(index: usize) -> Tile {
     Tile::new(index as u8 / 2, CORE_ROWS[index % 2])
 }
 
+fn partner_tile(index: usize) -> Tile {
+    Tile::new(index as u8 / 2, PARTNER_ROWS[index % 2])
+}
+
 /// Everything that stays for the session: core code, routes, locks and
 /// input buffers.
-fn setup(code: &[u8]) -> Program {
+fn setup(core: &core::Core) -> Program {
     let mut p = Program::default();
     let constants = math::table();
     let lock = |id, value| Some(Lock { id, value });
-    for index in 0..CORES {
-        let tile = core_tile(index);
+    let cores = (0..CORES).map(|i| (i, core_tile(i), &core.code));
+    let partners = (0..CORES).map(|i| (i, partner_tile(i), &core.partner));
+    for (index, tile, code) in cores.chain(partners) {
         p.load_core(tile, code);
         p.block_write(tile, core::memory::CONSTANTS, &constants);
         for (direction, channel) in [
@@ -167,20 +175,27 @@ fn setup(code: &[u8]) -> Program {
         p.enable_core(tile);
     }
     for column in 0..COLUMNS {
-        let [shim, memory, low, high] = [0, 1, 2, 3].map(|row| Tile::new(column, row));
+        let [shim, memory, low, high, low_partner, high_partner] =
+            [0, 1, 2, 3, 4, 5].map(|row| Tile::new(column, row));
         for channel in 0..2 {
             p.reset_channel(memory, Direction::S2MM, channel);
             p.reset_channel(memory, Direction::MM2S, channel);
         }
         let inputs = [0, 1].map(|ch| p.shim_dma_port(shim, Direction::MM2S, ch));
-        // Up: channel 0 to the low core, 1 to the high one.
+        // Up: channel 0 to the low core and its partner, 1 to the high ones.
         p.connect(shim, inputs[0], Port::North(1));
         p.connect(memory, Port::South(1), Port::North(1));
         p.connect(low, Port::South(1), Port::Dma(0));
+        p.connect(low, Port::South(1), Port::North(1));
+        p.connect(high, Port::South(1), Port::North(1));
+        p.connect(low_partner, Port::South(1), Port::Dma(0));
         p.connect(shim, inputs[1], Port::North(2));
         p.connect(memory, Port::South(2), Port::North(2));
         p.connect(low, Port::South(2), Port::North(2));
         p.connect(high, Port::South(2), Port::Dma(0));
+        p.connect(high, Port::South(2), Port::North(2));
+        p.connect(low_partner, Port::South(2), Port::North(2));
+        p.connect(high_partner, Port::South(2), Port::Dma(0));
         // Outputs down to the memory tile.
         p.connect(low, Port::Dma(0), Port::South(0));
         p.connect(memory, Port::North(0), Port::Dma(0));
@@ -200,6 +215,10 @@ fn setup(code: &[u8]) -> Program {
             p.connect(low, from, to);
         }
         p.connect(high, Port::South(4), Port::Dma(1));
+        p.connect(high, Port::South(4), Port::North(4));
+        p.connect(low_partner, Port::South(4), Port::Dma(1));
+        p.connect(low_partner, Port::South(4), Port::North(4));
+        p.connect(high_partner, Port::South(4), Port::Dma(1));
     }
     p.connect(Tile::new(1, 1), Port::Dma(0), Port::North(4));
     // Down to host memory from memory tiles 1 and 2 in turn.
@@ -481,7 +500,7 @@ impl Backend {
             })
             .collect();
 
-        let (instructions, words) = upload(&setup(&core.code));
+        let (instructions, words) = upload(&setup(&core));
         let mut backend = Self {
             context,
             hw,

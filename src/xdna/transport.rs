@@ -522,6 +522,10 @@ fn encode(
             core::input_bytes(&task.command),
             "Input of {task:?}"
         );
+        // Chunks for the partner to drop.
+        let chunks = streamed / CHUNK_BYTES;
+        assert!(chunks < 1 << 16, "Too much input: {task:?}");
+        command[0] |= (chunks as u32) << 16;
         let inputs = (task.inputs.iter())
             .map(|input| {
                 let (offset, bytes) = input.span();
