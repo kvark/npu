@@ -10,8 +10,8 @@ other leaves.
 
 | | Prompt of 512 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
 |---|---|---|
-| NPU `bf16` | 0.39 s | 86, 71 |
-| NPU `int8` | 0.42 s | 133, 100 |
+| NPU `bf16` | 0.30 s | 86, 71 |
+| NPU `int8` | 0.31 s | 133, 100 |
 | CPU `bf16` | 0.57 s | 82, 64 |
 | CPU `int8` | 0.58 s | 137, 94 |
 
@@ -27,23 +27,28 @@ channels feed a core each. GEMMs are bound by the cores. Of 1500 tokens,
 of rows, 0.64 of parts and 0.62 waiting for the stream (measured). Each
 core takes about 1.7 GB/s of its channel's 4.
 
-Rows 4 and 5 take the streams of rows 2 and 3, broadcast: two cores share
-a channel, a command and its weights, and split the tokens. Each takes the
-chunks of `x` and of the residual of its half and passes over the other's;
-the weights of a pair stream once for 128 tokens, not twice for 64.
-Commands stay 8, outputs and gathers are 16 (memory tile channels 2 and
-3). Partners of a command they do not split take its chunks and drop them:
-its first word gives their count.
+Done: rows 4 and 5 take the streams of rows 2 and 3, broadcast. A core
+and its partner share a channel, a command and its weights, and split the
+tokens of GEMMs past 16: each runs its loop over the chunks of `x` and of
+the residual of both, its body on its own half. Commands stay 8; outputs
+and gathers of GEMMs are 16 (memory tile channels 2 and 3). Partners drop
+the chunks of other commands, which the low half of the first word counts.
+Decode keeps 8 tasks an operation, and its speed. The prompt of 512 tokens
+takes 0.30 s, not 0.39 (`int8` 0.31, not 0.42; with `bf16` activations
+0.27, not 0.37); GEMMs of 1500 tokens by 1280 by 1280, 8.5 ms, not 9.0
+(measured).
 
-GEMMs about twice as fast; the prompt of 512 tokens about 0.25 s, not 0.39
-(estimated). Decode keeps 8 tasks an operation: its firmware does not grow.
-
-1. Partners on the streams, dropping them: the same text and speed.
-2. GEMMs split by tokens.
-3. Attention, norms and maps of many rows on 16 cores.
-
-Then each core: products at 43% of the multiplier's peak over their phase
-(0.11 TFLOPS a core, measured, if `bf16` takes 128 products a cycle).
+Each core takes 32 tokens at most, for the halves of a step of `x` in `f32`
+to fit the ring of 8 chunks together: at 64 each, the core splits its 8
+chunks while the partner waits, then the other way. At 64, products take
+half as long a token (measured, with `x` in `bf16`), but the core passes
+over twice the chunks of the other half. Next:
+1. The halves of a step by turns of chunks, for 64 tokens a core.
+2. The norms, ropes and attention of a prompt on the NPU, 70 to 80 ms that
+   the CPU takes, with the NPU idle (estimated, section 2).
+3. The products: a chunk's 32 products of 16 tokens load their 1 KB of
+   tiles and the parts of `x` twice over, 64 loads in one slot, for 32
+   products (`bf16`): at most half the multiplier's peak.
 
 ## 2. GEMMs over a prompt
 

@@ -62,8 +62,8 @@ start and on average over 300 tokens:
 
 | | NPU | CPU |
 |---|---|---|
-| `bf16` | 0.39 s, then 89, 86 | 0.57 s, then 89, 82 |
-| `int8` | 0.42 s, then 143, 133 | 0.58 s, then 152, 135 |
+| `bf16` | 0.30 s, then 89, 86 | 0.57 s, then 89, 82 |
+| `int8` | 0.31 s, then 143, 133 | 0.58 s, then 152, 135 |
 
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
