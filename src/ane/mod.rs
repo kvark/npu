@@ -393,6 +393,9 @@ impl Backend {
         }
     }
 
+    /// Nothing to do: runs leave outputs in the pool.
+    pub(crate) fn invalidate(&self, _offset: usize, _size: usize) {}
+
     /// The Neural Engine counts no cycles.
     pub(crate) fn timing(&self) -> Vec<(String, Vec<u64>)> {
         Vec::new()
