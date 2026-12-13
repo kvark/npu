@@ -171,6 +171,9 @@ for each call at once; the others find it where the first leaves it, so a
 buffer may take about 1.5 GB of the DSP's 3.5 GB of addresses. Weights that
 only HMX reads stay out of it, in their packed copies. Weights stay `bf16`, read straight from the checkpoint, or come as
 `int8` with a scale per row; matrix rows are fetched into L2 ahead of use.
+HMX multiplies `f16`, yet packed `int8` weights stay `int8`, half the
+memory, and become `f16` on their way into VTCM, exactly, by integer
+operations on their bits: Qwen3 0.6B's pool takes 0.94 GB rather than 1.53.
 
 HVX on v68 computes `f32` in a format of its own, `qf32`, whose results are
 within a step of IEEE ones, so results follow the CPU's to about 1e-5 of

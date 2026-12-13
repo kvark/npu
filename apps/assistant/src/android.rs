@@ -29,6 +29,10 @@ fn android_main(app: AndroidApp) {
     );
     let (permission, keyboard, insets) = (app.clone(), app.clone(), app.clone());
     let question = extra(&app, "wav").ok().flatten().map(Into::into);
+    // `--es log debug`, for tests.
+    if let Some(level) = extra(&app, "log").ok().flatten() {
+        log::set_max_level(level.parse().unwrap_or(log::LevelFilter::Info));
+    }
     let platform = Platform {
         models,
         microphone: Box::new(move || microphone(&permission).unwrap_or(false)),

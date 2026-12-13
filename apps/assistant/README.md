@@ -149,10 +149,11 @@ the models in about 10 s. It reaches the DSP through the vendor's
 `libcdsprpc.so`, which an app without code may load only if it targets SDK
 30, as this one does; without it, the models run on the CPU, slowly.
 
-For tests, the app asks a WAV file on start:
+For tests, the app asks a WAV file on start; `--es log debug` adds its
+timings and the DSP's pools to the log:
 
 ```sh
-adb shell am start -n dev.npu.assistant/android.app.NativeActivity --es wav $D/question.wav
+adb shell am start -n dev.npu.assistant/android.app.NativeActivity --es wav $D/question.wav --es log debug
 ```
 
 The library's messages go to the system log, under `assistant`.
