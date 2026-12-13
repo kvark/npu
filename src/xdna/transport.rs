@@ -140,7 +140,7 @@ fn parts(operation: &Operation) -> (Vec<Part>, [usize; 2], [u8; 2]) {
             position += count;
             words[half] += count;
         }
-        writers[half] += 1 + task.partner.is_some() as u8;
+        writers[half] += 1 + task.partner.is_some_and(|rows| rows > 0) as u8;
     }
     (parts, words, writers)
 }
@@ -524,9 +524,10 @@ fn encode(
             core::input_bytes(&task.command),
             "Input of {task:?}"
         );
-        // The kernel, above the chunks for the partner to drop, if it takes
-        // no half.
-        let chunks = streamed / CHUNK_BYTES * task.partner.is_none() as usize;
+        // The kernel, above the chunks for the core or its partner to drop,
+        // if they do not share the task.
+        let shared = task.partner.is_some_and(|rows| rows > 0);
+        let chunks = streamed / CHUNK_BYTES * !shared as usize;
         assert!(chunks < 1 << 16, "Too much input: {task:?}");
         command[0] = command[0] << 16 | chunks as u32;
         let inputs = (task.inputs.iter())
@@ -602,7 +603,7 @@ fn encode(
             ],
             None => vec![(core_tile(task.core), 0, slot.rows)],
         };
-        for (index, (tile, first, rows)) in rows.into_iter().enumerate() {
+        for (index, (tile, first, rows)) in rows.into_iter().enumerate().filter(|r| r.1.2 > 0) {
             let apart = |(step, unit): (usize, usize)| {
                 let (step, unit) = (step as u32, unit as u32);
                 vec![(1, unit), (step, words as u32 / unit), (unit, 0)]

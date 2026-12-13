@@ -67,8 +67,9 @@ pub(super) struct Task {
     /// For rows whose units of 16 values are not after each other: words
     /// from one to the next, and words of a unit.
     pub apart: Option<(usize, usize)>,
-    /// For a GEMM, which the core shares with its partner: rows of the
-    /// output that the core makes, the partner making the rest.
+    /// For a task of the core's partner: rows of the output that the core
+    /// makes, the partner making the rest. GEMMs share them; the partner
+    /// takes attention alone.
     pub partner: Option<usize>,
     /// Byte offsets in the pool and lengths in words of the parts of the
     /// first row of the output.
@@ -1370,7 +1371,7 @@ impl Context<'_> {
                 inputs: vec![rows_of(k), rows_of(v)],
                 local: memory::Y,
                 apart: None,
-                partner: None,
+                partner: Some(0),
                 outputs: vec![(self.offset(id) + head * group * row, group * d)],
             }
         };
