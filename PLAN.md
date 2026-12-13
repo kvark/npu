@@ -10,8 +10,8 @@ other leaves.
 
 | | Prompt of 512 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
 |---|---|---|
-| NPU `bf16` | 0.23 s | 86, 71 |
-| NPU `int8` | 0.24 s | 133, 100 |
+| NPU `bf16` | 0.18 s | 86, 71 |
+| NPU `int8` | 0.19 s | 133, 100 |
 | CPU `bf16` | 0.57 s | 82, 64 |
 | CPU `int8` | 0.58 s | 137, 94 |
 
@@ -70,17 +70,24 @@ Done, all measured:
   positions. The prompt: 226 ms, not 247 (`int8` 241, not 263), the same
   text. Chunked, the NPU takes 190 ms (176 in one piece: each segment
   costs about 0.16 ms), and the CPU 69, all while the NPU runs.
+- GEMMs take the RMS norm of their input: the weights of the norm stream
+  first, each chunk of `x` goes by them in place as the squares of each
+  token add up, of two `bf16` parts, and the products of each token go by
+  its `1 / rms` before the rows, of 16 tokens at a time. The prompt's
+  segments then hold the last products of one chunk and the first of the
+  next, which the CPU waits for: SmolLM2 builds each chunk's products of
+  the next layer after its own. The prompt: 179 ms, not 226 (`int8` 189,
+  not 241), the same text. Of it, the cores take 197 Mcycles: products
+  89, rows 37.5 (33 without norms), parts 33 (20), idle 12 (33).
 - 64 tokens a core: GEMMs of SmolLM2 gain nothing. Their units fit core
   memory (39 KB of products) and the memory tiles' slots (192 KB a half)
   with 32, and past that take passes, each streaming `x` again. Of 192
   rows, 237 us, not 263.
 
 Next:
-1. Norms of prompts in the GEMMs after them: `x` by the weights of the
-   norm as it splits, its sums of squares over the steps, and the outputs
-   of each token by its `1 / rms`. The CPU's norms (6 ms) go, and so do
-   the segments between them, about 0.16 ms each, and the NPU no longer
-   waits for the CPU to finish an attention to take a norm.
+1. The norm's loop over each chunk of `x`: 24 cycles a token, as its
+   iterations never overlap, and every pass of a GEMM takes it again (13
+   Mcycles of the prompt, estimated from the parts' 20 without it).
 2. Less to stream a pair: `x` through the memory tiles to every pair of a
    group (B), so the weights have the channels, 1.73 MB a pair of 2.9 of
    1536 rows. Slots of `x` contend with those of outputs, which take 384
