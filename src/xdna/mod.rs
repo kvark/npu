@@ -486,7 +486,7 @@ impl Backend {
                         }
                         for task in &operation.tasks {
                             let outputs = task.outputs.iter();
-                            written.extend(outputs.map(|&part| operation.span(part)));
+                            written.extend(outputs.map(|&part| task.span(part)));
                         }
                     }
                     if depends {
