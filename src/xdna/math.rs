@@ -356,7 +356,6 @@ pub fn reciprocals(a: &mut Assembler, e: Env, values: &[(Chain, Reg, Reg)]) {
 /// from a guess out of the bits of `h`. Scalar registers `bits` and `magic`
 /// get clobbered.
 pub fn reciprocal_sqrt(a: &mut Assembler, e: Env, d: Reg, h: Reg, [bits, magic]: [Reg; 2]) {
-    let (y, t, c) = (Bm(10), Bm(11), Bm(12));
     // Out through memory, as all lanes hold the same bits.
     a.emit(vmov_x(X(8), h));
     first_lane(a, e, bits, low(X(8)));
@@ -364,7 +363,45 @@ pub fn reciprocal_sqrt(a: &mut Assembler, e: Env, d: Reg, h: Reg, [bits, magic]:
     a.emit(lshl(bits, bits, e.minus_one));
     a.emit(sub(bits, magic, bits));
     a.emit(vbcst32(X(8), bits));
-    a.emit(vmov_x(y, X(8)));
+    a.emit(vmov_x(GUESS, X(8)));
+    newton_reciprocal_sqrt(a, e, d, h);
+}
+
+/// [`reciprocal_sqrt`] of each lane of `h`: guesses a lane at a time,
+/// through memory, which `lane` points into.
+pub fn reciprocal_sqrt_lanes(
+    a: &mut Assembler,
+    e: Env,
+    d: Reg,
+    h: Reg,
+    [bits, magic]: [Reg; 2],
+    lane: Reg,
+) {
+    a.emit(mov(lane, e.constants));
+    a.emit(padda(lane, SCRATCH - 1024));
+    a.emit(vmov_x(X(8), h));
+    a.emit(vst(low(X(8)), lane, 0));
+    a.emit(vst(high(X(8)), lane, 32));
+    a.emit(lda(magic, e.constants, RECIPROCAL_SQRT_MAGIC - 1024));
+    repeat(a, 16, |a| {
+        a.emit(lda(bits, lane, 0));
+        a.emit(lshl(bits, bits, e.minus_one));
+        a.emit(sub(bits, magic, bits));
+        a.emit(st(bits, lane, 0));
+        a.emit(padda(lane, 4));
+    });
+    a.emit(vlda(low(X(8)), lane, -64));
+    a.emit(vlda(high(X(8)), lane, -32));
+    a.emit(vmov_x(GUESS, X(8)));
+    newton_reciprocal_sqrt(a, e, d, h);
+}
+
+/// Where the guess of [`newton_reciprocal_sqrt`] goes.
+const GUESS: Reg = Bm(10);
+
+/// `d = 1 / sqrt(2 h)` from a guess in [`GUESS`], close for each lane.
+fn newton_reciprocal_sqrt(a: &mut Assembler, e: Env, d: Reg, h: Reg) {
+    let (y, t, c) = (GUESS, Bm(11), Bm(12));
     // y (3/2 - h y^2)
     split_left(a, e, h, L1);
     load_acc(a, e, c, THREE_HALVES);
