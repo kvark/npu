@@ -494,6 +494,8 @@ pub(super) struct Lowerer {
     absorbed: HashSet<NodeId>,
     /// Writes to states, by the node whose value they take.
     writes: HashMap<NodeId, NodeId>,
+    /// Positions below this take rows of the states written.
+    pub positions: usize,
     attention: HashSet<NodeId>,
     /// Why the NPU does not take attention, or the writes it reads.
     refusals: HashMap<NodeId, String>,
@@ -543,6 +545,7 @@ impl Lowerer {
             linears: BTreeMap::new(),
             absorbed: HashSet::new(),
             writes: HashMap::new(),
+            positions: usize::MAX,
             attention: HashSet::new(),
             refusals: HashMap::new(),
             ropes: HashMap::new(),
@@ -742,6 +745,8 @@ impl Lowerer {
             match writes.collect::<Result<Vec<_>, _>>() {
                 Ok(writes) => {
                     for (value, write) in writes {
+                        let rows = graph.node(graph.node(write).inputs[0]).ty.shape[0];
+                        lowerer.positions = lowerer.positions.min(rows);
                         lowerer.writes.insert(value, write);
                         lowerer.absorbed.insert(write);
                     }

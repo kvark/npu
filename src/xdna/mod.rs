@@ -18,13 +18,16 @@ mod lower;
 mod math;
 mod transport;
 
-use std::{cell::Cell, ops::Range as Words};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range as Words,
+};
 
 use crate::{
     ArrayInfo, Bf16, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, DType, Device,
     HwContextDesc, Memory, NotSupportedError, SyncDirection,
     aie2::{BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
-    amdxdna::{Buffer, CommandEncoder, Context, HwContext},
+    amdxdna::{Buffer, CommandEncoder, Context, HwContext, SyncPoint},
     ir::{Graph, NodeId, Op},
     session::Step,
 };
@@ -57,6 +60,15 @@ struct Segment {
     /// Values that the host rounds to `bf16` before, for GEMMs: offsets of
     /// the value and of its copy, and values.
     rounded: Vec<(usize, usize, usize)>,
+    /// The dynamic nodes lowered for the next run, as the NPU ran the last.
+    ahead: Option<Ahead>,
+}
+
+/// Words of the dynamic nodes of a segment, and the positions they took:
+/// nodes and values.
+struct Ahead {
+    positions: Vec<(NodeId, usize)>,
+    words: Vec<Vec<u32>>,
 }
 
 /// A node lowered again for each run: its words, where the transaction is
@@ -464,6 +476,7 @@ impl Backend {
                     invalidated: overlapping(&run_read, &written),
                     dynamic,
                     rounded,
+                    ahead: None,
                 }
             })
             .collect();
@@ -617,15 +630,61 @@ impl Backend {
     }
 
     fn submit(&mut self, instructions: Buffer, words: u32) {
+        let sync_point = self.start(instructions, words);
+        self.wait(&sync_point);
+    }
+
+    fn start(&mut self, instructions: Buffer, words: u32) -> SyncPoint {
         self.encoder.start();
         let arguments = [self.pool, self.weights];
         (self.encoder).transaction(instructions, words, &arguments);
-        let sync_point = self.context.submit(&mut self.encoder).unwrap();
+        self.context.submit(&mut self.encoder).unwrap()
+    }
+
+    fn wait(&self, sync_point: &SyncPoint) {
         // Spin rather than sleep: a core that sleeps through the NPU's work
         // wakes at a low clock for the host's work after it.
         let start = std::time::Instant::now();
-        while !self.context.wait_for(&sync_point, 0).unwrap() {
+        while !self.context.wait_for(sync_point, 0).unwrap() {
             assert!(start.elapsed() < TIMEOUT, "NPU timed out");
+        }
+    }
+
+    /// The words of the dynamic nodes of a segment, at the positions `pos`
+    /// gives.
+    fn lower_dynamic(
+        &self,
+        index: usize,
+        graph: &Graph,
+        offsets: &[usize],
+        pos: &dyn Fn(NodeId) -> usize,
+    ) -> Ahead {
+        let positions = RefCell::new(Vec::new());
+        let read = |id: NodeId| {
+            let value = pos(id);
+            positions.borrow_mut().push((id, value));
+            value
+        };
+        let host = Host {
+            buffers: [self.pool, self.weights],
+            receipt: self.receipt,
+        };
+        let words = (self.segments[index].dynamic.iter())
+            .map(|dynamic| {
+                let Lowered::Npu(operations) =
+                    self.lowerer.lower(graph, offsets, dynamic.node, &read)
+                else {
+                    unreachable!()
+                };
+                let mut p = Program::default();
+                let mut cursor = dynamic.cursor;
+                transport::encode_all(&mut p, &operations, &dynamic.planned, &mut cursor, host);
+                p.words()
+            })
+            .collect();
+        Ahead {
+            positions: positions.into_inner(),
+            words,
         }
     }
 
@@ -645,21 +704,13 @@ impl Backend {
             }
             self.flush(table.offset, table.dim * 4);
         }
+        // Lowered as the last run went, if at these positions.
+        let ahead = (self.segments[index].ahead.take())
+            .filter(|a| a.positions.iter().all(|&(id, value)| pos(id) == value));
+        let lowered = ahead.unwrap_or_else(|| self.lower_dynamic(index, graph, offsets, &pos));
         let segment = &self.segments[index];
-        for dynamic in &segment.dynamic {
+        for (dynamic, new) in segment.dynamic.iter().zip(&lowered.words) {
             let words = &dynamic.words;
-            let Lowered::Npu(operations) = self.lowerer.lower(graph, offsets, dynamic.node, &pos)
-            else {
-                unreachable!()
-            };
-            let mut p = Program::default();
-            let host = Host {
-                buffers: [self.pool, self.weights],
-                receipt: self.receipt,
-            };
-            let mut cursor = dynamic.cursor;
-            transport::encode_all(&mut p, &operations, &dynamic.planned, &mut cursor, host);
-            let new = p.words();
             assert_eq!(new.len(), words.len(), "Operations changed shape");
             let target = segment.instructions.data() as *mut u32;
             unsafe {
@@ -693,7 +744,14 @@ impl Backend {
             sync(&(to.as_ptr() as usize - pool as usize, values * 2));
         }
         let (instructions, words) = (segment.instructions, segment.words);
-        self.submit(instructions, words);
+        let sync_point = self.start(instructions, words);
+        // The next run is likely at the next positions.
+        let most = self.lowerer.positions;
+        if lowered.positions.iter().all(|&(_, value)| value + 1 < most) {
+            let next = self.lower_dynamic(index, graph, offsets, &|id| pos(id) + 1);
+            self.segments[index].ahead = Some(next);
+        }
+        self.wait(&sync_point);
         let segment = &self.segments[index];
         let sync = |&(offset, size): &Range| {
             let piece = self.pool.at(offset as u64);
