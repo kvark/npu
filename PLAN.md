@@ -51,21 +51,30 @@ the prompt, the cores take 182 ms: products 89, rows 33, parts 20, idle
 between commands 17, waits 10; the CPU 71 ms, with the NPU idle:
 attention 60 (over 16 threads), norms 5, rope 4, writes to the cache 2.
 
+What bounds GEMMs now is what streams to each pair, not the cores (all
+measured): with the products skipped, or the split of `x` too, a GEMM of
+512 tokens by 1536 by 576 takes as long, 1.07 ms, and so does the prompt,
+whose NPU segments take 175 ms of its 248. It streams 8 operations of 64
+tokens, a pair 12 units: 1.73 MB of weights and 1.18 MB of `x` a pair, at
+2.7 GB/s; of 576 rows, 2.5 GB/s; of 192, 3.1. Reading each step of `x` in
+one piece took 3% off: its pieces are not what costs. The CPU takes 72 ms
+of the prompt: attention 60, norms 5, ropes 5, writes to the caches 2.
+
 Next:
-1. Attention of a prompt on the NPU. With `f32` kept by 3 products of
-   `bf16` parts, 13.6 G products over the prompt: 6.6 ms at the
-   multipliers' peak (estimated). Blocks of 16 tokens of a head of `k` and
-   `v` on a core, their scores by blocks of rows with a running maximum
-   and sum, so `k` and `v` stream once a block. Then norms and ropes, and
-   a layer stays on the NPU.
-2. Silu, most of the rows: about 650 cycles for 32 values (estimated),
-   its `exp`, reciprocal and products in parts.
-3. The products: 400 cycles a chunk of weights, for 256 at the peak. A
-   chunk's 32 products of 16 tokens load their 1 KB of tiles and the parts
-   of `x` twice over, 64 loads in one slot.
-4. The halves of a step by turns of chunks, for 64 tokens a core: each
-   takes 32 at most, for the halves of a step of `x` in `f32` to fit the
-   ring of 8 chunks together.
+1. Less to stream a pair. `x` through the memory tiles to every pair of a
+   group (B, set aside when the cores were the bound), so the weights have
+   the channels: 1.73 MB a pair of 2.9, of 1536 rows. Or 64 tokens a core,
+   for half the operations to stream weights, as far as the tiles of the
+   products fit core memory (39 KB: 64 tokens by 9 units).
+2. The CPU's 72 ms, with the NPU idle: overlapped, the NPU taking the
+   products of the next tokens while the CPU attends to these.
+3. Attention of a prompt on the NPU, on branch `block-attention`: the same
+   text, but the prompt takes 306 ms, not 247. Its loops wait on their
+   latencies, as iterations never overlap, and `exp` alone takes 24 M
+   cycles a core. Set aside.
+4. Silu and the products wait for the stream: the products' loads of the
+   far quads through the load B slot made a body 96 cycles, not 103, and
+   the prompt 246 ms, not 247.
 
 ## 2. GEMMs over a prompt
 
