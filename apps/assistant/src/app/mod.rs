@@ -434,6 +434,7 @@ impl App {
                         Ok(recording) => {
                             self.recording = Some(recording);
                             self.listened = 0.0;
+                            worker.warm();
                         }
                         Err(e) => self.notice = Some(format!("The microphone failed: {e}")),
                     }

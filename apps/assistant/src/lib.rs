@@ -103,6 +103,12 @@ impl Assistant {
         text
     }
 
+    /// Readies the model that answers for a question about to be asked:
+    /// see [`qwen::Chat::warm`].
+    pub fn warm(&mut self) {
+        self.chat.warm();
+    }
+
     /// Whether the NPU runs both models.
     pub fn on_npu(&self) -> bool {
         self.whisper.on_npu() && self.chat.on_npu()
