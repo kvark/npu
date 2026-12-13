@@ -1,8 +1,12 @@
 # Plan
 
-What comes next, in the order it is worth doing. Numbers are of 2026-12-12
+What comes next, in the order it is worth doing. Numbers are of 2026-12-13
 on a Ryzen 7 7840HS (XDNA, 8 cores of 4 columns), SmolLM2-135M, and say
 whether they are measured or estimated.
+
+The NPU comes first: graphs across the GPU and the NPU (section 6) wait
+until the NPU takes what it can on its own, so that neither hides what the
+other leaves.
 
 | | Prompt of 512 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
 |---|---|---|
@@ -14,7 +18,34 @@ whether they are measured or estimated.
 The NPU leads over a prompt, and as it generates, but in `int8` from a
 short prompt.
 
-## 1. GEMMs over a prompt
+## 1. Sixteen cores
+
+A context takes 4 columns of 4 cores, and sessions use 2 rows: the 8 shim
+channels feed a core each. GEMMs are bound by the cores. Of 1500 tokens,
+1280 columns by 1280 rows, as in Whisper's encoder: 8.97 ms (0.55 TFLOPS),
+8.01 ms with `x` in `bf16` (0.61), and per core 5.5 ms of products, 0.85
+of rows, 0.64 of parts and 0.62 waiting for the stream (measured). Each
+core takes about 1.7 GB/s of its channel's 4.
+
+Rows 4 and 5 take the streams of rows 2 and 3, broadcast: two cores share
+a channel, a command and its weights, and split the tokens. Each takes the
+chunks of `x` and of the residual of its half and passes over the other's;
+the weights of a pair stream once for 128 tokens, not twice for 64.
+Commands stay 8, outputs and gathers are 16 (memory tile channels 2 and
+3). Partners of a command they do not split take its chunks and drop them:
+its first word gives their count.
+
+GEMMs about twice as fast; the prompt of 512 tokens about 0.25 s, not 0.39
+(estimated). Decode keeps 8 tasks an operation: its firmware does not grow.
+
+1. Partners on the streams, dropping them: the same text and speed.
+2. GEMMs split by tokens.
+3. Attention, norms and maps of many rows on 16 cores.
+
+Then each core: products at 43% of the multiplier's peak over their phase
+(0.11 TFLOPS a core, measured, if `bf16` takes 128 products a cycle).
+
+## 2. GEMMs over a prompt
 
 Done: GEMMs of up to 64 tokens, their output over their products, and a ring
 of eight input buffers. The prompt of 512 tokens takes 0.44 s (`int8` 0.46).
@@ -82,7 +113,7 @@ The CPU's 70 to 80 ms of attention, norms and rope stay, with the NPU idle:
 After each step: `cargo test --release`, the same text (`bf16` and `int8`),
 the prompt of 512 tokens, and tokens/s.
 
-## 2. Attention over a long cache
+## 3. Attention over a long cache
 
 Done: scores and values as products of 4 x 8 by 8 x 4 matrices, exact in
 `f32` through `bf16` parts, 8 rows of the cache (two chunks) at a time.
@@ -105,7 +136,7 @@ softmax and 42k of the outputs, with little waiting (measured). Next:
 2. The kernel: each turn of its loops waits on its chains of latency.
    More turns at once need registers and program memory.
 
-## 3. Tokens past the weights
+## 4. Tokens past the weights
 
 A token streams all the weights, 269 MB in `bf16`: 8.2 ms at the most that
 the 8 channels of the shims carry from host memory, 4 bytes a cycle each
@@ -128,8 +159,23 @@ Next:
 2. The firmware takes about 10 us an operation of 8 cores, which runs two
    operations ahead: it shows after short ones. Three ahead needs
    descriptors of the shims, of which inputs and writes take all 16.
+3. Weights of 4 bits, repacked from GGUF's `Q4_0` and `Q4_1`: about 75 MB a
+   token, 2.3 ms of stream (estimated), the cores widening them to 8.
 
-## 4. Memory shared with the GPU
+## 5. Whisper's encoder
+
+Whisper large-v3-turbo's encoder is 2.3 TFLOP a window of 30 s: 1.9 of
+products and 0.4 of attention of 1500 tokens, unmasked (estimated). The
+NPU takes the products today, at 0.6 TFLOPS: about 15 s for 94 s of audio,
+where a Radeon 840M takes 1.9 s (reported) and a 780M should take about 1.
+With 16 cores and faster products, about 4 s (estimated).
+
+1. Attention of many rows of `q`, unmasked, on the NPU: the scores of a
+   block of rows, then the values, by the kernel of attention over a cache.
+2. The assistant's Whisper on the NPU of this machine, timed by parts, with
+   what stays on the CPU.
+
+## 6. Memory shared with the GPU
 
 A graph runs across a GPU and an NPU with no copy between them, and no CPU
 in between, wherever the two reach the same memory. Where they do not (a
