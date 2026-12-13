@@ -98,6 +98,8 @@ pub(crate) struct Backend {
     lowerer: Lowerer,
     segments: Vec<Segment>,
     timing: Option<Timing>,
+    /// The segment running, and when it is done.
+    running: Option<(usize, SyncPoint)>,
 }
 
 /// Cycles the cores counted, see [`core::timing`].
@@ -524,6 +526,7 @@ impl Backend {
             lowerer,
             segments,
             timing,
+            running: None,
         };
         backend.submit(instructions, words);
         backend.context.destroy_buffer(instructions);
@@ -719,8 +722,11 @@ impl Backend {
         }
     }
 
-    /// Runs a segment of the plan, at the positions the pool holds.
-    pub(crate) fn run_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
+    /// Starts a segment of the plan, at the positions the pool holds, for
+    /// the host to work on what it does not touch until
+    /// [`Self::finish_segment`].
+    pub(crate) fn start_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
+        assert!(self.running.is_none(), "A segment is running");
         let pool = self.pool.data();
         let pos = |id: NodeId| unsafe { *(pool.add(offsets[id as usize]) as *const u32) } as usize;
         for table in &self.lowerer.tables {
@@ -782,7 +788,20 @@ impl Backend {
             let next = self.lower_dynamic(index, graph, offsets, &|id| pos(id) + 1);
             self.segments[index].ahead = Some(next);
         }
+        self.running = Some((index, sync_point));
+    }
+
+    /// Whether no segment is running, or the one running is done.
+    pub(crate) fn segment_done(&self) -> bool {
+        (self.running.as_ref())
+            .is_none_or(|(_, sync_point)| self.context.wait_for(sync_point, 0).unwrap())
+    }
+
+    /// Waits for the segment running, and makes what it wrote visible.
+    pub(crate) fn finish_segment(&mut self) {
+        let (index, sync_point) = self.running.take().expect("No segment running");
         self.wait(&sync_point);
+        let pool = self.pool.data();
         let segment = &self.segments[index];
         let sync = |&(offset, size): &Range| {
             let piece = self.pool.at(offset as u64);
