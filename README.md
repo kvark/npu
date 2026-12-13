@@ -206,7 +206,9 @@ or below, or if its manifest names it in `<uses-native-library>`, which
 only apps with Java code get. On a OnePlus 9 (Snapdragon 888), apps
 and `adb shell` are allowed: its DSP is a Hexagon v68 with 4 HVX contexts,
 4 MiB of VTCM and HMX. An app maps less of the DSP's memory than `adb
-shell` does there: 1.8 GB in all, but not 2.2 GB. On the Quest 3S, only
+shell` does there, by a margin that is not simply a total: it refused a
+pool of 720 MB beside about 1.5 GB of others, which `adb shell` took, yet
+it holds 2.2 GB in five pools for Whisper base and Qwen3. On the Quest 3S, only
 Meta's own apps are allowed, and there is no NNAPI driver: the DSP is out of
 reach.
 

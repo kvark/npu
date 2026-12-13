@@ -172,7 +172,8 @@ pub struct Chat {
 
 /// What the assistant is told before every question.
 pub const SYSTEM: &str = "You are a helpful voice assistant running on a phone. \
-    Answer in one to three short sentences, as plain text.";
+    Answer in one to three short sentences, as plain text, in the language \
+    of the question.";
 
 impl Chat {
     /// Whether the NPU runs the model.

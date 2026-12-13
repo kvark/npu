@@ -14,7 +14,9 @@ use std::{
 pub const FRAMES: usize = 512;
 
 /// The directories of the models, in the directory of models.
-pub const WHISPER: &str = "whisper-tiny.en";
+/// Whisper's, the first of them there: the multilingual hear English and
+/// Russian, base better than tiny.
+pub const WHISPERS: [&str; 3] = ["whisper-base", "whisper-tiny", "whisper-tiny.en"];
 pub const CHAT: &str = "Qwen3-0.6B";
 
 enum Question {
@@ -122,15 +124,18 @@ impl Worker {
 type Update<'a> = &'a dyn Fn(&mut dyn FnMut(&mut State));
 
 fn answer_all(models: &std::path::Path, questions: mpsc::Receiver<Question>, update: Update) {
-    let (whisper, chat) = (models.join(WHISPER), models.join(CHAT));
-    if !whisper.is_dir() || !chat.is_dir() {
+    let whisper = WHISPERS.iter().map(|w| models.join(w)).find(|w| w.is_dir());
+    let chat = models.join(CHAT);
+    let (Some(whisper), true) = (whisper, chat.is_dir()) else {
         let text = format!(
-            "The models go in {}: {WHISPER} and {CHAT}",
-            models.display()
+            "The models go in {}: {} and {CHAT}",
+            models.display(),
+            WHISPERS.join(" or "),
         );
         update(&mut |s| s.status = text.clone());
         return;
-    }
+    };
+    log::info!("Models: {} and {}", whisper.display(), chat.display());
     update(&mut |s| s.status = "Loading the models…".into());
     let start = Instant::now();
     let mut assistant = match Assistant::load(&whisper, &chat, FRAMES, true, false) {
