@@ -316,6 +316,9 @@ impl Backend {
     /// Nothing to do: the DSP sees the host's writes.
     pub(crate) fn flush(&self, _offset: usize, _size: usize) {}
 
+    /// Nothing to do: the host sees the DSP's writes.
+    pub(crate) fn invalidate(&self, _offset: usize, _size: usize) {}
+
     /// The DSP counts no cycles.
     pub(crate) fn timing(&self) -> Vec<(String, Vec<u64>)> {
         Vec::new()

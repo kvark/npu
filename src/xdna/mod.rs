@@ -358,7 +358,7 @@ impl Backend {
         }
         // Values the host writes for a run, and those it reads: inputs, and
         // what goes in and out of CPU steps. Sessions make other values the
-        // host writes visible as it sets them.
+        // host writes visible as it sets them, and outputs as it reads them.
         let range = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
         let cpu_steps = (plan.iter()).filter_map(|step| match *step {
             Step::Cpu(id) => Some(id),
@@ -367,12 +367,13 @@ impl Backend {
         let inputs = (0..graph.nodes().len() as NodeId)
             .filter(|&id| matches!(graph.node(id).op, Op::Input { .. }));
         let host_written: Vec<Range> = inputs.chain(cpu_steps.clone()).map(range).collect();
-        let host_read: Vec<Range> = cpu_steps
+        let run_read: Vec<Range> = cpu_steps
             .flat_map(|id| graph.node(id).inputs.clone())
-            .chain(graph.outputs().iter().copied())
             .map(range)
             .chain(counts)
             .collect();
+        let outputs = graph.outputs().iter().map(|&id| range(id));
+        let host_read: Vec<Range> = run_read.iter().copied().chain(outputs).collect();
         // Those of `values` that `ranges` overlap.
         let overlapping = |values: &[Range], ranges: &[Range]| {
             let overlap = |a: &Range, b: &Range| a.0 < b.0 + b.1 && b.0 < a.0 + a.1;
@@ -460,7 +461,7 @@ impl Backend {
                     instructions,
                     words,
                     flushed: overlapping(&host_written, &touched),
-                    invalidated: overlapping(&host_read, &written),
+                    invalidated: overlapping(&run_read, &written),
                     dynamic,
                     rounded,
                 }
@@ -500,6 +501,14 @@ impl Backend {
         let piece = self.pool.at(offset as u64);
         (self.context)
             .sync_buffer(piece, size as u64, SyncDirection::ToDevice)
+            .unwrap();
+    }
+
+    /// Makes what the NPU wrote to bytes of the pool visible to the host.
+    pub(crate) fn invalidate(&self, offset: usize, size: usize) {
+        let piece = self.pool.at(offset as u64);
+        (self.context)
+            .sync_buffer(piece, size as u64, SyncDirection::FromDevice)
             .unwrap();
     }
 

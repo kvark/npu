@@ -330,6 +330,10 @@ impl Session {
         let id = self.graph.outputs()[index];
         let ty = &self.graph.node(id).ty;
         assert_eq!(ty.dtype, T::DTYPE, "Type of output {index} differs");
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        if let Pool::Npu(ref backend) = self.pool {
+            backend.invalidate(self.offsets[id as usize], ty.size());
+        }
         let data = unsafe { self.base.add(self.offsets[id as usize]) } as *const T;
         unsafe { std::slice::from_raw_parts(data, ty.num_elements()) }
     }
