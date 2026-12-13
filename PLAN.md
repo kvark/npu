@@ -6,15 +6,13 @@ whether they are measured or estimated.
 
 | | Prompt of 512 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
 |---|---|---|
-| NPU `bf16` | 0.39 s | 78, 66 |
-| NPU `int8` | 0.42 s | 113, 90 |
+| NPU `bf16` | 0.39 s | 86, 71 |
+| NPU `int8` | 0.42 s | 133, 100 |
 | CPU `bf16` | 0.57 s | 82, 64 |
 | CPU `int8` | 0.58 s | 137, 94 |
 
-The NPU leads over a prompt, and the CPU, by less, as it generates. As it
-generates, products of matrices take 8.9 ms of a token's 15.4 after the
-prompt, on all cores, with little waiting (measured): a product of 1536 x
-576 streams its weights at about 16 GB/s, and `int8` takes half the time.
+The NPU leads over a prompt, and as it generates, but in `int8` from a
+short prompt.
 
 ## 1. GEMMs over a prompt
 
@@ -107,7 +105,31 @@ softmax and 42k of the outputs, with little waiting (measured). Next:
 2. The kernel: each turn of its loops waits on its chains of latency.
    More turns at once need registers and program memory.
 
-## 3. Memory shared with the GPU
+## 3. Tokens past the weights
+
+A token streams all the weights, 269 MB in `bf16`: 8.2 ms at the most that
+the 8 channels of the shims carry from host memory, 4 bytes a cycle each
+(1.03 GHz), and 4.1 ms in `int8`. The cores keep up: twice the work on each
+chunk takes no longer (measured). A token from a short prompt takes 11.6 ms
+(`int8` 7.5): the rest is not the weights.
+
+Done: one submission a token, not two (a slice of everything was a node on
+the CPU); the ropes of `q` and `k` in one operation, which the products
+before them hide; outputs made visible as the host reads them, not 47 MB of
+caches a run; and the next run lowered as the NPU runs. 0.3, 0.6, 0.4 and
+0.3 ms a token (measured).
+
+What is left, of 181 operations a token: about 9 us between operations
+that stream weights (`bench`, products of `int8` and `bf16`), with an
+operation's output gathered and sent up again, and the cores' work before
+and after their products; and attention, on 3 cores, past short caches.
+Next:
+1. A timeline of the cores and the firmware, to tell their parts.
+2. The firmware takes about 10 us an operation of 8 cores, which runs two
+   operations ahead: it shows after short ones. Three ahead needs
+   descriptors of the shims, of which inputs and writes take all 16.
+
+## 4. Memory shared with the GPU
 
 A graph runs across a GPU and an NPU with no copy between them, and no CPU
 in between, wherever the two reach the same memory. Where they do not (a
