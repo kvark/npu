@@ -387,7 +387,12 @@ fn dot_any<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
         .zip(b_tail)
         .map(|(&x, &y)| x * y.to_f32())
         .sum();
-    // Halves at a time, for a few adds in a row rather than a lane each.
+    // Halves at a time, for a few adds in a row rather than a lane each. On
+    // ARM, that has LLVM keep the lanes in pairs, half its registers, and
+    // products take three times as long: there, the lanes one after another.
+    if !cfg!(target_arch = "x86_64") {
+        return acc.iter().sum::<f32>() + tail;
+    }
     let mut width = LANES;
     while width > 1 {
         width /= 2;
