@@ -10,8 +10,8 @@ other leaves.
 
 | | Prompt of 512 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
 |---|---|---|
-| NPU `bf16` | 0.25 s | 86, 71 |
-| NPU `int8` | 0.26 s | 133, 100 |
+| NPU `bf16` | 0.23 s | 86, 71 |
+| NPU `int8` | 0.24 s | 133, 100 |
 | CPU `bf16` | 0.57 s | 82, 64 |
 | CPU `int8` | 0.58 s | 137, 94 |
 
@@ -60,14 +60,33 @@ tokens, a pair 12 units: 1.73 MB of weights and 1.18 MB of `x` a pair, at
 one piece took 3% off: its pieces are not what costs. The CPU takes 72 ms
 of the prompt: attention 60, norms 5, ropes 5, writes to the caches 2.
 
+Done, all measured:
+- The CPU works while the NPU runs a segment: each step of a session
+  follows those that write what it reads or writes, or read what it
+  writes, and the NPU takes the first segment that can go. SmolLM2's
+  prompt goes in chunks of 256 tokens, for the CPU to attend to one while
+  the NPU takes the products of the other. Threads of the CPU stay, as
+  spawning 16 took 187 us an operation, and ropes keep tables of several
+  positions. The prompt: 226 ms, not 247 (`int8` 241, not 263), the same
+  text. Chunked, the NPU takes 190 ms (176 in one piece: each segment
+  costs about 0.16 ms), and the CPU 69, all while the NPU runs.
+- 64 tokens a core: GEMMs of SmolLM2 gain nothing. Their units fit core
+  memory (39 KB of products) and the memory tiles' slots (192 KB a half)
+  with 32, and past that take passes, each streaming `x` again. Of 192
+  rows, 237 us, not 263.
+
 Next:
-1. Less to stream a pair. `x` through the memory tiles to every pair of a
-   group (B, set aside when the cores were the bound), so the weights have
-   the channels: 1.73 MB a pair of 2.9, of 1536 rows. Or 64 tokens a core,
-   for half the operations to stream weights, as far as the tiles of the
-   products fit core memory (39 KB: 64 tokens by 9 units).
-2. The CPU's 72 ms, with the NPU idle: overlapped, the NPU taking the
-   products of the next tokens while the CPU attends to these.
+1. Norms of prompts in the GEMMs after them: `x` by the weights of the
+   norm as it splits, its sums of squares over the steps, and the outputs
+   of each token by its `1 / rms`. The CPU's norms (6 ms) go, and so do
+   the segments between them, about 0.16 ms each, and the NPU no longer
+   waits for the CPU to finish an attention to take a norm.
+2. Less to stream a pair: `x` through the memory tiles to every pair of a
+   group (B), so the weights have the channels, 1.73 MB a pair of 2.9 of
+   1536 rows. Slots of `x` contend with those of outputs, which take 384
+   KB of each memory tile's 512 for the two operations at a time, and
+   memory tile 1 sends packets to all cores at 4 GB/s: half of a pair's
+   rate (estimated).
 3. Attention of a prompt on the NPU, on branch `block-attention`: the same
    text, but the prompt takes 306 ms, not 247. Its loops wait on their
    latencies, as iterations never overlap, and `exp` alone takes 24 M
