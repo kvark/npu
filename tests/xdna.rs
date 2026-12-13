@@ -44,11 +44,15 @@ fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
     let Some(mut npu) = on_npu(g.clone()) else {
         return;
     };
+    // GEMMs on AIE2P take no norm, yet: theirs go to the CPU on top.
+    let operations = npu.cpu_operations();
+    let gemm_norms = (operations.iter())
+        .filter(|(_, why)| why == "GEMMs on AIE2P take no norm")
+        .count();
     assert_eq!(
-        npu.cpu_nodes(),
+        npu.cpu_nodes() - gemm_norms,
         cpu_nodes,
-        "Operations on the CPU: {:?}",
-        npu.cpu_operations()
+        "Operations on the CPU: {operations:?}"
     );
     let mut cpu = Session::new_cpu(g);
     let nodes = cpu.graph().nodes().to_vec();

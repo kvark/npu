@@ -134,6 +134,7 @@ fn pci_id(index: u32) -> [u16; 3] {
 fn device_name([vendor, device, revision]: [u16; 3]) -> String {
     match (vendor, device) {
         (0x1022, 0x1502) => "AMD NPU1 (XDNA, Phoenix/Hawk Point)".to_string(),
+        (0x1022, 0x17f0) => format!("AMD XDNA 2 NPU (Strix and later) rev {revision:02x}"),
         _ => format!("AMD NPU [{vendor:04x}:{device:04x}] rev {revision:02x}"),
     }
 }

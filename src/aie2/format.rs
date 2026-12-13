@@ -3,18 +3,21 @@
 //! The table comes from llvm-aie's `AIE2CompositeFormats.td`: each format
 //! lists its fields from the most significant bit.
 
-use super::isa::{
-    Bundle,
-    Slot::{self, *},
+use super::{
+    Arch,
+    isa::{
+        Bundle,
+        Slot::{self, *},
+    },
 };
 
 #[derive(Clone, Copy)]
-enum Field {
+pub(super) enum Field {
     Slot(Slot),
     /// Fixed bits: their count, and value.
     Bits(u8, u16),
 }
-use Field::{Bits as B, Slot as S};
+pub(super) use Field::{Bits as B, Slot as S};
 
 #[rustfmt::skip]
 const FORMATS: [(u8, &[Field]); 77] = [
@@ -97,14 +100,36 @@ const FORMATS: [(u8, &[Field]); 77] = [
     (16, &[S(Ldb), S(Lda), S(St), S(Alu), S(Mv), B(1, 0b1), S(Vec), B(1, 0b0)]),
 ];
 
-fn width(slot: Slot) -> u32 {
-    match slot {
-        Lda | St => 21,
-        Ldb => 16,
-        Alu => 20,
-        Mv => 22,
-        Lng => 42,
-        Vec => 26,
+fn width(arch: Arch, slot: Slot) -> u32 {
+    match arch {
+        Arch::Aie2 => match slot {
+            Lda | St => 21,
+            Ldb => 16,
+            Alu => 20,
+            Mv => 22,
+            Lng => 42,
+            Vec => 26,
+        },
+        Arch::Aie2p => super::aie2p::format::width(slot),
+    }
+}
+
+/// What an empty slot of a format holds.
+fn nop(arch: Arch, slot: Slot) -> u64 {
+    match arch {
+        Arch::Aie2 => match slot {
+            Mv => 0b111000,
+            Vec => 0b01_1110_0000,
+            _ => 0,
+        },
+        Arch::Aie2p => super::aie2p::format::nop(slot),
+    }
+}
+
+fn formats(arch: Arch) -> &'static [(u8, &'static [Field])] {
+    match arch {
+        Arch::Aie2 => &FORMATS,
+        Arch::Aie2p => &super::aie2p::format::FORMATS,
     }
 }
 
@@ -128,9 +153,9 @@ impl Bundle {
     }
 
     /// Sizes in bytes of the formats that hold the bundle, without repeats.
-    pub(super) fn sizes(&self) -> impl Iterator<Item = u8> {
+    pub(super) fn sizes(&self, arch: Arch) -> impl Iterator<Item = u8> {
         let mut last = 0;
-        FORMATS.iter().filter_map(move |&(size, fields)| {
+        formats(arch).iter().filter_map(move |&(size, fields)| {
             let new = size != last && self.fits(fields);
             new.then(|| {
                 last = size;
@@ -140,21 +165,15 @@ impl Bundle {
     }
 
     /// Encodes the bundle in a format of `size` bytes.
-    pub(super) fn encode(&self, size: u8) -> std::vec::Vec<u8> {
-        const NOPM: u64 = 0b111000;
-        const NOPV: u64 = 0b01_1110_0000;
-        let &(_, fields) = FORMATS
+    pub(super) fn encode(&self, arch: Arch, size: u8) -> std::vec::Vec<u8> {
+        let &(_, fields) = formats(arch)
             .iter()
             .find(|&&(s, fields)| s == size && self.fits(fields))
             .expect("No format fits");
         let bits = fields.iter().fold(0u128, |bits, &field| match field {
             S(slot) => {
-                let nop = match slot {
-                    Mv => NOPM,
-                    Vec => NOPV,
-                    _ => 0,
-                };
-                bits << width(slot) | self.get(slot).unwrap_or(nop) as u128
+                let encoding = self.get(slot).unwrap_or(nop(arch, slot));
+                bits << width(arch, slot) | encoding as u128
             }
             B(count, value) => bits << count | value as u128,
         });
