@@ -308,6 +308,7 @@ fn fused() {
         (21, DType::Q8),
         (70, DType::BF16),
         (70, DType::Q8),
+        (130, DType::BF16),
     ] {
         let mut g = Graph::new();
         let matrix = |g: &mut Graph, name: &str, rows, columns| {

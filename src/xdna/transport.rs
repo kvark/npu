@@ -120,8 +120,9 @@ struct Part {
     offset: usize,
     words: usize,
     position: usize,
-    /// Bytes from one row to the next in the pool.
+    /// Bytes from one row to the next in the pool, and rows.
     stride: usize,
+    rows: usize,
 }
 
 /// Parts of an operation's output, with the words and writers of each half.
@@ -137,6 +138,7 @@ fn parts(operation: &Operation) -> (Vec<Part>, [usize; 2], [u8; 2]) {
                 words: count,
                 position,
                 stride,
+                rows: task.rows,
             });
             position += count;
             words[half] += count;
@@ -159,8 +161,6 @@ struct Entry {
     sources: Vec<(usize, usize, usize)>,
     parts: Vec<Part>,
     words: [usize; 2],
-    /// Rows of the output.
-    rows: usize,
     writers: [u8; 2],
     /// What it streams from the pool.
     streamed: Vec<Range>,
@@ -178,7 +178,6 @@ impl Entry {
             sources,
             parts,
             words,
-            rows: operation.rows,
             writers,
             streamed,
         }
@@ -186,7 +185,7 @@ impl Entry {
 
     /// The bytes of the pool that a part of the output takes.
     fn span(&self, part: &Part) -> Range {
-        (part.offset, (self.rows - 1) * part.stride + part.words * 4)
+        (part.offset, (part.rows - 1) * part.stride + part.words * 4)
     }
 }
 
@@ -208,7 +207,7 @@ fn find(
         if parts.is_empty() {
             continue;
         }
-        if entry.rows > 1 {
+        if parts.iter().any(|p| p.rows > 1) {
             return None;
         }
         parts.sort_by_key(|p| p.offset);
@@ -277,30 +276,32 @@ fn plan_within(
         }
     }
 
-    // Slots, first fit, freed once the last operation that takes them is
-    // done.
+    // Slots at the bottom, or the top, for large ones to take turns, or past
+    // another, freed once the last operation that takes them is done.
     let mut live: Vec<(Slot, usize)> = Vec::new();
     let mut slots = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         live.retain(|&(_, last)| last + DEPTH > index);
-        live.sort_by_key(|(slot, _)| slot.address);
         let mut slot = Slot {
             address: RESERVED,
             lock: 0,
             words: entry.words,
-            rows: entry.rows,
+            rows: entry.parts.iter().map(|p| p.rows).max().unwrap_or(1),
             writers: entry.writers,
         };
         let bytes = slot.bytes();
-        for (other, _) in &live {
-            if slot.address + bytes <= other.address {
-                break;
-            }
-            slot.address = slot.address.max(other.address + other.bytes());
-        }
-        if slot.address + bytes > MEMORY_TILE_BYTES {
-            return None;
-        }
+        let clear = |address: u32| {
+            address >= RESERVED
+                && address + bytes <= MEMORY_TILE_BYTES
+                && (live.iter())
+                    .all(|(o, _)| o.address + o.bytes() <= address || address + bytes <= o.address)
+        };
+        let top = MEMORY_TILE_BYTES.saturating_sub(bytes) & !63;
+        let past = live.iter().map(|(o, _)| o.address + o.bytes());
+        slot.address = [RESERVED, top]
+            .into_iter()
+            .chain(past)
+            .find(|&a| clear(a))?;
         slot.lock =
             (0..MEMORY_TILE_LOCKS).find(|&id| live.iter().all(|(slot, _)| slot.lock != id))?;
         live.push((slot, last[index]));
@@ -410,16 +411,21 @@ fn rows_of(words: usize, step: usize, rows: usize, shim: bool) -> Vec<(u32, u32)
     dimensions
 }
 
-/// A run of words of each row of a slot, from memory tile `writer`: in its
-/// own memory or its neighbor's, past the lock of that half counting all of
-/// its writers.
-fn read(slot: Slot, writer: usize, half: usize, first: usize, words: usize) -> BufferDescriptor {
+/// A run of words of each of `rows` rows of a slot, from memory tile
+/// `writer`: in its own memory or its neighbor's, past the lock of that half
+/// counting all of its writers.
+fn read(
+    slot: Slot,
+    writer: usize,
+    half: usize,
+    [first, words, rows]: [usize; 3],
+) -> BufferDescriptor {
     let side = [[Side::Own, Side::East], [Side::West, Side::Own]][writer][half];
     let count = slot.writers[half] as i8;
     BufferDescriptor {
         address: slot.address + 4 * first as u32,
-        length: (words * slot.rows) as u32,
-        dimensions: rows_of(words, slot.words[half], slot.rows, false),
+        length: (words * rows) as u32,
+        dimensions: rows_of(words, slot.words[half], rows, false),
         acquire: Some(Lock {
             id: slot.lock,
             value: -count,
@@ -587,7 +593,7 @@ fn encode(
 
     // Outputs to the slot, a gather each.
     let mut position = [0; 2];
-    let mut runs: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    let mut runs: Vec<(usize, Part)> = Vec::new();
     let mut written = written.iter();
     for task in &operation.tasks {
         let words: usize = task.outputs.iter().map(|o| o.1).sum();
@@ -597,9 +603,9 @@ fn encode(
         let rows = match task.partner {
             Some(rows) => vec![
                 (core_tile(task.core), 0, rows),
-                (partner_tile(task.core), rows, slot.rows - rows),
+                (partner_tile(task.core), rows, task.rows - rows),
             ],
-            None => vec![(core_tile(task.core), 0, slot.rows)],
+            None => vec![(core_tile(task.core), 0, task.rows)],
         };
         for (index, (tile, first, rows)) in rows.into_iter().enumerate().filter(|r| r.1.2 > 0) {
             let apart = |(step, unit): (usize, usize)| {
@@ -634,22 +640,30 @@ fn encode(
             p.buffer_descriptor(memory, id, &gather);
             p.start_dma(memory, Direction::S2MM, channel, id, 1, false);
         }
-        // Runs of what goes down: half, first word, words, offset and
-        // stride.
+        // Runs of what goes down, by half, from a word of its rows.
         for &(offset, count, stride) in &task.outputs {
             let end = offset + count * 4;
             assert!(end <= sizes[ARG_POOL as usize], "Past the buffer: {task:?}");
             if *written.next().unwrap() {
                 match runs.last_mut() {
-                    Some(run)
-                        if run.0 == half
-                            && run.1 + run.2 == position[half]
-                            && run.3 + run.2 * 4 == offset
-                            && run.4 == stride =>
+                    Some((h, run))
+                        if *h == half
+                            && run.position + run.words == position[half]
+                            && run.offset + run.words * 4 == offset
+                            && (run.stride, run.rows) == (stride, task.rows) =>
                     {
-                        run.2 += count
+                        run.words += count
                     }
-                    _ => runs.push((half, position[half], count, offset, stride)),
+                    _ => runs.push((
+                        half,
+                        Part {
+                            offset,
+                            words: count,
+                            position: position[half],
+                            stride,
+                            rows: task.rows,
+                        },
+                    )),
                 }
             }
             position[half] += count;
@@ -673,11 +687,11 @@ fn encode(
         let middle = slot.words[0];
         let mut pieces = Vec::new();
         if first < middle {
-            pieces.push(read(slot, 0, 0, first, words.min(middle - first)));
+            pieces.push(read(slot, 0, 0, [first, words.min(middle - first), 1]));
         }
         if first + words > middle {
             let start = first.max(middle);
-            pieces.push(read(slot, 0, 1, start - middle, first + words - start));
+            pieces.push(read(slot, 0, 1, [start - middle, first + words - start, 1]));
         }
         let count = pieces.len();
         for (i, mut piece) in pieces.into_iter().enumerate() {
@@ -698,7 +712,7 @@ fn encode(
     let receipt = |h| BufferDescriptor {
         length: 1,
         dimensions: Vec::new(),
-        ..read(slot, place, h, 0, 1)
+        ..read(slot, place, h, [0, 1, 1])
     };
     let mut reads: Vec<_> = quiet.iter().map(|&h| receipt(h)).collect();
     let mut writes = Vec::new();
@@ -709,19 +723,19 @@ fn encode(
         };
         writes.push((address(ARG_POOL, host.receipt), receipt));
     }
-    for (i, &(half, first, words, offset, stride)) in runs.iter().enumerate() {
-        let mut bd = read(slot, place, half, first, words);
+    for (i, &(half, run)) in runs.iter().enumerate() {
+        let mut bd = read(slot, place, half, [run.position, run.words, run.rows]);
         // Runs of a half after its first.
         if i > 0 && runs[i - 1].0 == half {
             (bd.acquire, bd.release) = (None, None);
         }
         reads.push(bd);
         let bd = BufferDescriptor {
-            length: (words * slot.rows) as u32,
-            dimensions: rows_of(words, stride / 4, slot.rows, true),
+            length: (run.words * run.rows) as u32,
+            dimensions: rows_of(run.words, run.stride / 4, run.rows, true),
             ..Default::default()
         };
-        writes.push((address(ARG_POOL, offset), bd));
+        writes.push((address(ARG_POOL, run.offset), bd));
     }
     let first = WRITER_BDS + place as u8 * CHAIN;
     chain(p, writer, first, reads);

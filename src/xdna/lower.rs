@@ -74,6 +74,15 @@ pub(super) struct Task {
     /// Parts of the output: the byte offset of the first row of each in the
     /// pool, its words, and bytes from one row to the next.
     pub outputs: Vec<(usize, usize, usize)>,
+    /// Rows of the output.
+    pub rows: usize,
+}
+
+impl Task {
+    /// The bytes of the pool that a part of the output takes.
+    pub fn span(&self, (offset, words, stride): (usize, usize, usize)) -> Range {
+        (offset, (self.rows - 1) * stride + words * 4)
+    }
 }
 
 /// Tasks on distinct cores in order, done together.
@@ -82,15 +91,6 @@ pub(super) struct Operation {
     pub tasks: Vec<Task>,
     /// Values of the pool that every core takes, in `memory::IN`.
     pub broadcasts: Vec<Range>,
-    /// Rows of the output.
-    pub rows: usize,
-}
-
-impl Operation {
-    /// The bytes of the pool that a part of the output takes.
-    pub fn span(&self, (offset, words, stride): (usize, usize, usize)) -> Range {
-        (offset, (self.rows - 1) * stride + words * 4)
-    }
 }
 
 /// Where a block of 16 rows of a matrix goes in the weights, transposed: its
@@ -128,8 +128,11 @@ struct Linear {
     /// An RMS norm that the input comes from.
     norm: Option<NodeId>,
     end: End,
-    /// Tokens of an operation at most.
+    /// Tokens of a group at most.
     tokens: usize,
+    /// Groups of tokens of an operation: one on all cores, or two on half
+    /// of them each.
+    split: usize,
     /// Operations by rows: the shares of the cores in each.
     passes: Vec<Vec<Share>>,
 }
@@ -175,12 +178,12 @@ pub(super) fn load((offset, bytes): Range) -> Operation {
             apart: None,
             partner: None,
             outputs: vec![(offset + start, words, 0)],
+            rows: 1,
         }
     };
     Operation {
         tasks: shares(core::chunks(bytes)).map(task).collect(),
         broadcasts: Vec::new(),
-        rows: 1,
     }
 }
 
@@ -196,11 +199,11 @@ pub(super) fn times(offset: usize) -> Operation {
         apart: None,
         partner: None,
         outputs: vec![(offset + core * words * 4, words, 0)],
+        rows: 1,
     };
     Operation {
         tasks: (0..CORES).map(task).collect(),
         broadcasts: Vec::new(),
-        rows: 1,
     }
 }
 
@@ -497,6 +500,7 @@ fn linears(graph: &Graph, users: &[Vec<NodeId>]) -> BTreeMap<NodeId, Linear> {
                     end,
                     tokens: 1,
                     passes: Vec::new(),
+                    split: 1,
                 };
                 (first, linear)
             })
@@ -617,16 +621,24 @@ impl Lowerer {
             };
             let each = units.div_ceil(CORES);
             let gemm = gemm(tokens, columns);
-            let (tokens, each) = if tokens == 1 {
-                (1, each)
+            let (tokens, each, split) = if tokens == 1 {
+                (1, each, 1)
             } else if gemm {
                 // In even groups of at most a GEMM's tokens, which a core
-                // and its partner take half of each, or of fewer, halving,
-                // while that takes fewer passes over the rows: `x` streams
-                // again for each pass. As many units as fit. Groups that a
-                // core and its partner take, or one that a core takes.
+                // and its partner take half of each, or of fewer, halving.
+                // An operation takes a group on all cores, or two on half
+                // of them, which then take twice the units. As many units as
+                // fit. Of these, the fewest bytes streamed to a core: `x`
+                // streams again for each operation. Groups that a core and
+                // its partner take, or one that a core takes. Each half
+                // writes a run of each result: two groups take two at most,
+                // of the four runs an operation writes.
                 let residual = matches!(linear.end, End::Residual { .. });
-                let choice = |most: usize| {
+                let results = match linear.end {
+                    End::Plain => linear.products.len(),
+                    _ => 1,
+                };
+                let choice = |most: usize, split: usize| {
                     let groups = tokens.div_ceil(most);
                     let least = tokens / groups;
                     let tokens = tokens.div_ceil(groups);
@@ -636,19 +648,25 @@ impl Lowerer {
                         core::gemm_output(each_half, units, per_unit, residual).is_some()
                             && bytes * CORES / 2 <= MAX_SLOT
                     };
-                    let units = (1..=each).rev().find(|&u| fits(u)).unwrap();
-                    (paired(least) || groups == 1).then_some((tokens, units))
+                    let pairs = CORES / split;
+                    let each = (1..=units.div_ceil(pairs))
+                        .rev()
+                        .find(|&u| fits(u))
+                        .unwrap();
+                    let passes = units.div_ceil(pairs * each);
+                    let operations = groups.div_ceil(split) * passes;
+                    let unit_bytes = units.div_ceil(pairs * passes) * per_unit * block_bytes;
+                    let streamed = operations * (tokens * columns * 4 + unit_bytes);
+                    let paired = paired(least) || groups == 1;
+                    let runs = split * results <= 4;
+                    (paired && groups >= split && runs).then_some((streamed, tokens, each, split))
                 };
                 let most = 2 * core::PAIRED_TOKENS.min(core::GEMM_TOKENS);
-                let mut best = choice(most).unwrap();
-                let mut most = most / 2;
-                while let Some(next) = choice(most) {
-                    if units.div_ceil(CORES * next.1) < units.div_ceil(CORES * best.1) {
-                        best = next;
-                    }
-                    most /= 2;
-                }
-                best
+                let sizes = std::iter::successors(Some(most), |&m| Some(m / 2));
+                let choices = sizes.map_while(|most| choice(most, 1).map(|c| (most, c)));
+                let choices = choices.flat_map(|(most, c)| [Some(c), choice(most, 2)]);
+                let (_, tokens, each, split) = choices.flatten().min_by_key(|c| c.0).unwrap();
+                (tokens, each, split)
             } else {
                 let most = (1..=tokens.min(core::MAX_TOKENS))
                     .rev()
@@ -656,14 +674,15 @@ impl Lowerer {
                     .unwrap();
                 let tokens = tokens.div_ceil(tokens.div_ceil(most));
                 let each = (1..=each).rev().find(|&u| fits(tokens, u)).unwrap();
-                (tokens, each)
+                (tokens, each, 1)
             };
             linear.tokens = tokens;
-            let passes = units.div_ceil(CORES * each);
+            linear.split = split;
+            let passes = units.div_ceil(CORES / split * each);
             let size = &mut lowerer.weights_size;
             for (_, start, count) in parts(units, passes) {
                 let mut pass = Vec::new();
-                for (core, first, units) in shares(count) {
+                for (core, first, units) in parts(count, CORES / split) {
                     let begin = *size;
                     let mut scales = 0;
                     let first = start + first;
@@ -1060,6 +1079,7 @@ impl Context<'_> {
                     apart: None,
                     partner: None,
                     outputs,
+                    rows: count,
                 }
             };
             let broadcasts = if streamed {
@@ -1073,7 +1093,6 @@ impl Context<'_> {
             Operation {
                 tasks: pass.iter().map(task).collect(),
                 broadcasts,
-                rows: count,
             }
         };
         // Many tokens take steps of columns: those of `x`, padded to 8 tokens
@@ -1081,7 +1100,7 @@ impl Context<'_> {
         // A core and its partner take `padded` tokens each, the partner
         // those past the core's, if it gets some. `x` and the residual
         // stream for both, or twice for a core alone.
-        let steps = |first_token: usize, count: usize, pass: &[Share]| {
+        let steps = |first_token: usize, count: usize, pass: &[Share], base: usize| {
             let (padded, halves) = match paired(count) {
                 true => (half(count), 2),
                 false => (count.next_multiple_of(core::GEMM_GROUP), 1),
@@ -1161,28 +1180,34 @@ impl Context<'_> {
                     })
                     .collect();
                 Task {
-                    core: share.core,
+                    core: base + share.core,
                     command,
                     inputs,
                     local: address,
                     apart,
                     partner: (halves == 2).then_some(padded),
                     outputs,
+                    rows: count,
                 }
             };
-            Operation {
-                tasks: pass.iter().map(task).collect(),
-                broadcasts: Vec::new(),
-                rows: count,
-            }
+            pass.iter().map(task).collect::<Vec<_>>()
         };
+        // Groups of tokens a pass at a time, each on its half of the cores
+        // if they split.
         let groups = parts(tokens, tokens.div_ceil(linear.tokens));
         let groups: Vec<_> = groups.map(|(_, first, count)| (first, count)).collect();
-        (groups.iter())
-            .flat_map(|&(first, count)| {
+        (groups.chunks(linear.split))
+            .flat_map(|groups| {
                 (linear.passes.iter()).map(move |pass| match gemm(tokens, columns) {
-                    true => steps(first, count, pass),
-                    false => operation(first, count, pass),
+                    true => Operation {
+                        tasks: (groups.iter().enumerate())
+                            .flat_map(|(i, &(first, count))| {
+                                steps(first, count, pass, i * CORES / 2)
+                            })
+                            .collect(),
+                        broadcasts: Vec::new(),
+                    },
+                    false => operation(groups[0].0, groups[0].1, pass),
                 })
             })
             .collect()
@@ -1223,6 +1248,7 @@ impl Context<'_> {
                             apart: None,
                             partner: None,
                             outputs: vec![(y + piece + start, vectors * 16, 0)],
+                            rows: 1,
                         }
                     };
                     let bytes = (count * 4 - piece).min(core::MAX_INPUT * 4);
@@ -1231,7 +1257,6 @@ impl Context<'_> {
                         broadcasts: (0..node.inputs.len())
                             .map(|i| (offset(i) + piece, bytes))
                             .collect(),
-                        rows: 1,
                     }
                 };
                 Some(
@@ -1260,6 +1285,7 @@ impl Context<'_> {
                         apart: None,
                         partner: None,
                         outputs: vec![(y + row * bytes, length, 0)],
+                        rows: 1,
                     }
                 };
                 // Rows of a few at a time, a core each.
@@ -1268,7 +1294,6 @@ impl Context<'_> {
                 let operations = rows.chunks(each).map(|rows| Operation {
                     tasks: rows.iter().enumerate().map(|(c, &r)| task(c, r)).collect(),
                     broadcasts: vec![(offset(0) + rows[0] * bytes, rows.len() * bytes)],
-                    rows: 1,
                 });
                 Some(operations.collect())
             }
@@ -1315,15 +1340,12 @@ impl Context<'_> {
                 apart: None,
                 partner: None,
                 outputs: vec![(y + first * head, heads * dim, 0)],
+                rows: 1,
             }));
             broadcasts.push((self.offset(node.inputs[0]), heads(id) * head));
             base += count;
         }
-        Operation {
-            tasks,
-            broadcasts,
-            rows: 1,
-        }
+        Operation { tasks, broadcasts }
     }
 
     /// Attention of a token: a task per group of heads that share rows.
@@ -1374,6 +1396,7 @@ impl Context<'_> {
                 apart: None,
                 partner: Some(0),
                 outputs: vec![(self.offset(id) + head * group * row, group * d, 0)],
+                rows: 1,
             }
         };
         let heads: Vec<_> = (0..hkv).collect();
@@ -1382,7 +1405,6 @@ impl Context<'_> {
             Operation {
                 tasks: tasks.map(|(core, &head)| task(core, head)).collect(),
                 broadcasts: vec![(self.offset(q), hq * row)],
-                rows: 1,
             }
         });
         operations.collect()
