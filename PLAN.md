@@ -83,22 +83,25 @@ Done, all measured:
   memory (39 KB of products) and the memory tiles' slots (192 KB a half)
   with 32, and past that take passes, each streaming `x` again. Of 192
   rows, 237 us, not 263.
+- The norm's loop over each chunk of `x` takes 4 tokens an iteration,
+  through pointers of its own, for its chains to overlap: parts 30.3
+  Mcycles, not 33.7, and the prompt about 180 ms, not 181, as what streams
+  to each pair bounds it. The whole chunk unrolled took parts to 28.8 for
+  the same time and 416 more bytes of program. Every core takes the norm
+  of every token, once for each pass.
 
 Next:
-1. The norm's loop over each chunk of `x`: 24 cycles a token, as its
-   iterations never overlap, and every pass of a GEMM takes it again (13
-   Mcycles of the prompt, estimated from the parts' 20 without it).
-2. Less to stream a pair: `x` through the memory tiles to every pair of a
+1. Less to stream a pair: `x` through the memory tiles to every pair of a
    group (B), so the weights have the channels, 1.73 MB a pair of 2.9 of
    1536 rows. Slots of `x` contend with those of outputs, which take 384
    KB of each memory tile's 512 for the two operations at a time, and
    memory tile 1 sends packets to all cores at 4 GB/s: half of a pair's
    rate (estimated).
-3. Attention of a prompt on the NPU, on branch `block-attention`: the same
+2. Attention of a prompt on the NPU, on branch `block-attention`: the same
    text, but the prompt takes 306 ms, not 247. Its loops wait on their
    latencies, as iterations never overlap, and `exp` alone takes 24 M
    cycles a core. Set aside.
-4. Silu and the products wait for the stream: the products' loads of the
+3. Silu and the products wait for the stream: the products' loads of the
    far quads through the load B slot made a body 96 cycles, not 103, and
    the prompt 246 ms, not 247.
 
