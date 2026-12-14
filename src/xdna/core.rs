@@ -1158,46 +1158,45 @@ fn gemm_tiles(a: &mut Coder, count: Reg, scalar: Reg) {
 /// A chunk of 8 tokens of a step of `x`, at `P(0)`, by the weights of the
 /// norm in place, 16 columns at a time by `[w|w]` in `weights`. The squares
 /// of each token add to its 16 lanes at `P(3)`, which moves past them. Of
-/// two parts each, `h + m`, two tokens at a time: `x w = [h|m] [w|w]` and
-/// `x^2 = [h|m] [h|m] + [h|m] [m|h]`.
+/// two parts each, `h + m`: `x w = [h|m] [w|w]` and `x^2 = [h|m] [h|m] +
+/// [h|m] [m|h]`. Of 4 tokens at a time, read and written through pointers
+/// of their own, for the chains to overlap.
 fn gemm_norm_chunk(a: &mut Coder, weights: [Reg; 2]) {
-    let (x, sums, count) = (P(2), P(3), R(16));
+    let (x_in, x, sums_in, sums, count) = (P(2), P(5), P(4), P(3), R(16));
     let row = (4 * CHUNK) as i32;
+    let tokens = 4;
+    a.emit(mov(x_in, P(0)));
     a.emit(mov(x, P(0)));
-    a.emit(mova(count, (CHUNK_BYTES as i32 / row) / 2));
+    a.emit(mova(count, CHUNK_BYTES as i32 / row / tokens));
     repeat(a, count, |a| {
-        let totals = [Bm(12), Bm(13)];
-        for (t, &total) in totals.iter().enumerate() {
-            load_at(a, total, sums, 64 * t as i32);
+        a.emit(mov(sums_in, sums));
+        let parts = [X(0), X(2), X(4), X(6), X(9)];
+        let masks = [X(1), X(3), X(5), X(7), X(11)];
+        for t in 0..tokens {
+            let total = Bm(12 + (t % 6) as u8);
+            load_at(a, total, sums_in, 64 * t);
+            for half in 0..2 {
+                let n = (2 * t + half) as usize;
+                let (v, f) = (Bm(2 * (n % 6) as u8), Bm(2 * (n % 6) as u8 + 1));
+                let (hm, mh) = (parts[n % 5], masks[n % 5]);
+                let offset = row * t + 64 * half;
+                load_at(a, v, x_in, offset);
+                a.emit(vconv_bf16(low(hm), v));
+                a.emit(vconv_f32(f, low(hm)));
+                a.emit(vsub(f, v, f, MODE_ACC));
+                a.emit(vconv_bf16(high(hm), f));
+                a.emit(vmov(low(mh), high(hm)));
+                a.emit(vmov(high(mh), low(hm)));
+                a.emit(vmac(total, total, hm, hm, MODE_BF16));
+                a.emit(vmac(total, total, hm, mh, MODE_BF16));
+                a.emit(vmul(v, hm, weights[half as usize], MODE_BF16));
+                store_at(a, v, x, offset);
+            }
+            store_at(a, total, sums, 64 * t);
         }
-        // Memory goes in order through a pointer: loads first, for the
-        // chains to overlap.
-        let v = |c: u8| Bm(3 * c);
-        for c in 0..4u8 {
-            load_at(a, v(c), x, 64 * c as i32);
-        }
-        for c in 0..4u8 {
-            let (v, f, r) = (v(c), Bm(3 * c + 1), Bm(3 * c + 2));
-            let (hm, mh) = (X(2 * c), X(2 * c + 1));
-            let total = totals[c as usize / 2];
-            a.emit(vconv_bf16(low(hm), v));
-            a.emit(vconv_f32(f, low(hm)));
-            a.emit(vsub(r, v, f, MODE_ACC));
-            a.emit(vconv_bf16(high(hm), r));
-            a.emit(vmov(low(mh), high(hm)));
-            a.emit(vmov(high(mh), low(hm)));
-            a.emit(vmac(total, total, hm, hm, MODE_BF16));
-            a.emit(vmac(total, total, hm, mh, MODE_BF16));
-            a.emit(vmul(v, hm, weights[c as usize % 2], MODE_BF16));
-        }
-        for c in 0..4u8 {
-            store_at(a, v(c), x, 64 * c as i32);
-        }
-        for (t, &total) in totals.iter().enumerate() {
-            store_at(a, total, sums, 64 * t as i32);
-        }
-        a.emit(padda(x, 2 * row));
-        a.emit(padds(sums, 128));
+        a.emit(padda(x_in, row * tokens));
+        a.emit(padds(x, row * tokens));
+        a.emit(padds(sums, 64 * tokens));
     });
 }
 
