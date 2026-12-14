@@ -109,6 +109,24 @@ fn bias_repeats_over_rows() {
     assert_eq!(y, [11.0, 22.0, 33.0, 14.0, 25.0, 36.0]);
 }
 
+/// Adds of more values than a thread takes, of a row that repeats and of
+/// as many values, in pieces that end within rows.
+#[test]
+fn adds_on_threads() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[100001, 3]));
+    let b = g.input("b", TensorType::f32(&[3]));
+    let y = g.add_bias(x, b);
+    let y = g.add(y, x);
+    g.set_outputs(&[y]);
+    let x: Vec<f32> = (0..100001 * 3).map(|i| i as f32).collect();
+    let y = run(g, &[("x", &x), ("b", &[0.5, 1.5, 2.5])]);
+    let expected: Vec<f32> = (0..x.len())
+        .map(|i| 2.0 * i as f32 + [0.5, 1.5, 2.5][i % 3])
+        .collect();
+    assert_eq!(y, expected);
+}
+
 #[test]
 fn gelu_values() {
     let mut g = Graph::new();
