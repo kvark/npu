@@ -23,6 +23,7 @@ mod transport;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     ops::Range as Words,
 };
 
@@ -268,7 +269,12 @@ fn supports(array: &ArrayInfo) -> bool {
 /// The architecture of the cores of an NPU, by its PCI device ID: the
 /// driver gives both as AIE 1.1.
 fn arch(context: &Context) -> Option<Arch> {
-    match context.device_information().pci_id {
+    arch_of(context.device_information().pci_id)
+}
+
+/// The architecture of an NPU by its PCI IDs.
+fn arch_of(pci_id: [u16; 3]) -> Option<Arch> {
+    match pci_id {
         [0x1022, 0x1502, _] => Some(Arch::Aie2),
         [0x1022, 0x17f0, _] => Some(Arch::Aie2p),
         _ => None,
@@ -366,9 +372,37 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
 
 impl Backend {
     /// Parameters the device keeps elsewhere, which need no space in the
-    /// pool: none.
-    pub(crate) fn unstored(_graph: &Graph, _desc: &crate::SessionDesc) -> Vec<NodeId> {
-        Vec::new()
+    /// pool: matrices that only the NPU reads, from its copies in the
+    /// weights.
+    pub(crate) fn unstored(graph: &Graph, _desc: &crate::SessionDesc) -> Vec<NodeId> {
+        // The NPU that a context takes, unopened: if it goes unused after
+        // all, so does this.
+        let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
+        let Some(arch) = ids.into_iter().find_map(arch_of) else {
+            return Vec::new();
+        };
+        // Where values are and what routines take does not change what goes
+        // to the NPU.
+        let lowerer = Lowerer::new(graph, 0, &[0; core::ROUTINES], arch);
+        let offsets = vec![0; graph.nodes().len()];
+        let storage = |mut id: NodeId| {
+            while let Some(input) = graph.node(id).op.alias() {
+                id = graph.node(id).inputs[input];
+            }
+            id
+        };
+        let cpu = |&id: &NodeId| {
+            let lowered = lowerer.lower(graph, &offsets, id, &|_| 0);
+            graph.node(id).op.computes() && matches!(lowered, Lowered::Cpu)
+        };
+        let read: HashSet<NodeId> = (0..graph.nodes().len() as NodeId)
+            .filter(cpu)
+            .flat_map(|id| graph.node(id).inputs.iter().copied())
+            .chain(graph.outputs().iter().copied())
+            .map(storage)
+            .collect();
+        let placed = lowerer.placements.keys().copied();
+        placed.filter(|id| !read.contains(id)).collect()
     }
 
     /// Sets up the NPU for a graph whose values are at `offsets` in a pool
