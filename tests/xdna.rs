@@ -5,7 +5,7 @@
 
 mod common;
 
-use npu::{Bf16, DType, Graph, Session, TensorType, Unary};
+use npu::{Bf16, DType, Graph, Session, SessionDesc, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -23,8 +23,8 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
 static NPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A session of `g` on the NPU, or none on CI machines.
-fn on_npu(g: Graph) -> Option<Session> {
-    let session = Session::new(g);
+fn on_npu(g: Graph, desc: &SessionDesc) -> Option<Session> {
+    let session = Session::with_desc(g, desc);
     if !session.has_npu() && std::env::var_os("CI").is_some() {
         eprintln!("Skipping: no NPU");
         return None;
@@ -42,8 +42,13 @@ fn compare(g: Graph, cpu_nodes: usize, tolerance: f32) {
 /// Like [`compare`], for a run at each position: `u32` inputs hold it, and
 /// the others are random again.
 fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
+    compare_with(g, &SessionDesc::default(), cpu_nodes, tolerance, positions);
+}
+
+/// Like [`compare_at`], for a session of `desc`.
+fn compare_with(g: Graph, desc: &SessionDesc, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
     let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut npu) = on_npu(g.clone()) else {
+    let Some(mut npu) = on_npu(g.clone(), desc) else {
         return;
     };
     // GEMMs on AIE2P take no norm, yet: theirs go to the CPU on top.
@@ -123,7 +128,7 @@ fn refusals() {
     let w = g.parameter("v", TensorType::new(&[576, 64], DType::BF16));
     let v = g.matmul(x, w);
     g.set_outputs(&[z, v]);
-    let Some(session) = on_npu(g) else {
+    let Some(session) = on_npu(g, &SessionDesc::default()) else {
         return;
     };
     let refusals = [
@@ -225,7 +230,7 @@ fn ranges() {
     let silu = g.unary(Unary::Silu, x);
     let norm = g.rms_norm(x, w, 1e-5);
     g.set_outputs(&[silu, norm]);
-    let Some(mut npu) = on_npu(g.clone()) else {
+    let Some(mut npu) = on_npu(g.clone(), &SessionDesc::default()) else {
         return;
     };
     let mut cpu = Session::new_cpu(g);
@@ -424,6 +429,24 @@ fn attention_alone() {
     compare_at(g, 0, 1e-6, &positions);
 }
 
+/// Attention over all rows, in `bf16`, by sessions that round the inputs of
+/// GEMMs so: of more queries than a task takes, over rows of `k` and `v`
+/// past a whole block, which pairs of heads share.
+#[test]
+fn full_attention() {
+    let (tokens, rows) = (72, 100);
+    let mut g = Graph::new();
+    let q = g.input("q", TensorType::f32(&[tokens, 4, 64]));
+    let [k, v] = ["k", "v"].map(|name| g.input(name, TensorType::f32(&[rows, 2, 64])));
+    let a = g.full_attention(q, k, v);
+    g.set_outputs(&[a]);
+    let desc = SessionDesc {
+        bf16_activations: true,
+        ..SessionDesc::default()
+    };
+    compare_with(g, &desc, 0, 1e-2, &[0]);
+}
+
 /// Values in the exported memory: written and read through a mapping of
 /// it, as a GPU would.
 #[test]
@@ -435,7 +458,7 @@ fn exported() {
     let w = g.parameter("w", TensorType::new(&[rows, columns], DType::BF16));
     let y = g.matmul_bt(x, w);
     g.set_outputs(&[y]);
-    let Some(mut npu) = on_npu(g.clone()) else {
+    let Some(mut npu) = on_npu(g.clone(), &SessionDesc::default()) else {
         return;
     };
     let mut cpu = Session::new_cpu(g);

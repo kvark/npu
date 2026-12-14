@@ -440,6 +440,7 @@ impl Backend {
         // tells which nodes depend on it.
         let mut lowerer = Lowerer::new(graph, pool_size, &core.routines, arch);
         if desc.bf16_activations {
+            lowerer.take_full_attention(graph);
             let host = |id| matches!(lowerer.lower(graph, offsets, id, &|_| 0), Lowered::Cpu);
             let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
             lowerer.place_halves(graph, &|id| host[id as usize]);
