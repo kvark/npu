@@ -599,7 +599,16 @@ pub(crate) fn awake<R>(count: usize, f: impl FnOnce() -> R) -> R {
             std::thread::sleep(NAP);
         }
     };
+    // Done when `f` returns or unwinds, for the threads to stop and the
+    // scope to end.
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     std::thread::scope(|scope| {
+        let _done = Done(&done);
         // One starts the rest, for `f` to start at once.
         scope.spawn(|| {
             std::thread::scope(|inner| {
@@ -609,9 +618,7 @@ pub(crate) fn awake<R>(count: usize, f: impl FnOnce() -> R) -> R {
                 nap();
             })
         });
-        let result = f();
-        done.store(true, Ordering::Relaxed);
-        result
+        f()
     })
 }
 
@@ -949,6 +956,17 @@ fn attention_row_any(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn awake_unwinds() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| super::awake(3, || panic!("work")));
+            send.send(result.is_err()).unwrap();
+        });
+        let timeout = std::time::Duration::from_secs(10);
+        assert_eq!(receive.recv_timeout(timeout), Ok(true));
+    }
+
     #[test]
     fn every_seat_runs() {
         let threads = super::threads().min(8);
