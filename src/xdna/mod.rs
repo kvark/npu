@@ -578,6 +578,11 @@ impl Backend {
         Some((backend, plan))
     }
 
+    /// A DMA-BUF of the pool, for other devices to import.
+    pub(crate) fn export(&self) -> std::os::fd::OwnedFd {
+        self.context.export_buffer(self.pool).unwrap()
+    }
+
     /// Host memory of all values.
     pub(crate) fn pool(&self) -> *mut u8 {
         self.pool.data()

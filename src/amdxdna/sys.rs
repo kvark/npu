@@ -55,11 +55,23 @@ pub struct DrmSyncobjTimelineWait {
     pub deadline_nsec: u64,
 }
 
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct DrmPrimeHandle {
+    pub handle: u32,
+    pub flags: u32,
+    pub fd: i32,
+}
+
+pub const DRM_CLOEXEC: u32 = 0o2000000;
+pub const DRM_RDWR: u32 = 0o2;
+
 pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL: u32 = 1 << 0;
 pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT: u32 = 1 << 1;
 
 pub const DRM_IOCTL_VERSION: u64 = iowr::<DrmVersion>(0x00);
 pub const DRM_IOCTL_GEM_CLOSE: u64 = iow::<DrmGemClose>(0x09);
+pub const DRM_IOCTL_PRIME_HANDLE_TO_FD: u64 = iowr::<DrmPrimeHandle>(0x2D);
 pub const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: u64 = iowr::<DrmSyncobjTimelineWait>(0xCA);
 
 // --- ERT command packets (from XRT's `ert.h`) ---
@@ -306,6 +318,8 @@ pub const DRM_IOCTL_AMDXDNA_GET_INFO: u64 = iowr::<GetInfo>(DRM_COMMAND_BASE + 7
 const _: () = {
     assert!(size_of::<DrmVersion>() == 64);
     assert!(size_of::<DrmGemClose>() == 8);
+    assert!(size_of::<DrmPrimeHandle>() == 12);
+    assert!(DRM_IOCTL_PRIME_HANDLE_TO_FD == 0xC00C_642D);
     assert!(size_of::<DrmSyncobjTimelineWait>() == 48);
     assert!(size_of::<QosInfo>() == 24);
     assert!(size_of::<CreateHwctx>() == 56);

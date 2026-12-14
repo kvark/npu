@@ -8,7 +8,7 @@ use std::{
     fs, io,
     mem::size_of,
     os::{
-        fd::{AsRawFd as _, RawFd},
+        fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
         unix::fs::OpenOptionsExt as _,
     },
     path::{Path, PathBuf},
@@ -625,6 +625,18 @@ impl Context {
             }
         }
         Self::close_bo(self.fd(), buffer.handle);
+    }
+
+    /// A DMA-BUF of `buffer`'s memory, for other devices to import.
+    pub fn export_buffer(&self, buffer: Buffer) -> Result<OwnedFd, DeviceError> {
+        let mut prime = sys::DrmPrimeHandle {
+            handle: buffer.handle,
+            flags: sys::DRM_CLOEXEC | sys::DRM_RDWR,
+            fd: -1,
+        };
+        ioctl(self.fd(), sys::DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut prime)
+            .map_err(|e| device_error("export BO", e))?;
+        Ok(unsafe { OwnedFd::from_raw_fd(prime.fd) })
     }
 
     /// Synchronizes CPU caches for `size` bytes of `piece` in `direction`.
