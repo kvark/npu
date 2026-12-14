@@ -155,10 +155,11 @@ pub mod command {
     /// residual. Words: chunks of a block, columns / 16, tokens, chunks of
     /// the weight of an [RMS norm](RMS_NORM) of `x` or 0, its scale (two
     /// words) and `eps / 2`, the routine, the address of the rows of `A` or
-    /// 0, units, blocks per unit, whether the weights are `int8`, chunks of
-    /// `x` streamed or 0 for a token in `IN[0]`, chunks of the residual
-    /// streamed into the output, the address of the output. Rows of `A` and
-    /// of the output are units of 16 values apart.
+    /// 0, units, blocks per unit, flags, chunks of `x` streamed or 0 for a
+    /// token in `IN[0]`, chunks of the residual streamed to the rows of `A`,
+    /// the address of the output. Rows of `A` and of the output are units
+    /// of 16 values apart. Flags: whether the weights are `int8`, and
+    /// [`matrix::ROPE`](super::matrix::ROPE).
     ///
     /// The input streams in that order, the weights last, by blocks of 4
     /// tiles of 8 columns by 4 rows, row by row, for every 8 columns. `int8`
@@ -246,7 +247,8 @@ pub fn input_bytes(command: &[u32]) -> usize {
         command::NOP | command::MAP | command::TIMES => 0,
         command::MATRIX => {
             let blocks = word(10) * word(11);
-            let scales = word(12) * blocks.div_ceil(SCALED_BLOCKS);
+            let int8 = word(matrix::FLAGS as usize) & matrix::INT8 as usize;
+            let scales = int8 * blocks.div_ceil(SCALED_BLOCKS);
             word(4) + word(13) + word(14) + blocks * word(1) + scales
         }
         command::RMS_NORM => word(2),
@@ -322,6 +324,8 @@ struct Coder {
     routines: [Label; ROUTINES],
     /// Normalizes rows, see [`normalize`].
     normalize: Label,
+    /// Turns heads by a rope, see [`rope_heads`].
+    rope: Label,
     /// Parts of `x` that GEMMs take: 1 to round it to `bf16`, or 2.
     parts: i32,
     /// For the program of a partner, which takes the second half of the
@@ -567,6 +571,7 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     let mut assembler = Assembler::default();
     let routines = [(); ROUTINES].map(|_| assembler.label());
     let normalize_rows = assembler.label();
+    let rope_rows = assembler.label();
     let counted = (desc.timing && partner.is_none()).then(|| Marks {
         open: assembler.label(),
         acquire: assembler.label(),
@@ -576,6 +581,7 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
         marks: counted,
         routines,
         normalize: normalize_rows,
+        rope: rope_rows,
         parts: if desc.bf16_activations { 1 } else { 2 },
         partner,
     };
@@ -689,6 +695,9 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     a.emit(ret());
     a.bind(normalize_rows);
     normalize(&mut a);
+    a.emit(ret());
+    a.bind(rope_rows);
+    rope_heads(&mut a);
     a.emit(ret());
 
     if let Some(routines) = a.marks {
@@ -1002,7 +1011,7 @@ fn matrix(a: &mut Coder) {
         a.emit(jz(chunks, skip));
         match address {
             Some(address) => a.emit(movxm(P(3), local(address))),
-            None => a.emit(lda(P(3), COMMAND_POINTER, 60)),
+            None => a.emit(lda(P(3), COMMAND_POINTER, 4 * matrix::A)),
         }
         copy_chunks(a, chunks, [P(0), P(3)], R(7));
         a.bind(skip);
@@ -1044,7 +1053,7 @@ fn matrix(a: &mut Coder) {
 
     // Units of blocks of rows.
     a.emit(lda(out, COMMAND_POINTER, 60));
-    param(a, rows_a, 9);
+    param(a, rows_a, matrix::A);
     param(a, units, 10);
     a.emit(mova(scalar, 6));
     a.emit(lshl(stride, units, scalar));
@@ -1053,7 +1062,9 @@ fn matrix(a: &mut Coder) {
         param(a, blocks, 11);
         repeat(a, blocks, |a| {
             let (int8, bf16, done) = (R(12), a.label(), a.label());
-            param(a, int8, 12);
+            param(a, int8, matrix::FLAGS);
+            a.emit(mova(scalar, 31));
+            a.emit(lshl(int8, int8, scalar));
             a.emit(jz(int8, bf16));
             products(a, true);
             a.emit(jump(done));
@@ -1066,7 +1077,41 @@ fn matrix(a: &mut Coder) {
         a.emit(add(out, out, scalar));
         a.emit(add(rows_a, rows_a, scalar));
     });
+    // Heads of 64 rows of the output by the table at the rows of `A`.
+    let plain = a.label();
+    let flags = R(12);
+    param(a, flags, matrix::FLAGS);
+    a.emit(mova(scalar, -1));
+    a.emit(lshl(flags, flags, scalar));
+    a.emit(jz(flags, plain));
+    let [heads, table, vectors, half] = ROPE;
+    param(a, heads, 10);
+    a.emit(mova(scalar, -2));
+    a.emit(lshl(heads, heads, scalar));
+    a.emit(mova(half, 128));
+    a.emit(mova(vectors, 2));
+    a.emit(lda(P(1), COMMAND_POINTER, 60));
+    a.emit(mov(P(5), P(1)));
+    a.emit(lda(table, COMMAND_POINTER, 4 * matrix::A));
+    let rope = a.rope;
+    a.emit(call_label(rope));
+    a.bind(plain);
     a.emit(release(lock(lock::Y_FULL), ONE));
+}
+
+/// Words of a [`MATRIX`](command::MATRIX) command.
+pub mod matrix {
+    /// The rows of `A`, where the residual streams.
+    pub const A: i32 = 9;
+    pub const FLAGS: i32 = 12;
+    /// Flags: the weights are `int8`.
+    pub const INT8: u32 = 1;
+    /// Flags: heads of 64 rows of the output go by the rope of the table
+    /// that streams as the residual, angles of 32 values then their sines,
+    /// to [`TABLE`].
+    pub const ROPE: u32 = 2;
+    /// Where the table of a rope goes: past the weights of a norm.
+    pub const TABLE: u32 = super::memory::TILES - super::CHUNK_BYTES as u32;
 }
 
 /// See [`command::GEMM`].
@@ -1954,28 +1999,44 @@ fn rows(a: &mut Coder) {
 
 /// See [`command::ROPE`].
 fn rope(a: &mut Coder) {
-    let (chunks, half, scalar, heads, vectors) = (R(6), R(8), R(9), R(10), R(11));
+    let [heads, table, vectors, half] = ROPE;
+    let chunks = R(6);
     param(a, chunks, 4);
     copy_input(a, chunks, memory::X);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     param(a, half, 5);
-    // Halves of a head of `x`, of the table and of `y`.
+    a.emit(lda(P(1), COMMAND_POINTER, 12));
+    a.emit(movxm(P(5), local(memory::Y)));
+    param(a, heads, 1);
+    param(a, vectors, 2);
+    a.emit(movxm(table, local(memory::X)));
+    let rope = a.rope;
+    a.emit(call_label(rope));
+    a.emit(release(lock(lock::Y_FULL), ONE));
+}
+
+/// Arguments of [`rope_heads`]: heads, the address of the table, vectors
+/// of a half of a head, and its bytes.
+const ROPE: [Reg; 4] = [R(10), R(7), R(12), R(8)];
+
+/// Heads of `x` at `P(1)` by the rope of the table, to `y` at `P(5)`, which
+/// may be `x`. A subroutine, with the registers of [`ROPE`].
+fn rope_heads(a: &mut Coder) {
+    let [heads, table, vectors, half] = ROPE;
+    let (scalar, count) = (R(9), R(11));
     let (x1, x2, cos, sin, y1, y2) = (P(1), P(3), P(2), P(0), P(5), P(4));
     let second = |a: &mut Coder, d: Reg, s: Reg| {
         a.emit(mov(scalar, s));
         a.emit(add(scalar, scalar, half));
         a.emit(mov(d, scalar));
     };
-    a.emit(lda(x1, COMMAND_POINTER, 12));
-    a.emit(movxm(y1, local(memory::Y)));
-    param(a, heads, 1);
     repeat(a, heads, |a| {
         second(a, x2, x1);
         second(a, y2, y1);
-        a.emit(movxm(cos, local(memory::X)));
+        a.emit(mov(cos, table));
         second(a, sin, cos);
-        param(a, vectors, 2);
-        repeat(a, vectors, |a| {
+        a.emit(mov(count, vectors));
+        repeat(a, count, |a| {
             let (l1, l2) = (Left([X(0), X(1), X(2)]), Left([X(5), X(6), X(7)]));
             let (rc, rs) = (Right([X(3), X(4)]), Right([X(8), X(9)]));
             for (v, p) in [(Bm(0), x1), (Bm(1), x2), (Bm(2), cos), (Bm(3), sin)] {
@@ -1997,7 +2058,6 @@ fn rope(a: &mut Coder) {
         a.emit(mov(x1, x2));
         a.emit(mov(y1, y2));
     });
-    a.emit(release(lock(lock::Y_FULL), ONE));
 }
 
 /// Words of an attention command, see [`attention()`]. Scores go to

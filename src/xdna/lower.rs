@@ -136,6 +136,8 @@ struct Linear {
     split: usize,
     /// Operations by rows: the shares of the cores in each.
     passes: Vec<Vec<Share>>,
+    /// Ropes of the first products, which their cores take: by product.
+    ropes: Vec<(NodeId, NodeId)>,
 }
 
 /// A core's units of a linear's operation, and their weights.
@@ -144,6 +146,8 @@ struct Share {
     first: usize,
     units: usize,
     weights: Range,
+    /// Whether its rows go by a rope, as whole heads.
+    rope: bool,
 }
 
 enum End {
@@ -514,11 +518,57 @@ fn linears(
                     tokens: 1,
                     passes: Vec::new(),
                     split: 1,
+                    ropes: Vec::new(),
                 };
                 (first, linear)
             })
         })
         .collect()
+}
+
+/// Ropes that the cores of a linear of one token take on their rows: of
+/// heads of 64, by one table, of its first products, each the only user of
+/// its product through reshapes. Its norm's weights leave room for the
+/// table.
+fn ropes_of(graph: &Graph, users: &[Vec<NodeId>], linear: &Linear) -> Vec<(NodeId, NodeId)> {
+    let outputs = graph.outputs();
+    let x = graph.node(linear.products[0]).inputs[0];
+    let columns = graph.node(x).ty.shape.last().copied().unwrap_or(0);
+    let room = (core::matrix::TABLE - memory::X) as usize;
+    let one = graph.node(x).ty.num_elements() == columns && columns * 2 <= room;
+    if !one || !matches!(linear.end, End::Plain) {
+        return Vec::new();
+    }
+    let rope = |product: NodeId| {
+        let mut id = product;
+        loop {
+            let [user] = users[id as usize][..] else {
+                return None;
+            };
+            if outputs.contains(&id) {
+                return None;
+            }
+            match graph.node(user).op {
+                Op::Reshape => id = user,
+                Op::Rope { theta } => {
+                    let node = graph.node(user);
+                    let fits = takes_rope(graph, user).is_ok()
+                        && node.ty.shape[2] == 64
+                        && graph.node(product).ty.num_elements().is_multiple_of(64);
+                    return fits.then_some((user, theta.to_bits(), node.inputs[1]));
+                }
+                _ => return None,
+            }
+        }
+    };
+    let found: Vec<_> = linear.products.iter().map(|&p| rope(p)).collect();
+    let first = found.iter().take_while(|r| r.is_some()).count();
+    let tables: HashSet<_> = found.iter().flatten().map(|r| (r.1, r.2)).collect();
+    if found[first..].iter().any(Option::is_some) || tables.len() > 1 {
+        return Vec::new();
+    }
+    let ropes = linear.products.iter().zip(found.iter().flatten());
+    ropes.map(|(&p, r)| (p, r.0)).collect()
 }
 
 /// How a session's graph runs on the NPU: decided once, then lowered for
@@ -696,13 +746,44 @@ impl Lowerer {
             linear.tokens = tokens;
             linear.split = split;
             let passes = units.div_ceil(CORES / split * each);
+            let mut layout: Vec<Vec<(usize, usize, usize)>> = (parts(units, passes))
+                .map(|(_, start, count)| {
+                    let shares = parts(count, CORES / split);
+                    shares.map(|(c, first, units)| (c, start + first, units)).collect()
+                })
+                .collect();
+            // Ropes on AIE2 take whole heads of 4 units, on cores of their
+            // own, in one pass.
+            if arch == Arch::Aie2 {
+                linear.ropes = ropes_of(graph, &users, linear);
+            }
+            let roped: usize = (linear.ropes.iter())
+                .map(|&(p, _)| graph.node(p).ty.num_elements() / core::BLOCK)
+                .sum();
+            if roped > 0 {
+                let (heads, plain) = (roped / 4, units - roped);
+                let most = |c: usize| {
+                    let rest = (plain > 0).then(|| plain.div_ceil(CORES - c));
+                    (heads.div_ceil(c) * 4).max(rest.unwrap_or(0))
+                };
+                let cores = (1..=CORES).filter(|&c| c < CORES || plain == 0);
+                let cores = cores.min_by_key(|&c| most(c)).unwrap();
+                if fits(tokens, most(cores)) {
+                    let ropes = parts(heads, cores).map(|(c, h, n)| (c, 4 * h, 4 * n));
+                    let rest = parts(plain, CORES - cores).map(|(c, f, n)| (cores + c, roped + f, n));
+                    layout = vec![ropes.chain(rest).collect()];
+                } else {
+                    linear.ropes.clear();
+                }
+            }
+            let roped = if linear.ropes.is_empty() { 0 } else { roped };
+            lowerer.absorbed.extend(linear.ropes.iter().map(|r| r.1));
             let size = &mut lowerer.weights_size;
-            for (_, start, count) in parts(units, passes) {
+            for shares in layout {
                 let mut pass = Vec::new();
-                for (core, first, units) in parts(count, CORES / split) {
+                for (core, first, units) in shares {
                     let begin = *size;
                     let mut scales = 0;
-                    let first = start + first;
                     let share = &blocks[first * per_unit..][..units * per_unit];
                     if gemm {
                         // Steps of the columns, each with a chunk of scales,
@@ -746,6 +827,7 @@ impl Lowerer {
                         first,
                         units,
                         weights: (begin, *size - begin),
+                        rope: first < roped,
                     });
                 }
                 linear.passes.push(pass);
@@ -856,6 +938,9 @@ impl Lowerer {
             let Some(&table) = lowerer.ropes.get(&id) else {
                 continue;
             };
+            if lowerer.absorbed.contains(&id) {
+                continue;
+            }
             let product = source(graph, graph.node(id).inputs[0]);
             let linear = (linears.iter())
                 .find(|(_, l)| matches!(l.end, End::Plain) && l.products.contains(&product));
@@ -1005,11 +1090,12 @@ impl Context<'_> {
 
         // Rows of the result, per token: the first, count and node of each
         // part.
+        let roped = |p: NodeId| linear.ropes.iter().find(|r| r.0 == p).map_or(p, |r| r.1);
         let results: Vec<(usize, usize, NodeId)> = match linear.end {
             End::Plain => (linear.products.iter().enumerate())
                 .scan(0, |row, (i, &p)| {
                     *row += rows(i);
-                    Some((*row - rows(i), rows(i), p))
+                    Some((*row - rows(i), rows(i), roped(p)))
                 })
                 .collect(),
             End::Residual { add, .. } => vec![(0, rows(0), add)],
@@ -1059,21 +1145,25 @@ impl Context<'_> {
                 let start = share.first * core::BLOCK;
                 let end = start + share.units * core::BLOCK;
                 command.push(match (residual, blocks, streamed) {
+                    _ if share.rope => core::local(core::matrix::TABLE),
                     (Some(_), _, false) => input_address(1, start * 4),
                     (Some(_), _, true) | (None, 2, _) => output,
                     (None, _, _) => 0,
                 });
-                command.extend([
-                    share.units as u32,
-                    blocks as u32,
-                    (dtype == DType::Q8) as u32,
-                ]);
+                let flags = ((dtype == DType::Q8) as u32 * core::matrix::INT8)
+                    | (share.rope as u32 * core::matrix::ROPE);
+                command.extend([share.units as u32, blocks as u32, flags]);
                 let (mut x_chunks, mut residual_chunks) = (0, 0);
                 if streamed {
                     let bytes = count * columns * 4;
                     let offset = self.offset(source) + first_token * columns * 4;
                     inputs.push(input(ARG_POOL, offset, bytes));
                     x_chunks = core::chunks(bytes);
+                }
+                if share.rope {
+                    let table = self.lowerer.ropes[&linear.ropes[0].1];
+                    inputs.push(input(ARG_POOL, table, 64 * 4));
+                    residual_chunks = core::chunks(64 * 4);
                 }
                 if let (Some(residual), true) = (residual, streamed) {
                     let row = (end - start) * 4;
@@ -1506,12 +1596,11 @@ mod tests {
                 });
             }
         }
-        // norm, q k v, rope q k, write k v, attention, o add, norm,
+        // norm, q k v with their ropes, write k v, attention, o add, norm,
         // gate up silu mul, down add
-        assert_eq!(kinds, "-n--n---nn--n---n-");
+        assert_eq!(kinds, "-n------nn--n---n-");
         let attention = g.node(a).inputs[0];
-        let rope_q = g.node(attention).inputs[0];
-        assert_eq!(dynamic, [qkv, rope_q, attention]);
+        assert_eq!(dynamic, [qkv, attention]);
 
         // Every core reads all of its input, at any position.
         for position in [0, 5, 8, 63] {
@@ -1534,16 +1623,15 @@ mod tests {
         };
         let row = 3 * 64 * 4;
         let cache = |state: NodeId| offsets[state as usize] + 5 * row;
-        // Heads of k on the last two cores, past 9 of q on six.
-        let rope = lowered(rope_q);
-        assert_eq!(rope[0].tasks[6].outputs, [(cache(k_cache), 2 * 64, 0)]);
+        // Heads of 64 rows, two a core: 9 of q, then 3 of k from the fifth
+        // core, by their ropes; 12 units of v on the last two.
         let qkv = lowered(qkv);
-        let last = qkv[0].tasks.last().unwrap();
-        // The last of 60 blocks over 8 cores: 7 blocks, of the rows of v.
-        assert_eq!(
-            last.outputs.last(),
-            Some(&(cache(v_cache) + row - 112 * 4, 112, row))
-        );
+        let tasks = &qkv[0].tasks;
+        let flags = |t: &Task| t.command[core::matrix::FLAGS as usize] & core::matrix::ROPE;
+        assert!(tasks[..6].iter().all(|t| t.command[10] == 8 && flags(t) != 0));
+        assert_eq!(tasks[4].outputs[1], (cache(k_cache), 64, 192 * 4));
+        assert_eq!((tasks[7].command[10], flags(&tasks[7])), (6, 0));
+        assert_eq!(tasks[7].outputs, [(cache(v_cache) + 96 * 4, 96, row)]);
         let size = (576 + 192 + 192 + 576 + 2 * 1536 + 1536) * 576 * 2;
         assert_eq!(lowerer.weights_size, size);
     }
