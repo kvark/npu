@@ -26,9 +26,19 @@ pub(crate) enum Step {
 /// sharing one.
 const ALIGNMENT: usize = 64;
 
+/// A cache line of the pool, aligned as one.
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+pub(crate) struct Line(#[allow(dead_code)] [u8; ALIGNMENT]);
+const _: () = assert!(align_of::<Line>() == ALIGNMENT && size_of::<Line>() == ALIGNMENT);
+
+impl Line {
+    pub(crate) const ZERO: Self = Self([0; ALIGNMENT]);
+}
+
 enum Pool {
     Host {
-        _memory: Box<[[u8; ALIGNMENT]]>,
+        _memory: Box<[Line]>,
     },
     #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
     Npu(Box<crate::device::Backend>),
@@ -290,7 +300,7 @@ impl Session {
         }
         let _ = desc;
         let (offsets, size) = layout(&graph, &[]);
-        let mut host = vec![[0; ALIGNMENT]; size / ALIGNMENT].into_boxed_slice();
+        let mut host = vec![Line::ZERO; size / ALIGNMENT].into_boxed_slice();
         let base = host.as_mut_ptr() as *mut u8;
         let plan: Vec<_> = (0..graph.nodes().len() as NodeId)
             .filter(|&id| graph.node(id).op.computes())

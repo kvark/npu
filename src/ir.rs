@@ -68,8 +68,24 @@ impl Bf16 {
     }
 }
 
-/// A Rust type that tensor data can be read and written as.
-pub trait Element: Copy + 'static {
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for super::Bf16 {}
+    impl Sealed for u32 {}
+}
+
+/// A Rust type that tensor data can be read and written as: only those of
+/// this crate, whose layout is of their [`DType`].
+///
+/// ```compile_fail
+/// #[derive(Clone, Copy)]
+/// struct Wide(f64);
+/// impl npu::Element for Wide {
+///     const DTYPE: npu::DType = npu::DType::F32;
+/// }
+/// ```
+pub trait Element: Copy + 'static + sealed::Sealed {
     const DTYPE: DType;
 }
 
