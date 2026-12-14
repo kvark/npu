@@ -32,8 +32,13 @@ impl DType {
 }
 
 /// Rows of `columns` values as [`DType::Q8`], each scaled to the range of
-/// `i8` by its largest magnitude.
+/// `i8` by its largest magnitude. Panics unless the rows are whole.
 pub fn quantize_q8(values: &[f32], columns: usize) -> Vec<u8> {
+    assert!(
+        columns > 0 && values.len().is_multiple_of(columns),
+        "{} values are not rows of {columns}",
+        values.len()
+    );
     let rows = values.chunks_exact(columns);
     let largest = |row: &[f32]| row.iter().fold(0f32, |m, v| m.max(v.abs()));
     let scales: Vec<f32> = rows.clone().map(|row| largest(row) / 127.0).collect();
@@ -695,5 +700,11 @@ mod tests {
         assert_eq!(&bytes[4..8], 0f32.to_le_bytes());
         let integers: Vec<i8> = bytes[8..].iter().map(|&b| b as i8).collect();
         assert_eq!(integers, [50, -127, 25, 0, 0, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "7 values are not rows of 3")]
+    fn quantizes_whole_rows() {
+        super::quantize_q8(&[0.0; 7], 3);
     }
 }
