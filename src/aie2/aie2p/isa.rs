@@ -518,6 +518,13 @@ pub fn vmin(d: Reg, a: Reg, b: Reg, sign1: bool) -> Inst {
         .def(R(16), 2)
         .port(port::L_WM, 1, 1)
 }
+/// `d = max(a, b)` of 16 lanes of 32-bit integers, signed as for [`vmin`].
+/// `R(16)` gets a bit per lane: whether `a < b`.
+pub fn vmax(d: Reg, a: Reg, b: Reg, sign1: bool) -> Inst {
+    lanes(0b0010000010 | (sign1 as u64) << 4, d, a, b)
+        .def(R(16), 2)
+        .port(port::L_WM, 1, 1)
+}
 /// `d = max(a, b)` of 32 lanes of `bf16`. `R(16)` gets a bit per lane:
 /// whether `a < b`.
 pub fn vmax_bf16(d: Reg, a: Reg, b: Reg) -> Inst {
@@ -584,6 +591,10 @@ pub fn vconv_f32_x(d: Reg, s: Reg) -> Inst {
 /// `bf16`: the same configuration as AIE2's two-term one. Also for adding
 /// and subtracting accumulators.
 pub const MODE_BF16: i32 = 0x3C;
+/// The product of two 8 x 8 matrices of signed bytes, row by row, into the
+/// 64 words of the accumulator: `d[8 i + n] = sum of a[8 i + k] * b[8 k + n]`,
+/// with [`vmac_int`] and [`vmul_int`].
+pub const MODE_INT8: i32 = 0x308;
 
 fn vmul_bits(d: Reg, acc: u64, a: Reg, b: Reg, mode: Reg) -> u64 {
     field(r(mode), 5, 21) | field(dm(d), 3, 18) | acc << 15 | field(x(a), 4, 11) | field(x(b), 4, 7)
@@ -593,6 +604,18 @@ pub fn vmac(d: Reg, acc: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
     let bits = vmul_bits(d, dm(acc) as u64, a, b, mode) | 0b0000101;
     let inst = Inst::new(Slot::Vec, bits).def(d, 6).uses(&[a, b, mode], 1);
     inst.uses(&[acc], 4)
+}
+/// `d = acc + a * b`, of integers: for [`MODE_INT8`].
+pub fn vmac_int(d: Reg, acc: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
+    let mut inst = vmac(d, acc, a, b, mode);
+    inst.bits &= !1;
+    inst
+}
+/// `d = a * b`, of integers: for [`MODE_INT8`].
+pub fn vmul_int(d: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {
+    let mut inst = vmul(d, a, b, mode);
+    inst.bits &= !1;
+    inst
 }
 /// `d = acc - a * b`.
 pub fn vmsc(d: Reg, acc: Reg, a: Reg, b: Reg, mode: Reg) -> Inst {

@@ -322,7 +322,7 @@ const MAGIC_EXP: i32 = 64;
 const TWO: i32 = 2 * 64;
 const THREE_HALVES: i32 = 3 * 64;
 pub const ONE: i32 = 4 * 64;
-const SIGN: i32 = 5 * 64;
+pub const SIGN: i32 = 5 * 64;
 const HIGHEST: i32 = 6 * 64;
 const LOWEST: i32 = 7 * 64;
 /// Where the pointer points, for scalar loads to reach.
@@ -338,11 +338,7 @@ const EXP_COEFFICIENTS: [f64; 6] = [
     0.008_369_148_490_818_804,
 ];
 const RECIPROCAL_MAGIC: i32 = 15 * 64;
-/// High bytes that make bytes below 16 into `bf16` numbers: `128 + n` for
-/// the first 32 lanes, `16 (128 + n)` for the last 32. Past the reach of
-/// vector loads from the pointer: by an index register.
-pub const NIBBLES: i32 = 16 * 64;
-pub const TABLE_BYTES: u32 = 17 * 64;
+pub const TABLE_BYTES: u32 = 16 * 64;
 /// For `1 / sqrt(m)` from the bits of `m / 2`.
 const RECIPROCAL_SQRT_MAGIC: u32 = 0x5F37_59DF - (1 << 22);
 const _: () = assert!(SCRATCH == POINTER as i32);
@@ -365,7 +361,6 @@ pub fn table() -> Vec<u32> {
         words.extend(f32s(c as f32));
     }
     words.extend([0x7EF3_11C3; 16]);
-    words.extend([0x4343_4343; 8].into_iter().chain([0x4545_4545; 8]));
     assert_eq!(words.len() * 4, TABLE_BYTES as usize);
     words
 }

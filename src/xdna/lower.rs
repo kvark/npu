@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
     ARG_POOL, ARG_WEIGHTS, CORES, Range,
-    core::{self, Routine, command, input_address, memory},
+    core::{self, GemmShape, Routine, command, input_address, memory},
     transport::MAX_RUNS,
 };
 use crate::{
@@ -525,6 +525,7 @@ fn linears(
 /// each position.
 pub(super) struct Lowerer {
     routines: Vec<u32>,
+    arch: Arch,
     linears: BTreeMap<NodeId, Linear>,
     absorbed: HashSet<NodeId>,
     /// Writes to states, by the node whose value they take.
@@ -578,6 +579,7 @@ impl Lowerer {
         let mut linears = linears(graph, &users, arch, &mut refusals);
         let mut lowerer = Self {
             routines: routines.to_vec(),
+            arch,
             linears: BTreeMap::new(),
             absorbed: HashSet::new(),
             writes: HashMap::new(),
@@ -605,6 +607,7 @@ impl Lowerer {
             let columns = ty.shape[1];
             let block_bytes = core::BLOCK * columns * ty.dtype.size();
             let quantized = ty.dtype == DType::Q8;
+            let shape = GemmShape::new(arch, quantized);
             let blocks_of = |m: NodeId| graph.node(m).ty.shape[0] / core::BLOCK;
             let (blocks, per_unit): (Vec<(NodeId, usize)>, usize) = match linear.end {
                 End::SwiGlu(_) => {
@@ -659,7 +662,7 @@ impl Lowerer {
                     let each_half = half(tokens);
                     let fits = |units: usize| {
                         let bytes = 2 * each_half * units * core::BLOCK * 4;
-                        core::gemm_output(each_half, units, per_unit, residual).is_some()
+                        core::gemm_output(shape, each_half, units, per_unit, residual).is_some()
                             && bytes * CORES / 2 <= MAX_SLOT
                     };
                     let pairs = CORES / split;
@@ -675,7 +678,7 @@ impl Lowerer {
                     let runs = split * results <= 4;
                     (paired && groups >= split && runs).then_some((streamed, tokens, each, split))
                 };
-                let most = 2 * core::PAIRED_TOKENS.min(core::GEMM_TOKENS);
+                let most = 2 * shape.paired_tokens().min(shape.tokens());
                 let sizes = std::iter::successors(Some(most), |&m| Some(m / 2));
                 let choices = sizes.map_while(|most| choice(most, 1).map(|c| (most, c)));
                 let choices = choices.flat_map(|(most, c)| [Some(c), choice(most, 2)]);
@@ -716,7 +719,7 @@ impl Lowerer {
                             let placements = &mut lowerer.placements;
                             placements.entry(matrix).or_default().push(placement);
                         }
-                        *size += columns / core::CHUNK * stride;
+                        *size += columns / shape.step * stride;
                     }
                     for (k, &(matrix, block)) in share.iter().enumerate().filter(|_| !gemm) {
                         if quantized && k.is_multiple_of(core::SCALED_BLOCKS) {
@@ -882,13 +885,16 @@ impl Lowerer {
             }
         }
         let input = |linear: &Linear| graph.node(linear.products[0]).inputs[0];
+        // Not those that slice `x` in `f32`.
         let gemms: Vec<&Linear> = (self.linears.values())
             .filter(|linear| {
                 let w = &graph.node(graph.node(linear.products[0]).inputs[1]).ty;
-                gemm(
-                    graph.node(input(linear)).ty.num_elements() / w.shape[1],
-                    w.shape[1],
-                )
+                let int8 = w.dtype == DType::Q8;
+                GemmShape::new(self.arch, int8).spread == 1
+                    && gemm(
+                        graph.node(input(linear)).ty.num_elements() / w.shape[1],
+                        w.shape[1],
+                    )
             })
             .collect();
         let by_gemms = |id: NodeId| {
@@ -1122,14 +1128,16 @@ impl Context<'_> {
                 false => (count.next_multiple_of(core::GEMM_GROUP), 1),
             };
             let quads = padded / 4;
-            let steps = columns / core::CHUNK;
+            let shape = GemmShape::new(self.lowerer.arch, dtype == DType::Q8);
+            let steps = columns / shape.step;
             let scales = (dtype == DType::Q8) as usize;
             // Copies in `bf16` that `x` comes from or the output goes to, and
             // the bytes of their values.
             let half = |id: NodeId| self.lowerer.halves.get(&id).map(|h| h.offset);
-            let (x_half, out_half) = match linear.end {
-                End::SwiGlu(mul) => (half(x), half(mul)),
-                _ => (half(x), None),
+            let x_half = half(x).filter(|_| shape.spread == 1);
+            let out_half = match linear.end {
+                End::SwiGlu(mul) => half(mul),
+                _ => None,
             };
             let size = |half: Option<usize>| if half.is_some() { 2 } else { 4 };
             let (x_size, out_size) = (size(x_half), size(out_half));
@@ -1137,7 +1145,8 @@ impl Context<'_> {
                 | out_half.map_or(0, |_| core::gemm::OUTPUT_BF16);
             let task = |share: &Share| {
                 let units = share.units;
-                let address = core::gemm_output(padded, units, blocks, residual.is_some()).unwrap();
+                let address =
+                    core::gemm_output(shape, padded, units, blocks, residual.is_some()).unwrap();
                 let (start, row) = (share.first * core::BLOCK, units * core::BLOCK * 4);
                 // The output over the products: units apart, tokens together.
                 let block = padded * core::BLOCK * 4;
@@ -1157,7 +1166,7 @@ impl Context<'_> {
                         ..input(ARG_POOL, offset, 2 * padded * row)
                     });
                 }
-                let x_row = core::CHUNK * x_size;
+                let x_row = shape.step * x_size;
                 let step = (scales + units * blocks) * core::CHUNK_BYTES;
                 let x = x_half.unwrap_or(self.offset(source)) + first_token * columns * x_size;
                 inputs.extend([
