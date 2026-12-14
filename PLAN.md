@@ -288,11 +288,15 @@ GELU's `erf` in `f64` on one thread costs more than attention did. Without
 attention, `bf16` errs by 5.7e-3: the rest is the scores of `q` and `k` in
 `bf16`, which Whisper makes sharp.
 
-1. Lane-wise operations on the host's threads, and `erf` in `f32`.
-2. The transcripts of the assistant with the encoder in `bf16`: whether
+Done: lane-wise operations and layer norms on the host's threads. GELU
+takes 31 ms rather than 250, adds 18 rather than 72, and the encoder 463,
+381 and 260 ms rather than 739, 634 and 510. `erf` in `f32` was 18%
+faster alone, off by 1.4e-4 of GELU near 0: not taken.
+
+1. The transcripts of the assistant with the encoder in `bf16`: whether
    the error of its scores changes them. If so, `q` in two parts.
-3. GELU and the biases in the GEMMs that come before them.
-4. Attention's stream of `k` and `v` in `bf16`, from the products that
+2. GELU and the biases in the GEMMs that come before them.
+3. Attention's stream of `k` and `v` in `bf16`, from the products that
    write them.
 
 ## 6. Memory shared with the GPU

@@ -181,22 +181,37 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 } else {
                     |x: f32, y: f32| x * y
                 };
-                // `b` repeats over the rows of `a`.
-                for (o_row, a_row) in out.chunks_exact_mut(b.len()).zip(a.chunks_exact(b.len())) {
-                    for ((o, &x), &y) in o_row.iter_mut().zip(a_row).zip(b) {
-                        *o = f(x, y);
+                // `b` repeats over the rows of `a`, or is as long: pieces of
+                // its rows, or of its lanes.
+                let whole = b.len() == a.len();
+                let row = if whole { LANES } else { b.len() };
+                let len = row * (LANES / row).max(1);
+                parallel(out, len, LANE_WORK * out.len(), |i, out| {
+                    let a = &a[i * len..][..out.len()];
+                    let b = if whole { &b[i * len..][..out.len()] } else { b };
+                    for (o_row, a_row) in out.chunks_exact_mut(b.len()).zip(a.chunks_exact(b.len()))
+                    {
+                        for ((o, &x), &y) in o_row.iter_mut().zip(a_row).zip(b) {
+                            *o = f(x, y);
+                        }
                     }
-                }
+                });
             }
             Op::Unary(f) => {
-                for (o, &x) in out.iter_mut().zip(inputs[0].slice::<f32>()) {
-                    *o = unary(f, x);
-                }
+                let x = inputs[0].slice::<f32>();
+                parallel(out, LANES, LANE_WORK * out.len(), |i, out| {
+                    for (o, &x) in out.iter_mut().zip(&x[i * LANES..]) {
+                        *o = unary(f, x);
+                    }
+                });
             }
             Op::Affine { scale, offset } => {
-                for (o, &x) in out.iter_mut().zip(inputs[0].slice::<f32>()) {
-                    *o = x * scale + offset;
-                }
+                let x = inputs[0].slice::<f32>();
+                parallel(out, LANES, LANE_WORK * out.len(), |i, out| {
+                    for (o, &x) in out.iter_mut().zip(&x[i * LANES..]) {
+                        *o = x * scale + offset;
+                    }
+                });
             }
             Op::Reduce(f) => {
                 let x = inputs[0].slice::<f32>();
@@ -412,6 +427,13 @@ fn threads() -> usize {
     *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
+/// Values a piece of a lane-wise operation takes, for threads.
+const LANES: usize = 1 << 14;
+
+/// Work of a value of a lane-wise operation, in multiply-adds: about the
+/// terms of `erf`, as threads speed up even an add, of memory, by 2.5×.
+const LANE_WORK: usize = 16;
+
 /// Threads for `count` pieces of `work` multiply-adds in all.
 /// A job of the pool: a function of the seat that runs it, whose borrows
 /// last until every seat is done.
@@ -556,6 +578,10 @@ pub(crate) fn width(graph: &Graph, id: NodeId) -> usize {
             threads_for(n, m * k * n)
         }
         Op::RmsNorm { .. } => threads_for(out / shape(1)[0], 2 * out),
+        Op::LayerNorm { .. } => threads_for(out / shape(1)[0], 3 * out),
+        Op::Add | Op::Mul | Op::Unary(_) | Op::Affine { .. } => {
+            threads_for(out.div_ceil(LANES), LANE_WORK * out)
+        }
         Op::Rope { .. } => {
             let &[rows, heads, dim] = shape(0) else {
                 unreachable!()
@@ -709,14 +735,15 @@ fn rms_norm<T: Scalar>(x: &[f32], weight: &[T], eps: f32, out: &mut [f32]) {
 
 fn layer_norm<T: Scalar>(x: &[f32], [weight, bias]: [&[T]; 2], eps: f32, out: &mut [f32]) {
     let d = weight.len();
-    for (row, out_row) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+    parallel(out, d, 3 * out.len(), |r, out_row| {
+        let row = &x[r * d..][..d];
         let mean = row.iter().sum::<f32>() / d as f32;
         let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
         let scale = 1.0 / (variance + eps).sqrt();
         for (((o, &v), &w), &b) in out_row.iter_mut().zip(row).zip(weight).zip(bias) {
             *o = (v - mean) * scale * w.to_f32() + b.to_f32();
         }
-    }
+    });
 }
 
 /// Where the windows of a convolution or a pooling are in a plane.
@@ -765,13 +792,13 @@ impl Windows {
     }
 }
 
-/// Runs `f` on each `len`-long piece of `out`, with its index, on threads
-/// for `work` multiply-adds in all: each takes the next piece when free, for
-/// pieces of uneven work.
+/// Runs `f` on each `len`-long piece of `out` (the last may be shorter),
+/// with its index, on threads for `work` multiply-adds in all: each takes
+/// the next piece when free, for pieces of uneven work.
 fn parallel(out: &mut [f32], len: usize, work: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
-    let count = out.len() / len;
+    let count = out.len().div_ceil(len);
     let threads = threads_for(count, work);
-    let pieces = std::sync::Mutex::new(out.chunks_exact_mut(len).enumerate());
+    let pieces = std::sync::Mutex::new(out.chunks_mut(len).enumerate());
     let work = || {
         loop {
             let Some((i, piece)) = pieces.lock().unwrap().next() else {
