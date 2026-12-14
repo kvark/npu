@@ -966,10 +966,15 @@ impl Lowerer {
         };
         for id in 0..nodes.len() as NodeId {
             let node = graph.node(id);
-            let Op::Attention { causal: true } = node.op else {
+            let Op::Attention {
+                causal: true,
+                window,
+            } = node.op
+            else {
                 continue;
             };
             let writes = node.inputs[1..3].iter().map(|&write| {
+                require(window == 0, || "attention in a window".into())?;
                 let w = graph.node(write);
                 let Op::Write = w.op else {
                     return Err("keys or values not written to a state".to_string());
@@ -1122,9 +1127,18 @@ impl Lowerer {
     pub fn take_full_attention(&mut self, graph: &Graph) {
         let mut past = 0;
         for (id, node) in graph.nodes().iter().enumerate() {
-            let Op::Attention { causal: false } = node.op else {
+            let Op::Attention {
+                causal: false,
+                window,
+            } = node.op
+            else {
                 continue;
             };
+            if window != 0 {
+                self.refusals
+                    .insert(id as NodeId, "attention in a window".into());
+                continue;
+            }
             let types = [0, 1, 2].map(|i| &graph.node(node.inputs[i]).ty);
             match takes_full_attention(self.arch, types) {
                 Ok(()) => {

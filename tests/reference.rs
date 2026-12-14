@@ -203,6 +203,46 @@ fn full_attention_sees_all_rows() {
     assert_eq!(build(true), build(false));
 }
 
+/// Attention in a window takes the last rows up to each query's own, as
+/// attention to those rows alone does.
+#[test]
+fn windowed_attention_sees_its_last_rows() {
+    let q = [0.5f32, -1.0, 1.0, 2.0];
+    let k: Vec<f32> = (0..12).map(|i| (i * 7 % 5) as f32 / 2.0 - 1.0).collect();
+    let v: Vec<f32> = (0..12).map(|i| i as f32).collect();
+    let mut g = Graph::new();
+    let qs = g.input("q", TensorType::f32(&[2, 1, 2]));
+    let ks = g.input("k", TensorType::f32(&[6, 1, 2]));
+    let vs = g.input("v", TensorType::f32(&[6, 1, 2]));
+    let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+    let y = g.windowed_attention(qs, ks, vs, pos, 2);
+    g.set_outputs(&[y]);
+    let mut s = Session::new_cpu(g);
+    s.set("q", &q);
+    s.set("k", &k);
+    s.set("v", &v);
+    s.set("pos", &[3u32]);
+    s.run();
+    // Query t, at row 3 + t, sees rows 2 + t and 3 + t.
+    let mut expected = Vec::new();
+    for t in 0..2 {
+        let mut g = Graph::new();
+        let qs = g.input("q", TensorType::f32(&[1, 1, 2]));
+        let ks = g.input("k", TensorType::f32(&[2, 1, 2]));
+        let vs = g.input("v", TensorType::f32(&[2, 1, 2]));
+        let y = g.full_attention(qs, ks, vs);
+        g.set_outputs(&[y]);
+        let rows = (2 + t) * 2..(4 + t) * 2;
+        let inputs: [(&str, &[f32]); 3] = [
+            ("q", &q[t * 2..][..2]),
+            ("k", &k[rows.clone()]),
+            ("v", &v[rows]),
+        ];
+        expected.extend(run(g, &inputs));
+    }
+    close(s.output::<f32>(0), &expected, 1e-6);
+}
+
 /// Constants, broadcasts and permutations put values where their shapes
 /// say.
 #[test]

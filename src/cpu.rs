@@ -265,13 +265,13 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 let start = inputs[2].slice::<u32>()[0] as usize * (value.len() / shape(1)[0]);
                 out[start..start + value.len()].copy_from_slice(value);
             }
-            Op::Attention { causal } => {
+            Op::Attention { causal, window } => {
                 let (&[_, hq, d], &[s, hkv, _]) = (shape(0), shape(1)) else {
                     unreachable!()
                 };
                 let (q, k, v) = (inputs[0].slice(), inputs[1].slice(), inputs[2].slice());
                 let pos = causal.then(|| inputs[3].slice::<u32>()[0] as usize);
-                attention(q, k, v, [s, hq, hkv, d], pos, out);
+                attention(q, k, v, [s, hq, hkv, d], pos, window, out);
             }
             Op::Conv {
                 stride,
@@ -588,11 +588,16 @@ pub(crate) fn width(graph: &Graph, id: NodeId) -> usize {
             };
             threads_for(rows, rope_work(rows, heads, dim))
         }
-        Op::Attention { causal } => {
+        Op::Attention { causal, window } => {
             let (&[rows, hq, d], &[s, ..]) = (shape(0), shape(1)) else {
                 unreachable!()
             };
             let length = if causal { rows.div_ceil(2) } else { s };
+            let length = if window > 0 {
+                length.min(window)
+            } else {
+                length
+            };
             threads_for(rows, 2 * rows * length * hq * d)
         }
         Op::Conv { groups, .. } => {
@@ -916,17 +921,30 @@ fn attention(
     v: &[f32],
     [s, hq, hkv, d]: [usize; 4],
     pos: Option<usize>,
+    window: usize,
     out: &mut [f32],
 ) {
     let scale = 1.0 / (d as f32).sqrt();
     let rows = out.len() / (hq * d);
     let length = pos.map_or(s, |pos| pos + rows.div_ceil(2));
+    let length = if window > 0 {
+        length.min(window)
+    } else {
+        length
+    };
     parallel(out, hq * d, 2 * rows * length * hq * d, |t, out_row| {
-        // Causal from `pos`, or over everything.
+        // Causal from `pos`, or over everything; of those, the last
+        // `window`.
         let len = pos.map_or(s, |pos| pos + t + 1);
         assert!(len <= s, "attention past the end of the cache");
+        let first = if window > 0 {
+            len.saturating_sub(window)
+        } else {
+            0
+        };
         let queries = &q[t * hq * d..][..hq * d];
-        attention_row(queries, [k, v], [hkv, d, len], scale, out_row);
+        let kv = [k, v].map(|rows| &rows[first * hkv * d..]);
+        attention_row(queries, kv, [hkv, d, len - first], scale, out_row);
     });
 }
 

@@ -255,9 +255,10 @@ pub enum Op {
     /// Attention of `q [T, Hq, D]` over `k, v [S, Hkv, D]`, with scores
     /// scaled by `1 / sqrt(D)`. Heads are grouped when `Hkv < Hq`. Query `t`
     /// sees every row, or if `causal`, rows `0..=pos[0] + t`, with `pos` the
-    /// fourth input.
+    /// fourth input: of those, the last `window` alone, unless it is 0.
     Attention {
         causal: bool,
+        window: usize,
     },
     /// Convolution of `x [N, C, H, W]` by `w [O, C / groups, KH, KW]`: output
     /// channel `o` reads the input channels of group `o / (O / groups)`. The
@@ -567,17 +568,40 @@ impl Graph {
     /// Causal attention, from the position in `pos`, see [`Op::Attention`].
     #[track_caller]
     pub fn attention(&mut self, q: NodeId, k: NodeId, v: NodeId, pos: NodeId) -> NodeId {
-        self.attention_impl(q, k, v, Some(pos))
+        self.attention_impl(q, k, v, Some(pos), 0)
+    }
+
+    /// Causal attention, from the position in `pos`, of each query to the
+    /// last `window` rows up to its own: a sliding window, see
+    /// [`Op::Attention`].
+    #[track_caller]
+    pub fn windowed_attention(
+        &mut self,
+        q: NodeId,
+        k: NodeId,
+        v: NodeId,
+        pos: NodeId,
+        window: usize,
+    ) -> NodeId {
+        assert!(window > 0, "attention in a window of no rows");
+        self.attention_impl(q, k, v, Some(pos), window)
     }
 
     /// Attention over all rows, see [`Op::Attention`].
     #[track_caller]
     pub fn full_attention(&mut self, q: NodeId, k: NodeId, v: NodeId) -> NodeId {
-        self.attention_impl(q, k, v, None)
+        self.attention_impl(q, k, v, None, 0)
     }
 
     #[track_caller]
-    fn attention_impl(&mut self, q: NodeId, k: NodeId, v: NodeId, pos: Option<NodeId>) -> NodeId {
+    fn attention_impl(
+        &mut self,
+        q: NodeId,
+        k: NodeId,
+        v: NodeId,
+        pos: Option<NodeId>,
+        window: usize,
+    ) -> NodeId {
         let (&[_, hq, d], &[_, hkv, dk]) = (self.shape(q), self.shape(k)) else {
             panic!("attention q must be [T, Hq, D] and k [S, Hkv, D]")
         };
@@ -586,6 +610,7 @@ impl Graph {
         let ty = TensorType::f32(self.shape(q));
         let op = Op::Attention {
             causal: pos.is_some(),
+            window,
         };
         let inputs: Vec<NodeId> = [q, k, v].into_iter().chain(pos).collect();
         self.add_node(op, &inputs, ty)

@@ -203,7 +203,7 @@ fn supported(graph: &Graph, id: NodeId) -> bool {
         }
         Op::Rope { .. } => shape(id)[2] % 64 == 0,
         Op::Write => dtype(i[0]) == DType::F32,
-        Op::Attention { .. } => {
+        Op::Attention { window: 0, .. } => {
             let (&[_, _, d], &[s, _, _]) = (shape(i[0]), shape(i[1])) else {
                 return false;
             };
@@ -498,7 +498,7 @@ impl Plan {
                 let words = [at(i[0]), table as u32, at(id), t as u32, h as u32];
                 [&[Kernel::Rope as u32][..], &words, &[d as u32 / 2]].concat()
             }
-            Op::Attention { causal } => {
+            Op::Attention { causal, .. } => {
                 let (&[t, hq, d], &[s, hkv, _]) = (&shape(i[0])[..], &shape(i[1])[..]) else {
                     unreachable!()
                 };
