@@ -19,7 +19,7 @@ use super::{
     transport::MAX_RUNS,
 };
 use crate::{
-    Bf16, DType,
+    Bf16, DType, TensorType,
     aie2::Arch,
     ir::{Graph, NodeId, Op, Unary},
 };
@@ -399,6 +399,30 @@ fn attention_vectors(length: usize) -> usize {
     length.next_multiple_of(32) / 16
 }
 
+/// Whether the NPU takes attention over all rows, given the types of `q`,
+/// `k` and `v`, or why not. Rows past those of `k` and `v` of their last
+/// block are read, and taken as none.
+fn takes_full_attention(arch: Arch, types: [&TensorType; 3]) -> Result<(), String> {
+    require(arch == Arch::Aie2, || {
+        "attention over all rows on AIE2 alone".into()
+    })?;
+    for ty in types {
+        let dtype = ty.dtype;
+        require(dtype == DType::F32, || format!("an input in {dtype:?}"))?;
+    }
+    let (q, k) = (&types[0].shape[..], &types[1].shape[..]);
+    let (&[tokens, hq, d], &[rows, hkv, _]) = (q, k) else {
+        return Err(format!("queries of shape {q:?} over rows of {k:?}"));
+    };
+    require(d == 64, || format!("heads of {d}, not 64"))?;
+    require(hq.is_multiple_of(hkv), || format!("{hq} heads over {hkv}"))?;
+    require(tokens.is_multiple_of(4) && rows.is_multiple_of(4), || {
+        format!("{tokens} queries over {rows} rows, not multiples of 4")
+    })?;
+    let most = MAX_RUNS * core::KEY_BLOCK;
+    require(rows <= most, || format!("{rows} rows, over {most}"))
+}
+
 /// Whether the NPU takes attention, of one token, given the rows of `k` and
 /// `v`: the shapes of `q` and of the states. Or why not.
 fn takes_attention(q: &[usize], state: &[usize]) -> Result<(), String> {
@@ -607,6 +631,9 @@ pub(super) struct Lowerer {
     /// Positions below this take rows of the states written.
     pub positions: usize,
     attention: HashSet<NodeId>,
+    /// Attention over all rows, for sessions that round the inputs of GEMMs
+    /// to `bf16`, see [`Lowerer::take_full_attention`].
+    full_attention: HashSet<NodeId>,
     /// Why the NPU does not take attention, the writes it reads, or norms.
     refusals: HashMap<NodeId, String>,
     /// Offset of the table of each rope node.
@@ -659,6 +686,7 @@ impl Lowerer {
             writes: HashMap::new(),
             positions: usize::MAX,
             attention: HashSet::new(),
+            full_attention: HashSet::new(),
             refusals,
             ropes: HashMap::new(),
             together: HashMap::new(),
@@ -1041,6 +1069,31 @@ impl Lowerer {
                 self.halves.insert(x, Half { offset, host });
             }
         }
+    }
+
+    /// Takes attention over all rows, in `bf16`: for sessions that round the
+    /// inputs of GEMMs so, whose partners have its kernel. The pool goes on
+    /// past the rows that its last blocks read.
+    pub fn take_full_attention(&mut self, graph: &Graph) {
+        let mut past = 0;
+        for (id, node) in graph.nodes().iter().enumerate() {
+            let Op::Attention { causal: false } = node.op else {
+                continue;
+            };
+            let types = [0, 1, 2].map(|i| &graph.node(node.inputs[i]).ty);
+            match takes_full_attention(self.arch, types) {
+                Ok(()) => {
+                    let k = &types[1].shape;
+                    let rows = k[0].next_multiple_of(core::KEY_BLOCK) - k[0];
+                    past = past.max(rows * k[1] * k[2] * 4);
+                    self.full_attention.insert(id as NodeId);
+                }
+                Err(why) => {
+                    self.refusals.insert(id as NodeId, why);
+                }
+            }
+        }
+        self.pool_size += past;
     }
 
     /// The value that a node's operations take in `bf16` from a copy that
@@ -1462,6 +1515,9 @@ impl Context<'_> {
             Op::Attention { .. } if self.lowerer.attention.contains(&id) => {
                 Some(self.attention(id))
             }
+            Op::Attention { .. } if self.lowerer.full_attention.contains(&id) => {
+                Some(self.full_attention(id))
+            }
             _ => None,
         }
     }
@@ -1504,6 +1560,71 @@ impl Context<'_> {
             base += count;
         }
         Operation { tasks, broadcasts }
+    }
+
+    /// Attention over all rows: a task of a partner for each 64 rows of `q`
+    /// of a head, with the rows of `k` and `v` of its head by blocks, each
+    /// of `k` then of `v`.
+    fn full_attention(&self, id: NodeId) -> Vec<Operation> {
+        let node = self.graph.node(id);
+        let [q, k, v] = [0, 1, 2].map(|i| node.inputs[i]);
+        let (&[tokens, hq, d], &[rows, hkv, _]) = (
+            &self.graph.node(q).ty.shape[..],
+            &self.graph.node(k).ty.shape[..],
+        ) else {
+            unreachable!()
+        };
+        let (row, block, most) = (d * 4, core::KEY_BLOCK, 4 * core::QUERY_TILES);
+        let blocks = rows.div_ceil(block);
+        let last = (rows - (blocks - 1) * block) / 4;
+        let mut command = vec![command::FULL_ATTENTION, 0, blocks as u32, last as u32];
+        command.extend(core::full_constants());
+        let task = |core: usize, (head, first): (usize, usize)| {
+            let count = most.min(tokens - first);
+            let at = |id: NodeId| self.offset(id) + (first * hq + head) * row;
+            let keys = |state: NodeId| Input {
+                arg: ARG_POOL,
+                offset: self.offset(state) + head / (hq / hkv) * row,
+                bytes: block * row,
+                rows: Some((row, hkv * row, block)),
+                repeat: Some((block * hkv * row, blocks)),
+            };
+            let mut command = command.clone();
+            command[1] = (count / 4) as u32;
+            Task {
+                core,
+                command,
+                inputs: vec![
+                    Input {
+                        arg: ARG_POOL,
+                        offset: at(q),
+                        bytes: count * row,
+                        rows: Some((row, hq * row, count)),
+                        repeat: None,
+                    },
+                    keys(k),
+                    keys(v),
+                ],
+                local: core::full::QUERIES,
+                apart: None,
+                partner: Some(0),
+                outputs: vec![(at(id), d, hq * row)],
+                rows: count,
+            }
+        };
+        let shares: Vec<(usize, usize)> = (0..tokens)
+            .step_by(most)
+            .flat_map(|first| (0..hq).map(move |head| (head, first)))
+            .collect();
+        let operations = shares.chunks(CORES).map(|shares| Operation {
+            tasks: shares
+                .iter()
+                .enumerate()
+                .map(|(core, &share)| task(core, share))
+                .collect(),
+            broadcasts: Vec::new(),
+        });
+        operations.collect()
     }
 
     /// Attention of a token: a task per group of heads that share rows.
@@ -1572,7 +1693,6 @@ impl Context<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TensorType;
 
     #[test]
     fn fuses_a_layer() {

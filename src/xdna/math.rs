@@ -456,10 +456,10 @@ pub fn sum_lanes(a: &mut Assembler, e: Env, d: Reg, v: Reg, shift: Reg) {
 // reach only the entries 1 KiB in, where the pointer is.
 const MAGIC: i32 = 0;
 const MAGIC_EXP: i32 = 64;
-const TWO: i32 = 2 * 64;
+pub const TWO: i32 = 2 * 64;
 const THREE_HALVES: i32 = 3 * 64;
 const C128: i32 = 4 * 64;
-const RECIPROCAL_MAGIC: i32 = 5 * 64;
+pub const RECIPROCAL_MAGIC: i32 = 5 * 64;
 pub const ONE: i32 = 6 * 64;
 /// Coefficients of `exp(r)` for `|r| <= ln(2) / 2`, from `r^0` to `r^5`:
 /// its polynomial through 6 Chebyshev nodes, within `1.1e-7` of it.

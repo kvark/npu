@@ -208,6 +208,13 @@ pub mod command {
     /// each step of `x` stream for both, their chunks counting a half; for
     /// a core alone, they stream twice.
     pub const GEMM: u32 = 7;
+    /// Attention of up to 64 rows of a head of `q` over all the rows of
+    /// `k` and `v` of its head, in `bf16`, by partners that round `x` to
+    /// `bf16`, as the words of [`full`](super::full) say. The rows of `q`
+    /// stream first, then each block of [`KEY_BLOCK`](super::KEY_BLOCK) rows
+    /// of `k` and the same of `v`. Rows past the last of the last block can
+    /// be anything.
+    pub const FULL_ATTENTION: u32 = 9;
 }
 
 /// Flags of a [GEMM](command::GEMM) in programs that round `x` to `bf16`.
@@ -254,6 +261,10 @@ pub fn input_bytes(command: &[u32]) -> usize {
         command::RMS_NORM => word(2),
         command::ROPE => word(4),
         command::ATTENTION => 2 * word(attention::CHUNKS as usize),
+        command::FULL_ATTENTION => {
+            let block = chunks(KEY_BLOCK * 256);
+            word(full::TILES as usize) + 2 * block * word(full::BLOCKS as usize)
+        }
         command::LOAD => word(1),
         command::GEMM => {
             let norm = if word(12) != 0 {
@@ -630,8 +641,8 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     // Cores take attention to their partners, which take GEMMs with no
     // chunks to drop. Both drop the chunks of the rest.
     type Kernel = fn(&mut Coder);
-    let kernels: &[(u32, Kernel)] = match partner {
-        None => &[
+    let kernels: &[(u32, Kernel)] = match (partner, desc.bf16_activations) {
+        (None, _) => &[
             (command::MATRIX, matrix),
             (command::GEMM, gemm),
             (command::MAP, map),
@@ -640,7 +651,12 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
             (command::LOAD, load_values),
             (command::TIMES, times),
         ],
-        Some(_) => &[(command::ATTENTION, attention), (command::GEMM, gemm)],
+        (Some(_), false) => &[(command::ATTENTION, attention), (command::GEMM, gemm)],
+        (Some(_), true) => &[
+            (command::ATTENTION, attention),
+            (command::FULL_ATTENTION, full_attention),
+            (command::GEMM, gemm),
+        ],
     };
     let (labels, finish, drops) = (
         kernels.iter().map(|_| a.label()).collect::<Vec<_>>(),
@@ -693,11 +709,16 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     a.bind(label(Routine::Mul));
     math::multiplies(&mut a, ENV, &[(c0, D, A, B), (c1, D2, A2, B2)]);
     a.emit(ret());
+    // Partners take neither: none of their kernels calls them.
     a.bind(normalize_rows);
-    normalize(&mut a);
-    a.emit(ret());
+    if partner.is_none() {
+        normalize(&mut a);
+        a.emit(ret());
+    }
     a.bind(rope_rows);
-    rope_heads(&mut a);
+    if partner.is_none() {
+        rope_heads(&mut a);
+    }
     a.emit(ret());
 
     if let Some(routines) = a.marks {
@@ -2401,6 +2422,671 @@ fn attention(a: &mut Coder) {
         a.emit(padds(P(2), 64));
     });
     a.emit(release(lock(lock::Y_FULL), ONE));
+}
+
+/// Rows of `k` and `v` of a block of a
+/// [`FULL_ATTENTION`](command::FULL_ATTENTION).
+pub const KEY_BLOCK: usize = 32;
+/// Tiles of 4 queries of a [`FULL_ATTENTION`](command::FULL_ATTENTION), at
+/// most.
+pub const QUERY_TILES: usize = 16;
+
+/// Words of a [`FULL_ATTENTION`](command::FULL_ATTENTION) command, and where
+/// it keeps what it works on.
+pub(super) mod full {
+    use super::memory;
+    /// Tiles of 4 queries.
+    pub const TILES: i32 = 1;
+    /// Blocks of rows of `k` and `v`.
+    pub const BLOCKS: i32 = 2;
+    /// Tiles of 4 rows of the last block that are rows of `k` and `v`.
+    pub const LAST: i32 = 3;
+    /// The [constants](constant), as 32-bit lanes, from this word on.
+    pub const CONSTANTS_FROM: i32 = 4;
+
+    /// `q` by `log2(e) / 8`, transposed, in `bf16`: for each tile of 4
+    /// queries, tiles of 8 columns by the queries. The output goes over it,
+    /// and over what follows, rows of 64 values.
+    pub const QUERIES: u32 = memory::IN[0];
+    /// Rows of `k` of a block in `bf16`, as tiles of 4 rows by 8 columns:
+    /// those of each 8 columns, then of the next.
+    pub const KEYS: u32 = memory::IN[1];
+    /// What the scores of each tile of 4 rows start from: zeros, or for
+    /// rows past the last, far below any score.
+    pub const BIAS: u32 = KEYS + 4096;
+    /// For each tile of queries, of the greatest score so far, `m`, as a
+    /// tile of scores: `m + 8` in `bf16`, `m - 182` in `f32`, `m` in `bf16`.
+    pub const MOST: u32 = BIAS + 512;
+    /// Rows of `v` of a block in `bf16`, transposed, as tiles of 4 columns
+    /// by 8 rows: those of each 4 columns, then of the next.
+    pub const VALUES: u32 = memory::X;
+    /// Scores of 8 tiles of 4 rows by 4 queries, in `f32`.
+    pub const SCORES: u32 = memory::TILES;
+    /// Their weights in `bf16`, as tiles of 8 rows by 4 queries.
+    pub const WEIGHTS: u32 = SCORES + 512;
+    /// See [`constant`].
+    pub const CONSTANTS: u32 = WEIGHTS + 256;
+    /// For each tile of queries, its outputs, transposed: 16 tiles of 4
+    /// columns by 4 queries in `f32`, then the sums of its weights.
+    pub const OUTPUTS: u32 = memory::Y;
+
+    /// Constants, 64 bytes each, in `bf16` or `f32`.
+    pub mod constant {
+        pub const C129: i32 = 0;
+        /// Of the polynomial of `2^f`, from `f^2` down.
+        pub const C2: i32 = 64;
+        pub const C1: i32 = 2 * 64;
+        pub const C0: i32 = 3 * 64;
+        /// `1.5 * 2^23 + 128 * 192`, whose low 16 bits less `128 * n` are
+        /// those of `2^-n` in `bf16`, from its exponent down.
+        pub const MAGIC: i32 = 4 * 64;
+        pub const C192: i32 = 5 * 64;
+        pub const C182: i32 = 6 * 64;
+        pub const C8: i32 = 7 * 64;
+        pub const ONES: i32 = 8 * 64;
+        /// `log2(e) / 8` in two parts, `[h|h]` and `[l|0]`, the second
+        /// from `l` in all lanes.
+        pub const SCALE: [i32; 2] = [9 * 64, 10 * 64];
+        /// `[128|0]`, from 128 in all lanes.
+        pub const C128: i32 = 11 * 64;
+        pub const COUNT: u32 = 12;
+    }
+}
+const _: () = assert!(full::MOST + QUERY_TILES as u32 * 192 <= memory::Y);
+const _: () = assert!(full::QUERIES + QUERY_TILES as u32 * 1024 <= memory::Y);
+const _: () = assert!(full::VALUES + 4096 <= memory::TILES);
+const _: () = assert!(full::CONSTANTS + full::constant::COUNT * 64 <= memory::W[0]);
+const _: () = assert!(full::OUTPUTS + QUERY_TILES as u32 * 17 * 64 <= memory::SCALES);
+
+/// The [constants](full::constant) of a
+/// [`FULL_ATTENTION`](command::FULL_ATTENTION), in order, as 32-bit lanes:
+/// two of each `bf16` one. Those of the low half alone, `[x|0]`, are `x` in
+/// all lanes.
+pub fn full_constants() -> [u32; full::constant::COUNT as usize] {
+    let bf16 = |v: f32| {
+        let bits = crate::Bf16::from_f32(v).0 as u32;
+        bits << 16 | bits
+    };
+    let scale = std::f64::consts::LOG2_E / 8.0;
+    let high = crate::Bf16::from_f32(scale as f32).to_f32();
+    [
+        bf16(129.0),
+        bf16(0.238_428_94),
+        0.703_448_f32.to_bits(),
+        1.000_443_1_f32.to_bits(),
+        (1.5 * (1 << 23) as f32 + 128.0 * 192.0).to_bits(),
+        192f32.to_bits(),
+        (-182f32).to_bits(),
+        8f32.to_bits(),
+        bf16(1.0),
+        bf16(high),
+        bf16((scale - high as f64) as f32),
+        bf16(128.0),
+    ]
+}
+
+/// `2^(t - 192)` of the two tiles of scores in `Bm(0)` and `Bm(1)`, for `t`
+/// at most about 192, as a tile of 8 by 4 in `bf16` in `X(7)`, the first
+/// in its low half. `n = round(t) - 192` from `bf16` lanes of `t` in
+/// `[129, 256)`, which are whole, and `2^(t - round(t))` by its polynomial
+/// on `[-0.5, 0.5]` makes `2^n` its exponent: by bits, as `n <= 0`. Takes
+/// [`full_exp_ready`].
+fn full_exp(a: &mut Coder) {
+    let mask = R(16);
+    let ([tb0, tb1], [f0, f1], [p0, p1], [e0, e1]) =
+        ([X(0), X(1)], [X(2), X(3)], [X(4), X(5)], [X(6), X(7)]);
+    let (c129, c2, c128, c1, c0, magic) = (X(8), X(9), X(10), Bm(12), Bm(13), Bm(14));
+    let ([t0, t1], [r0, r1], [n0, n1]) = ([Bm(0), Bm(1)], [Bm(2), Bm(3)], [Bm(4), Bm(5)]);
+    for (tb, t, r) in [(tb0, t0, r0), (tb1, t1, r1)] {
+        a.emit(vconv_bf16(low(tb), t));
+        a.emit(vmax_bf16(tb, mask, tb, c129));
+        a.emit(vconv_f32(r, low(tb)));
+        a.emit(vsub(r, t, r, MODE_ACC));
+    }
+    for (f, t, r) in [(f0, t0, r0), (f1, t1, r1)] {
+        a.emit(vconv_bf16(low(f), r));
+        a.emit(vmac(t, c1, f, c2, MODE_BF16));
+    }
+    for (p, f, t, r) in [(p0, f0, t0, r0), (p1, f1, t1, r1)] {
+        a.emit(vconv_bf16(low(p), t));
+        a.emit(vmac(r, c0, f, p, MODE_BF16));
+    }
+    for (n, tb) in [(n0, tb0), (n1, tb1)] {
+        a.emit(vmsc(n, magic, tb, c128, MODE_BF16));
+    }
+    a.emit(vmov_x(e0, n0));
+    a.emit(vmov_x(e1, n1));
+    a.emit(vshuffle(e0, e0, e1, EVEN));
+    a.emit(vconv_bf16(low(e1), r0));
+    a.emit(vconv_bf16(high(e1), r1));
+    a.emit(vsub32(e1, e1, e0));
+}
+
+/// Sets up the registers that [`full_exp`] takes: its constants, and halves
+/// that its products take as zeros, or as anything but infinite.
+fn full_exp_ready(a: &mut Coder) {
+    use full::constant::*;
+    a.emit(movxm(P(3), local(full::CONSTANTS)));
+    for (x, offset) in [(X(8), C129), (X(9), C2)] {
+        a.emit(vlda(low(x), P(3), offset));
+        a.emit(vlda(high(x), P(3), offset + 32));
+    }
+    a.emit(vlda(low(X(10)), P(3), C128));
+    a.emit(vmov(high(X(10)), low(ZEROS)));
+    for (acc, offset) in [(Bm(12), C1), (Bm(13), C0), (Bm(14), MAGIC)] {
+        load_at(a, acc, P(3), offset);
+    }
+    for x in [X(0), X(1), X(2), X(3), X(4), X(5)] {
+        a.emit(vmov(high(x), low(ZEROS)));
+    }
+}
+
+/// `d = 1 / s` for `s` above zero, by Newton's method from a guess out of
+/// the bits of `s`, with `s` in two parts and the guess in `bf16`, which
+/// each step takes to about twice its bits. Takes `t`, `X(4..8)` and the
+/// count `R(14)`.
+fn full_reciprocal(a: &mut Coder, d: Reg, s: Reg, t: Reg) {
+    let (bits, magic, parts, guess, rest, count) = (X(4), X(5), X(6), X(7), X(4), R(14));
+    a.emit(vmov_x(bits, s));
+    math::load_x(a, ENV, magic, math::RECIPROCAL_MAGIC);
+    a.emit(vsub32(bits, magic, bits));
+    a.emit(vmov_x(d, bits));
+    a.emit(vconv_bf16(low(parts), s));
+    a.emit(vconv_f32(t, low(parts)));
+    a.emit(vsub(t, s, t, MODE_ACC));
+    a.emit(vconv_bf16(high(parts), t));
+    a.emit(mova(count, 3));
+    repeat(a, count, |a| {
+        a.emit(vconv_bf16(low(guess), d));
+        a.emit(vmov(high(guess), low(guess)));
+        a.emit(vmul(t, parts, guess, MODE_BF16));
+        math::load_acc(a, ENV, d, math::TWO);
+        a.emit(vsub(t, d, t, MODE_ACC));
+        a.emit(vconv_bf16(low(rest), t));
+        a.emit(vconv_f32(d, low(rest)));
+        a.emit(vsub(d, t, d, MODE_ACC));
+        a.emit(vconv_bf16(high(rest), d));
+        a.emit(vmul(d, rest, guess, MODE_BF16));
+    });
+}
+
+/// The three steps of an unshuffle of the 64 `f32` lanes of four vectors:
+/// the even lanes of all of them, then the odd ones. `modes` are
+/// [`EVEN_32`](shuffle::EVEN_32) and [`ODD_32`](shuffle::ODD_32).
+fn unshuffle(a: &mut Coder, from: [Reg; 4], to: [Reg; 4], [even, odd]: [Reg; 2]) {
+    let [f0, f1, f2, f3] = from;
+    let [t0, t1, t2, t3] = to;
+    a.emit(vshuffle(t0, f0, f1, even));
+    a.emit(vshuffle(t1, f2, f3, even));
+    a.emit(vshuffle(t2, f0, f1, odd));
+    a.emit(vshuffle(t3, f2, f3, odd));
+}
+
+/// Zeros the chunk `P(2)` points at once `R(9)`, which it counts down, is
+/// below zero.
+fn full_zero_past(a: &mut Coder) {
+    let (valid, test, count, keep) = (R(9), R(15), R(14), a.label());
+    a.emit(add_imm(valid, valid, -1));
+    a.emit(lt(test, valid, ZERO));
+    a.emit(jz(test, keep));
+    a.emit(mova(count, (CHUNK_BYTES / 256) as i32));
+    repeat(a, count, |a| {
+        for i in 0..8 {
+            a.emit(vst(low(ZEROS), P(2), 32 * i));
+        }
+        a.emit(padds(P(2), 256));
+    });
+    a.bind(keep);
+}
+
+/// Attention of up to 16 tiles of 4 queries over blocks of rows of `k` and
+/// `v` as they stream, in `bf16`, as products of 4 x 8 by 8 x 4 matrices,
+/// in base 2: `q` comes scaled by `log2(e) / 8`. For each block and tile of
+/// queries, scores of 4 rows by the queries, of rows of `k` by `q`
+/// transposed; their weights `2^(s - m - 10)` for the greatest score so
+/// far `m`; and outputs of 4 columns by the queries, of `v` transposed by
+/// the weights, and of a tile of ones for their sums. `m` goes up only past
+/// `m + 8`, which then takes the outputs so far by `2^(m - m')`.
+fn full_attention(a: &mut Coder) {
+    use full::constant;
+    open(a, timing::ATTENTION);
+    let (exp, ready, zero, rescale, rescaled, end) = (
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+        a.label(),
+    );
+    let zero_past = |a: &mut Coder, p: Reg| {
+        a.emit(mov(P(2), p));
+        a.emit(call_label(zero));
+    };
+    let (tiles, blocks, last, valid, tile) = (R(6), R(7), R(8), R(9), R(10));
+    let (scalar, modes, count, test, mask, shift) =
+        (R(11), [R(12), R(13)], R(14), R(15), R(16), R(18));
+    // What it keeps goes over the last output.
+    a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
+    param(a, tiles, full::TILES);
+    param(a, blocks, full::BLOCKS);
+    param(a, last, full::LAST);
+
+    // Constants; outputs of zero; `m` far below any score; no bias.
+    a.emit(movxm(P(3), local(full::CONSTANTS)));
+    a.emit(mov(P(2), COMMAND_POINTER));
+    a.emit(padda(P(2), 4 * full::CONSTANTS_FROM));
+    a.emit(mova(count, full::constant::COUNT as i32));
+    repeat(a, count, |a| {
+        a.emit(lda(scalar, P(2), 0));
+        a.emit(padda(P(2), 4));
+        a.emit(vbcst32(X(0), scalar));
+        a.emit(vst(low(X(0)), P(3), 0));
+        a.emit(vst(high(X(0)), P(3), 32));
+        a.emit(padds(P(3), 64));
+    });
+    a.emit(movxm(P(3), local(full::OUTPUTS)));
+    a.emit(mova(scalar, 4));
+    a.emit(lshl(count, tiles, scalar));
+    a.emit(add(count, count, tiles));
+    repeat(a, count, |a| {
+        a.emit(vst(low(ZEROS), P(3), 0));
+        a.emit(vst(high(ZEROS), P(3), 32));
+        a.emit(padds(P(3), 64));
+    });
+    let least = crate::Bf16::from_f32(-16384.0).0 as u32;
+    a.emit(movxm(scalar, least));
+    a.emit(vbcst16(X(0), scalar));
+    a.emit(movxm(scalar, (-16384f32 - 182.0).to_bits()));
+    a.emit(vbcst32(X(1), scalar));
+    a.emit(movxm(P(3), local(full::MOST)));
+    a.emit(mov(count, tiles));
+    repeat(a, count, |a| {
+        for (i, x) in [X(0), X(1), X(0)].into_iter().enumerate() {
+            a.emit(vst(low(x), P(3), 64 * i as i32));
+            a.emit(vst(high(x), P(3), 64 * i as i32 + 32));
+        }
+        a.emit(padds(P(3), 192));
+    });
+    a.emit(movxm(P(3), local(full::BIAS)));
+    a.emit(mova(count, 8));
+    repeat(a, count, |a| {
+        a.emit(vst(low(ZEROS), P(3), 0));
+        a.emit(vst(high(ZEROS), P(3), 32));
+        a.emit(padds(P(3), 64));
+    });
+
+    // `q`: each tile transposed by 8 columns, and scaled by `log2(e) / 8`
+    // in two parts.
+    let (pair, single) = (X(2), X(3));
+    a.emit(movxm(P(3), local(full::CONSTANTS)));
+    a.emit(vlda(low(pair), P(3), constant::SCALE[0]));
+    a.emit(vlda(high(pair), P(3), constant::SCALE[0] + 32));
+    a.emit(vlda(low(single), P(3), constant::SCALE[1]));
+    a.emit(vmov(high(single), low(ZEROS)));
+    a.emit(mova(modes[0], shuffle::ZIP_32_LOW));
+    a.emit(mova(modes[1], shuffle::ZIP_32_HIGH));
+    a.emit(movxm(P(3), local(full::QUERIES)));
+    each_chunk(a, tiles, P(0), |a| {
+        a.emit(mova(count, 8));
+        repeat(a, count, |a| {
+            for (i, half) in [low(X(5)), high(X(5)), low(X(6)), high(X(6))]
+                .into_iter()
+                .enumerate()
+            {
+                a.emit(vlda(half, P(0), 256 * i as i32));
+            }
+            let [lo, hi] = modes;
+            a.emit(vshuffle(X(7), X(5), X(6), lo));
+            a.emit(vshuffle(X(8), X(5), X(6), hi));
+            a.emit(vshuffle(Bm(0), X(7), X(8), lo));
+            a.emit(vshuffle(Bm(1), X(7), X(8), hi));
+            for (v, half, parts, rest, product) in [
+                (Bm(0), low(X(0)), X(1), Bm(2), Bm(3)),
+                (Bm(1), high(X(0)), X(4), Bm(4), Bm(5)),
+            ] {
+                a.emit(vconv_bf16(low(parts), v));
+                a.emit(vconv_f32(rest, low(parts)));
+                a.emit(vsub(rest, v, rest, MODE_ACC));
+                a.emit(vconv_bf16(high(parts), rest));
+                a.emit(vmul(product, parts, pair, MODE_BF16));
+                a.emit(vmac(product, product, parts, single, MODE_BF16));
+                a.emit(vconv_bf16(half, product));
+            }
+            a.emit(vst(low(X(0)), P(3), 0));
+            a.emit(vst(high(X(0)), P(3), 32));
+            a.emit(padds(P(3), 64));
+            a.emit(padda(P(0), 32));
+        });
+    });
+
+    let block = a.label();
+    a.bind(block);
+    // Rows past the last of the last block are zeros, with scores far
+    // below any.
+    let whole = a.label();
+    a.emit(mova(valid, (KEY_BLOCK / 4) as i32));
+    a.emit(add_imm(test, blocks, -1));
+    a.emit(jnz(test, whole));
+    a.emit(mov(valid, last));
+    a.emit(mova(scalar, 8));
+    a.emit(sub(count, scalar, last));
+    a.emit(jz(count, whole));
+    a.emit(mova(scalar, 6));
+    a.emit(lshl(scalar, last, scalar));
+    a.emit(movxm(test, local(full::BIAS)));
+    a.emit(add(scalar, scalar, test));
+    a.emit(mov(P(3), scalar));
+    a.emit(movxm(scalar, (-16384f32).to_bits()));
+    a.emit(vbcst32(X(0), scalar));
+    repeat(a, count, |a| {
+        a.emit(vst(low(X(0)), P(3), 0));
+        a.emit(vst(high(X(0)), P(3), 32));
+        a.emit(padds(P(3), 64));
+    });
+    a.bind(whole);
+    a.emit(mov(R(22), valid));
+
+    // Rows of `k`: each 4, by each 8 columns, to `bf16`.
+    let chunks = R(20);
+    a.emit(mova(chunks, chunks_of_block()));
+    a.emit(movxm(P(3), local(full::KEYS)));
+    each_chunk(a, chunks, P(0), |a| {
+        zero_past(a, P(0));
+        a.emit(mov(P(2), P(3)));
+        a.emit(mova(count, 8));
+        repeat(a, count, |a| {
+            for (i, acc) in [Bm(0), Bm(1)].into_iter().enumerate() {
+                let [lo, hi] = halves(acc);
+                a.emit(vlda_acc(lo, P(0), 512 * i as i32));
+                a.emit(vlda_acc(hi, P(0), 512 * i as i32 + 256));
+            }
+            a.emit(vconv_bf16(low(X(0)), Bm(0)));
+            a.emit(vconv_bf16(high(X(0)), Bm(1)));
+            a.emit(vst(low(X(0)), P(2), 0));
+            a.emit(vst(high(X(0)), P(2), 32));
+            a.emit(padds(P(2), 512));
+            a.emit(padda(P(0), 32));
+        });
+        a.emit(padds(P(3), 64));
+    });
+
+    // Rows of `v`: each 8, by each 8 columns, transposed to `bf16`.
+    a.emit(mov(valid, R(22)));
+    a.emit(mova(modes[0], shuffle::EVEN_32));
+    a.emit(mova(modes[1], shuffle::ODD_32));
+    a.emit(mova(chunks, chunks_of_block()));
+    a.emit(movxm(P(3), local(full::VALUES)));
+    each_pair(a, chunks, [P(0), P(1)], |a| {
+        zero_past(a, P(0));
+        zero_past(a, P(1));
+        a.emit(mov(P(2), P(3)));
+        a.emit(mova(count, 8));
+        repeat(a, count, |a| {
+            let rows = [X(0), X(1), X(2), X(3)];
+            for (i, x) in rows.into_iter().enumerate() {
+                let p = [P(0), P(1)][i / 2];
+                let at = 512 * (i % 2) as i32;
+                a.emit(vlda(low(x), p, at));
+                a.emit(vlda(high(x), p, at + 256));
+            }
+            let temps = [X(4), X(5), X(6), X(7)];
+            let columns = [Bm(0), Bm(1), Bm(2), Bm(3)];
+            unshuffle(a, rows, temps, modes);
+            unshuffle(a, temps, rows, modes);
+            unshuffle(a, rows, columns, modes);
+            a.emit(vconv_bf16(low(X(8)), columns[0]));
+            a.emit(vconv_bf16(high(X(8)), columns[1]));
+            a.emit(vconv_bf16(low(X(9)), columns[2]));
+            a.emit(vconv_bf16(high(X(9)), columns[3]));
+            for (x, at) in [(X(8), 0), (X(9), 256)] {
+                a.emit(vst(low(x), P(2), at));
+                a.emit(vst(high(x), P(2), at + 32));
+            }
+            a.emit(padds(P(2), 512));
+            a.emit(padda(P(0), 32));
+            a.emit(padda(P(1), 32));
+        });
+        a.emit(padds(P(3), 64));
+    });
+
+    // Each tile of queries.
+    let scores: [Reg; 8] = std::array::from_fn(|i| Bm(10 + i as u8));
+    a.emit(movxm(P(5), local(full::QUERIES)));
+    a.emit(movxm(P(4), local(full::MOST)));
+    a.emit(movxm(P(1), local(full::OUTPUTS)));
+    a.emit(mov(tile, tiles));
+    let each_tile = a.label();
+    a.bind(each_tile);
+    // Scores, by 8 columns at a time.
+    a.emit(movxm(P(3), local(full::BIAS)));
+    for (i, &s) in scores.iter().enumerate() {
+        load_at(a, s, P(3), 64 * i as i32);
+    }
+    a.emit(movxm(P(0), local(full::KEYS)));
+    a.emit(movxm(P(2), local(full::KEYS) + 256));
+    a.emit(mova(count, 8));
+    repeat(a, count, |a| {
+        let q = X(8);
+        a.emit(vldb(low(q), P(5), 0));
+        a.emit(vldb(high(q), P(5), 32));
+        for (i, &s) in scores.iter().enumerate() {
+            let k = X(i as u8);
+            if i < 4 {
+                a.emit(vlda(low(k), P(0), 64 * i as i32));
+                a.emit(vlda(high(k), P(0), 64 * i as i32 + 32));
+            } else {
+                a.emit(vldb_post(low(k), P(2), 32));
+                a.emit(vldb_post(high(k), P(2), 32));
+            }
+            a.emit(vmac(s, s, k, q, MODE_MATRIX));
+        }
+        a.emit(padds(P(0), 512));
+        a.emit(padds(P(2), 256));
+        a.emit(padds(P(5), 64));
+    });
+    // The greatest of each query in `bf16`, in every lane of it.
+    for i in 0..4 {
+        a.emit(vconv_bf16(low(X(i)), scores[2 * i as usize]));
+        a.emit(vconv_bf16(high(X(i)), scores[2 * i as usize + 1]));
+    }
+    a.emit(vmax_bf16(X(0), mask, X(0), X(1)));
+    a.emit(vmax_bf16(X(2), mask, X(2), X(3)));
+    a.emit(vmax_bf16(X(0), mask, X(0), X(2)));
+    for bytes in [32, 16, 8] {
+        a.emit(mova(shift, bytes));
+        a.emit(vshift(X(1), X(0), X(0), shift));
+        a.emit(vmax_bf16(X(0), mask, X(0), X(1)));
+    }
+    a.emit(movxm(P(3), local(full::SCORES)));
+    for (i, &s) in scores.iter().enumerate() {
+        store_at(a, s, P(3), 64 * i as i32);
+    }
+    a.emit(vlda(low(X(1)), P(4), 0));
+    a.emit(vlda(high(X(1)), P(4), 32));
+    a.emit(vmax_bf16(X(2), mask, X(1), X(0)));
+    a.emit(jnz(mask, rescale));
+    a.bind(rescaled);
+
+    // Weights, two tiles at a time.
+    a.emit(call_label(ready));
+    let most = Bm(15);
+    load_at(a, most, P(4), 64);
+    a.emit(movxm(P(3), local(full::SCORES)));
+    a.emit(movxm(P(2), local(full::WEIGHTS)));
+    a.emit(mova(count, 4));
+    repeat(a, count, |a| {
+        for (t, s) in [(Bm(0), Bm(6)), (Bm(1), Bm(7))] {
+            load(a, s, P(3));
+            a.emit(vsub(t, s, most, MODE_ACC));
+        }
+        a.emit(call_label(exp));
+        a.emit(vst(low(X(7)), P(2), 0));
+        a.emit(vst(high(X(7)), P(2), 32));
+        a.emit(padds(P(2), 64));
+    });
+
+    // Outputs, by 4 tiles of 4 columns at a time, then the sums.
+    let weights = [X(0), X(1), X(2), X(3)];
+    a.emit(movxm(P(3), local(full::WEIGHTS)));
+    for (i, x) in weights.into_iter().enumerate() {
+        a.emit(vlda(low(x), P(3), 64 * i as i32));
+        a.emit(vlda(high(x), P(3), 64 * i as i32 + 32));
+    }
+    let ones = X(4);
+    a.emit(movxm(P(3), local(full::CONSTANTS)));
+    a.emit(vlda(low(ones), P(3), constant::ONES));
+    a.emit(vlda(high(ones), P(3), constant::ONES + 32));
+    a.emit(movxm(P(0), local(full::VALUES)));
+    a.emit(movxm(P(3), local(full::VALUES) + 32));
+    a.emit(mov(P(2), P(1)));
+    a.emit(mova(count, 4));
+    repeat(a, count, |a| {
+        let outputs = [Bm(0), Bm(1), Bm(2), Bm(3)];
+        for (j, &o) in outputs.iter().enumerate() {
+            load_at(a, o, P(2), 64 * j as i32);
+        }
+        for (j, &o) in outputs.iter().enumerate() {
+            for (c, &w) in weights.iter().enumerate() {
+                let v = X(5 + ((4 * j + c) % 6) as u8);
+                a.emit(vlda(low(v), P(0), 64 * (4 * j + c) as i32));
+                a.emit(vldb_post(high(v), P(3), 64));
+                a.emit(vmac(o, o, v, w, MODE_MATRIX));
+            }
+        }
+        for (j, &o) in outputs.iter().enumerate() {
+            store_at(a, o, P(2), 64 * j as i32);
+        }
+        a.emit(padds(P(2), 256));
+        a.emit(padda(P(0), 1024));
+    });
+    load_at(a, Bm(0), P(2), 0);
+    for w in weights {
+        a.emit(vmac(Bm(0), Bm(0), ones, w, MODE_MATRIX));
+    }
+    store_at(a, Bm(0), P(2), 0);
+    a.emit(padda(P(1), 17 * 64));
+    a.emit(padda(P(4), 192));
+    a.emit(add_imm(tile, tile, -1));
+    a.emit(jnz(tile, each_tile));
+    a.emit(add_imm(blocks, blocks, -1));
+    a.emit(jnz(blocks, block));
+
+    // Rows of the output: each tile of queries by the inverse of its sums,
+    // turned into rows by 16 columns at a time.
+    a.emit(mova(modes[0], shuffle::EVEN_32));
+    a.emit(mova(modes[1], shuffle::ODD_32));
+    a.emit(movxm(P(1), local(full::OUTPUTS)));
+    a.emit(movxm(P(3), local(full::QUERIES)));
+    a.emit(mov(tile, tiles));
+    repeat(a, tile, |a| {
+        let (sums, inverse, rest) = (Bm(8), Bm(9), Bm(10));
+        let (pair, single) = (X(8), X(9));
+        a.emit(mov(P(2), P(1)));
+        a.emit(padda(P(2), 16 * 64));
+        load_at(a, sums, P(2), 0);
+        full_reciprocal(a, inverse, sums, rest);
+        a.emit(vconv_bf16(low(pair), inverse));
+        a.emit(vmov(high(pair), low(pair)));
+        a.emit(vconv_f32(rest, low(pair)));
+        a.emit(vsub(rest, inverse, rest, MODE_ACC));
+        a.emit(vconv_bf16(low(single), rest));
+        a.emit(vmov(high(single), low(ZEROS)));
+        a.emit(mov(P(2), P(3)));
+        a.emit(mova(count, 4));
+        repeat(a, count, |a| {
+            let x = [X(0), X(1), X(2), X(3)];
+            for (j, &v) in x.iter().enumerate() {
+                let (o, t) = (Bm(j as u8), Bm(4 + j as u8));
+                load_at(a, o, P(1), 64 * j as i32);
+                a.emit(vconv_bf16(low(v), o));
+                a.emit(vconv_f32(t, low(v)));
+                a.emit(vsub(t, o, t, MODE_ACC));
+                a.emit(vconv_bf16(high(v), t));
+                a.emit(vmul(t, v, pair, MODE_BF16));
+                a.emit(vmac(t, t, v, single, MODE_BF16));
+                a.emit(vmov_x(v, t));
+            }
+            let temps = [X(4), X(5), X(6), X(7)];
+            unshuffle(a, x, temps, modes);
+            unshuffle(a, temps, x, modes);
+            for (q, v) in x.into_iter().enumerate() {
+                a.emit(vst(low(v), P(2), 256 * q as i32));
+                a.emit(vst(high(v), P(2), 256 * q as i32 + 32));
+            }
+            a.emit(padda(P(1), 256));
+            a.emit(padds(P(2), 64));
+        });
+        a.emit(padda(P(1), 64));
+        a.emit(padds(P(3), 1024));
+    });
+    // The output goes before the next command takes the buffers of input.
+    a.emit(release(lock(lock::Y_FULL), ONE));
+    a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
+    a.emit(release(lock(lock::Y_FREE), ONE));
+    a.emit(jump(end));
+
+    // `m` goes up: to the greatest of each query, and the outputs so far by
+    // `2^(m - m')`, two parts at a time.
+    a.bind(rescale);
+    let (m, factor) = (X(1), X(7));
+    a.emit(vlda(low(m), P(4), 128));
+    a.emit(vlda(high(m), P(4), 160));
+    a.emit(vmax_bf16(m, mask, m, X(0)));
+    a.emit(vst(low(m), P(4), 128));
+    a.emit(vst(high(m), P(4), 160));
+    a.emit(movxm(P(3), local(full::CONSTANTS)));
+    let (new, c182, c8, c192, old) = (Bm(6), Bm(7), Bm(8), Bm(9), Bm(10));
+    for (acc, offset) in [
+        (c182, constant::C182),
+        (c8, constant::C8),
+        (c192, constant::C192),
+    ] {
+        load_at(a, acc, P(3), offset);
+    }
+    a.emit(vconv_f32(new, low(m)));
+    a.emit(vadd(c8, new, c8, MODE_ACC));
+    a.emit(vconv_bf16(low(X(2)), c8));
+    a.emit(vmov(high(X(2)), low(X(2))));
+    a.emit(vst(low(X(2)), P(4), 0));
+    a.emit(vst(high(X(2)), P(4), 32));
+    load_at(a, old, P(4), 64);
+    a.emit(vadd(new, new, c182, MODE_ACC));
+    store_at(a, new, P(4), 64);
+    a.emit(vsub(Bm(0), old, new, MODE_ACC));
+    a.emit(vadd(Bm(0), Bm(0), c192, MODE_ACC));
+    copy_acc(a, Bm(1), Bm(0));
+    a.emit(call_label(ready));
+    a.emit(call_label(exp));
+    a.emit(mov(P(2), P(1)));
+    a.emit(mova(count, 17));
+    repeat(a, count, |a| {
+        let (o, rest, parts) = (Bm(0), Bm(1), X(0));
+        load_at(a, o, P(2), 0);
+        a.emit(vconv_bf16(low(parts), o));
+        a.emit(vconv_f32(rest, low(parts)));
+        a.emit(vsub(rest, o, rest, MODE_ACC));
+        a.emit(vconv_bf16(high(parts), rest));
+        a.emit(vmul(o, parts, factor, MODE_BF16));
+        store(a, o, P(2));
+    });
+    a.emit(jump(rescaled));
+
+    a.bind(exp);
+    full_exp(a);
+    a.emit(ret());
+    a.bind(ready);
+    full_exp_ready(a);
+    a.emit(ret());
+    a.bind(zero);
+    full_zero_past(a);
+    a.emit(ret());
+    a.bind(end);
+}
+
+/// Chunks of each of `k` and `v` in a block of a
+/// [`FULL_ATTENTION`](command::FULL_ATTENTION).
+const fn chunks_of_block() -> i32 {
+    (KEY_BLOCK * 256 / CHUNK_BYTES) as i32
 }
 
 #[cfg(test)]

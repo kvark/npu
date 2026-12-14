@@ -253,9 +253,30 @@ to is written long before. Each part past the first streams the output
 in and out again: 7.7 MB each way for a down product of a window of
 Whisper.
 
-1. Attention of many rows of `q`, unmasked, on the NPU (section 1).
-2. The assistant's Whisper on the NPU of this machine, timed by parts, with
+Done: attention of many rows, unmasked, in `bf16`, on the partners of
+sessions that round the inputs of GEMMs so (AIE2 alone). A task takes up
+to 64 rows of `q` of a head, against all rows of `k` and `v` of its head
+by blocks of 32, with a softmax online in base 2: its maxima are taken
+again only when they grow past 8, and its weights come from a polynomial
+of degree 2 and the bits of the exponent. Errors are 3e-3 of the largest
+output, 1.3e-2 for scores 16 times as sharp. For 1500 tokens and heads of
+64, a layer takes:
+
+| heads | NPU | CPU |
+|---|---|---|
+| 6 (tiny) | 14.4 ms | 24.5 ms |
+| 8 (base) | 18.8 ms | 33.7 ms |
+| 20 (large-v3-turbo) | 46.8 ms | 119 ms |
+
+Of the 18.8 ms of 8 heads, scores take 4, weights 4 and the products by
+`v` 5 (by skipping each); the 6.4 left is the stream of `k` and `v` in
+`f32`, 768 KB a task, on the input channel of each pair. `k` and `v` in
+`bf16` halve it, and tasks of more rows of `q` share it more.
+
+1. The assistant's Whisper on the NPU of this machine, timed by parts, with
    what stays on the CPU.
+2. Attention's stream of `k` and `v` in `bf16`, from the products that
+   write them.
 
 ## 6. Memory shared with the GPU
 
