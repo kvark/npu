@@ -273,9 +273,26 @@ Of the 18.8 ms of 8 heads, scores take 4, weights 4 and the products by
 `f32`, 768 KB a task, on the input channel of each pair. `k` and `v` in
 `bf16` halve it, and tasks of more rows of `q` share it more.
 
-1. The assistant's Whisper on the NPU of this machine, timed by parts, with
-   what stays on the CPU.
-2. Attention's stream of `k` and `v` in `bf16`, from the products that
+Whisper base's encoder of 1500 frames, timed by parts on this machine:
+
+| | CPU | NPU | NPU, `bf16` |
+|---|---|---|---|
+| whole | 739 ms | 634 ms | 510 ms |
+| GEMMs (NPU segments) | 208 ms | 96 ms | 96 ms |
+| attention | 207 ms | (CPU) | 92 ms |
+| GELU, on one thread of the CPU | 240 ms | 240 ms | 240 ms |
+| adds, norms and the rest, on the CPU | 85 ms | 85 ms | 85 ms |
+| error against the CPU | | 1.1e-4 | 5.5e-2 |
+
+GELU's `erf` in `f64` on one thread costs more than attention did. Without
+attention, `bf16` errs by 5.7e-3: the rest is the scores of `q` and `k` in
+`bf16`, which Whisper makes sharp.
+
+1. Lane-wise operations on the host's threads, and `erf` in `f32`.
+2. The transcripts of the assistant with the encoder in `bf16`: whether
+   the error of its scores changes them. If so, `q` in two parts.
+3. GELU and the biases in the GEMMs that come before them.
+4. Attention's stream of `k` and `v` in `bf16`, from the products that
    write them.
 
 ## 6. Memory shared with the GPU
