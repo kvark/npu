@@ -208,14 +208,29 @@ Done: one submission a token, not two (a slice of everything was a node on
 the CPU); the ropes of `q` and `k` in one operation, which the products
 before them hide; outputs made visible as the host reads them, not 47 MB of
 caches a run; and the next run lowered as the NPU runs. 0.3, 0.6, 0.4 and
-0.3 ms a token (measured).
+0.3 ms a token (measured). Then the ropes in the product of `q`, `k` and
+`v`, whose cores take whole heads, and streams from the host started only
+once what they depend on is done, so the next operation's commands go out
+before: attention then follows the product alone, and the operations of a
+token go from 182 to 152. 0.2 ms a token in `int8` (142.6 to 147.0 tokens/s),
+0.3 in `bf16` (89.5 to 91.7).
 
-What is left, of 181 operations a token: about 9 us between operations
+The cores' idle time, by what they wait for (measured, `int8`, before the
+ropes went in the products): 5 us before a product after a product, 2 us
+before a rope, 17 us before attention on its 3 cores, and 28 us before the
+product of `o` after attention, which takes its time on 3 cores while the
+others wait: about 45 us a layer, 1.35 ms a token.
+
+What is left, of 152 operations a token: about 9 us between operations
 that stream weights (`bench`, products of `int8` and `bf16`), with an
 operation's output gathered and sent up again, and the cores' work before
-and after their products; and attention, on 3 cores, past short caches.
-Next:
-1. A timeline of the cores and the firmware, to tell their parts.
+and after their products; and attention, on 3 cores, past short caches,
+which the other cores wait for. Its math takes no time that shows (skipped,
+measured): the new rows of `k` and `v` go to the host and back, the cache
+streams after them, and then `o` starts. The stream takes 4.4 us a token a
+row of the cache, 512 bytes of `f32` a row on a core's channel. Next:
+1. The new rows of `k` and `v` from the product's memory tile, so that the
+   rows of the cache before them stream as it runs; then caches in `bf16`.
 2. The firmware takes about 10 us an operation of 8 cores, which runs two
    operations ahead: it shows after short ones. Three ahead needs
    descriptors of the shims, of which inputs and writes take all 16.

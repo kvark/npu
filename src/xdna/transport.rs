@@ -481,23 +481,32 @@ pub(super) fn encode_all(
             let after = transport
                 .depends
                 .map_or(0, |d| (sequence + 1).saturating_sub(d));
-            cursor.wait(p, after.max((sequence + 1).saturating_sub(DEPTH)));
-            encode(p, operation, transport, sequence, host);
+            cursor.wait(p, (sequence + 1).saturating_sub(DEPTH));
+            // What it streams from the host starts once what it depends on
+            // is there, the rest before.
+            let streams = encode(p, operation, transport, sequence, host);
+            cursor.wait(p, after);
+            for (shim, channel, bd, runs) in streams {
+                p.start_dma(shim, Direction::MM2S, channel, bd, runs, false);
+            }
             cursor.encoded += 1;
         }
     }
 }
 
 /// Writes the commands and DMA tasks of an operation, `sequence` of a
-/// transaction, once the one that took its place before is done, and those
-/// that it depends on. Transfers must stay inside their buffers.
+/// transaction, once the one that took its place before is done. Returns
+/// the streams from the host to start, by shim, channel, descriptor and
+/// runs, once those that it depends on are done. Transfers must stay inside
+/// their buffers.
 fn encode(
     p: &mut Program,
     operation: &Operation,
     transport: &Transport,
     sequence: usize,
     host: Host,
-) {
+) -> Vec<(Tile, u8, u8, u8)> {
+    let mut streams = Vec::new();
     let sizes = host.buffers.map(|b| b.size() as usize);
     let address =
         |arg: u8, offset: usize| host.buffers[arg as usize].device_address() + offset as u64;
@@ -585,7 +594,7 @@ fn encode(
         for (ids, inputs, runs) in [(&ids[..once], inputs, 1), (&ids[once..], again, runs)] {
             if !inputs.is_empty() {
                 shim_chain(p, shim, ids, inputs);
-                p.start_dma(shim, Direction::MM2S, channel, ids[0], runs as u8, false);
+                streams.push((shim, channel, ids[0], runs as u8));
             }
         }
     }
@@ -742,4 +751,5 @@ fn encode(
     shim_chain(p, shim, &SHIM_WRITER_BDS, writes);
     p.start_dma(writer, Direction::MM2S, 1, first, 1, false);
     p.start_dma(shim, Direction::S2MM, 0, SHIM_WRITER_BDS[0], 1, true);
+    streams
 }
