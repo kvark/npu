@@ -117,6 +117,13 @@ fn accel_nodes(only: Option<u32>) -> Vec<(u32, PathBuf)> {
     nodes
 }
 
+/// PCI vendor, device and revision IDs of the accel nodes that a context of
+/// `desc` tries, in turn, without opening them.
+pub fn pci_ids(desc: &ContextDesc) -> Vec<[u16; 3]> {
+    let nodes = accel_nodes(desc.device_index).into_iter();
+    nodes.map(|(index, _)| pci_id(index)).collect()
+}
+
 /// Reads PCI vendor, device, and revision IDs of an accel node from sysfs.
 fn pci_id(index: u32) -> [u16; 3] {
     let dir = Path::new("/sys/class/accel")
