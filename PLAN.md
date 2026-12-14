@@ -245,10 +245,16 @@ NPU takes the products today, at 0.6 TFLOPS: about 15 s for 94 s of audio,
 where a Radeon 840M takes 1.9 s (reported) and a 780M should take about 1.
 With 16 cores and faster products, about 4 s (estimated).
 
-1. GEMMs past 2048 columns, as Whisper's down products of 5120: a
-   descriptor repeats a step 64 times at most, so they go to the CPU.
-2. Attention of many rows of `q`, unmasked, on the NPU (section 1).
-3. The assistant's Whisper on the NPU of this machine, timed by parts, with
+Done: GEMMs past 2048 columns, as Whisper's down products of 5120, in
+parts of the columns of 64 steps at most, which a descriptor repeats: the
+first takes the residual, if any, the rest add to what the one before
+wrote. Products of the parts of all tokens go in turn, so what a part adds
+to is written long before. Each part past the first streams the output
+in and out again: 7.7 MB each way for a down product of a window of
+Whisper.
+
+1. Attention of many rows of `q`, unmasked, on the NPU (section 1).
+2. The assistant's Whisper on the NPU of this machine, timed by parts, with
    what stays on the CPU.
 
 ## 6. Memory shared with the GPU

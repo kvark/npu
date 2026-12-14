@@ -684,7 +684,7 @@ impl Backend {
         let (scales, values) = data.split_at(rows * 4 * (ty.dtype == DType::Q8) as usize);
         for placement in placements {
             let first = placement.block * core::BLOCK;
-            let gemm = placement.stride.is_some();
+            let gemm = placement.steps.is_some();
             let bytes = match (ty.dtype, self.arch) {
                 (DType::BF16, arch) => {
                     let block = &values.as_chunks::<2>().0[first * columns..][..block];
@@ -718,11 +718,12 @@ impl Backend {
                 DType::Q8 => &scales[first * 4..][..core::BLOCK * 4],
                 _ => &[],
             };
-            match placement.stride {
-                Some(stride) => {
-                    for (step, chunk) in bytes.chunks(core::CHUNK_BYTES).enumerate() {
-                        write(placement.offset + step * stride, chunk);
-                        write(placement.scales + step * stride, scales);
+            match placement.steps {
+                Some(steps) => {
+                    let chunks = bytes.chunks(core::CHUNK_BYTES).skip(steps.first);
+                    for (step, chunk) in chunks.take(steps.count).enumerate() {
+                        write(placement.offset + step * steps.stride, chunk);
+                        write(placement.scales + step * steps.stride, scales);
                     }
                 }
                 None => {

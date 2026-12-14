@@ -266,6 +266,25 @@ fn chained() {
     }
 }
 
+/// GEMMs past 2048 columns, in parts of the columns that add up: plain,
+/// and with a residual.
+#[test]
+fn wide() {
+    for dtype in [DType::BF16, DType::Q8] {
+        let (tokens, columns, rows) = (40, 5120, 256);
+        let mut g = Graph::new();
+        let [x, x2] = ["x", "x2"].map(|name| g.input(name, TensorType::f32(&[tokens, columns])));
+        let r = g.input("r", TensorType::f32(&[tokens, rows]));
+        let [w, w2] =
+            ["w", "w2"].map(|name| g.parameter(name, TensorType::new(&[rows, columns], dtype)));
+        let y = g.matmul_bt(x, w);
+        let z = g.matmul_bt(x2, w2);
+        let z = g.add(r, z);
+        g.set_outputs(&[y, z]);
+        compare(g, 0, 1e-4);
+    }
+}
+
 /// Products of one input that go to host memory in four runs: their results
 /// are apart in the pool, and one of them splits between the halves of the
 /// output.
