@@ -89,6 +89,9 @@ pub struct Session {
     /// Parameters without space in the pool, which only the NPU reads, from
     /// copies of its own.
     unstored: Vec<NodeId>,
+    /// Whether other devices reach the pool, so runs leave outputs in memory.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    exported: bool,
 }
 
 /// Bytes of the pool: offset and size.
@@ -281,6 +284,7 @@ impl Session {
                     widths: Vec::new(),
                     names,
                     unstored,
+                    exported: false,
                 };
             }
         }
@@ -302,6 +306,7 @@ impl Session {
             widths: Vec::new(),
             names,
             unstored: Vec::new(),
+            exported: false,
         }
     }
 
@@ -437,6 +442,32 @@ impl Session {
         }
     }
 
+    /// The memory of the values as a DMA-BUF, for a GPU to import, or
+    /// `None` without an NPU: inputs, parameters and states at
+    /// [`Self::offset`], outputs at [`Self::output_offset`]. Runs then end
+    /// with the outputs in memory, and what the GPU wrote before a run is
+    /// what it reads.
+    #[cfg(target_os = "linux")]
+    pub fn export(&mut self) -> Option<std::os::fd::OwnedFd> {
+        let Pool::Npu(ref backend) = self.pool else {
+            return None;
+        };
+        self.exported = true;
+        Some(backend.export())
+    }
+
+    /// Byte offset of an input, parameter or state in the session's memory.
+    pub fn offset(&self, name: &str) -> usize {
+        let id = self.named(name);
+        assert!(!self.unstored.contains(&id), "'{name}' has no storage");
+        self.offsets[id as usize]
+    }
+
+    /// Byte offset of an output in the session's memory.
+    pub fn output_offset(&self, index: usize) -> usize {
+        self.offsets[self.graph.outputs()[index] as usize]
+    }
+
     pub fn output<T: Element>(&self, index: usize) -> &[T] {
         let id = self.graph.outputs()[index];
         let ty = &self.graph.node(id).ty;
@@ -517,5 +548,13 @@ impl Session {
             done[i] = true;
         }
         assert!(done.iter().all(|&d| d), "Steps wait for each other");
+        #[cfg(target_os = "linux")]
+        if let Pool::Npu(ref backend) = self.pool
+            && self.exported
+        {
+            for &id in self.graph.outputs() {
+                backend.invalidate(self.offsets[id as usize], self.graph.node(id).ty.size());
+            }
+        }
     }
 }

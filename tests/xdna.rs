@@ -406,3 +406,47 @@ fn attention_alone() {
     let positions: Vec<u32> = (0..20).chain([40, 63]).collect();
     compare_at(g, 0, 1e-6, &positions);
 }
+
+/// Values in the exported memory: written and read through a mapping of
+/// it, as a GPU would.
+#[test]
+fn exported() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let (tokens, columns, rows) = (4, 576, 1536);
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[tokens, columns]));
+    let w = g.parameter("w", TensorType::new(&[rows, columns], DType::BF16));
+    let y = g.matmul_bt(x, w);
+    g.set_outputs(&[y]);
+    let Some(mut npu) = on_npu(g.clone()) else {
+        return;
+    };
+    let mut cpu = Session::new_cpu(g);
+    let w: Vec<Bf16> = noise(rows * columns, 1)
+        .into_iter()
+        .map(Bf16::from_f32)
+        .collect();
+    let x = noise(tokens * columns, 2);
+    npu.set("w", &w);
+    cpu.set("w", &w);
+    cpu.set("x", &x);
+    cpu.run();
+
+    let memory = npu.export().unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&memory);
+    let size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) } as usize;
+    let (x_at, y_at) = (npu.offset("x"), npu.output_offset(0));
+    assert!(x_at + x.len() * 4 <= size && y_at + tokens * rows * 4 <= size);
+    let flags = libc::PROT_READ | libc::PROT_WRITE;
+    let map = unsafe { libc::mmap(std::ptr::null_mut(), size, flags, libc::MAP_SHARED, fd, 0) };
+    assert_ne!(map, libc::MAP_FAILED);
+    let base = map as *mut u8;
+    unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), base.add(x_at) as *mut f32, x.len()) };
+    npu.run();
+    let y = unsafe { std::slice::from_raw_parts(base.add(y_at) as *const f32, tokens * rows) };
+    let expected = cpu.output::<f32>(0);
+    let scale = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let worst = (y.iter().zip(expected)).fold(0f32, |m, (a, b)| m.max((a - b).abs() / scale));
+    assert!(worst <= 1e-4, "Off by {worst}");
+    unsafe { libc::munmap(map, size) };
+}
