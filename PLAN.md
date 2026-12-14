@@ -256,19 +256,26 @@ discrete GPU, a driver that refuses), the same interface copies.
 
 | System | NPU side | GPU side, in blade | State |
 |---|---|---|---|
-| Linux, AMD XDNA and Radeon | The pool as a DMA-BUF (`PRIME_HANDLE_TO_FD`); or host memory of the process, as a buffer of the user's (`amdxdna_drm_va_tbl`) | `External(Dma)`, or `HostAllocation` | Both ends are there (kernel 7.0, RADV, blade 0.9); not tried together |
+| Linux, AMD XDNA and Radeon | The pool as a DMA-BUF (`PRIME_HANDLE_TO_FD`); or host memory of the process, as a buffer of the user's (`amdxdna_drm_va_tbl`) | `External(Dma)`, or `HostAllocation` | Works: the pool as a DMA-BUF, which RADV imports (kernel 7.0, blade 0.9) |
 | Linux, Intel NPU and GPU | DMA-BUF of its `accel` driver | `External(Dma)` | Needs a backend; the driver's part to check |
 | macOS, Neural Engine and Apple GPU | Its IOSurfaces, which hold `fp16` in rows of its own | A buffer over the surface's memory | `External` is not implemented for Metal; `npu` copies `f32` in and out today |
 | Windows | None: no backend there | `Win32` handles | With a backend, shared heaps of D3D12 for the NPUs it shows as compute devices |
 
-1. On this machine, a test in Meganeura: a shader of blade writes values in
-   the exported pool, the NPU reads them, and back. If the Radeon driver
-   refuses the DMA-BUF, host memory given to both.
-2. `npu`: the export, and the places of values.
-3. Meganeura: buffers bound to them, and the copy where the import fails.
-4. blade: `External` for Metal. `npu`: the Neural Engine's surfaces
+Done: `Session::export` gives the pool as a DMA-BUF, with the offsets of
+values. On this machine, blade imported it on the Radeon 780M (RADV), a
+copy of the GPU wrote `x` in it, the NPU took `x` by a matrix of 1536 rows
+and 576 columns, and the GPU read `y` as the CPU computes it (measured,
+4e-6 apart). Runs of an exported session end with their outputs in
+memory: what the CPU or the NPU wrote reaches the GPU.
+
+1. Meganeura, not yet: buffers bound to values at their offsets, as its
+   `bind_external_buffer` binds a whole import, and the copy where the
+   import fails. Its bridge follows branch `coverage` of `npu`, not
+   `main`: they meet first.
+2. A graph of SmolLM2 across the GPU and the NPU, timed against each alone.
+3. blade: `External` for Metal. `npu`: the Neural Engine's surfaces
    exported, with their layout.
-5. Intel and Windows, as their backends come.
+4. Intel and Windows, as their backends come.
 
 For SmolLM2 a value is 1 MB, so copies are not what it saves: it lets each
 device take the operations it is best at. Whether this GPU beats the CPU at
