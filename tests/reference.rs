@@ -1,5 +1,7 @@
 //! Semantics of the IR operations, as computed by the CPU reference.
 
+mod common;
+
 use npu::{Bf16, DType, Graph, Reduce, Session, TensorType, Unary};
 
 #[test]
@@ -302,4 +304,16 @@ fn concat_slice_batches_attention() {
     assert_eq!(s.output::<f32>(2), [17.0, 23.0, 67.0, 81.0]);
     assert_eq!(s.output::<f32>(3), [3.0, 6.0, 3.0, 6.0]);
     assert_eq!(s.output::<f32>(4), [1.0, 2.0, 2.0, 4.0]);
+}
+
+/// Comparisons fail on values that are not finite, and pass on zeros.
+#[test]
+fn comparisons() {
+    let b = [0.5, -2.0, 1.0];
+    assert_eq!(common::worst(&[0.0; 3], &[0.0; 3]), (0, 0.0));
+    assert_eq!(common::worst(&b, &b), (0, 0.0));
+    assert_eq!(common::worst(&[0.5, -2.0, 0.0], &b), (2, 0.5));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(common::worst(&[0.5, bad, 1.0], &b), (1, f32::INFINITY));
+    }
 }

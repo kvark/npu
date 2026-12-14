@@ -4,6 +4,8 @@
 
 #![cfg(target_os = "android")]
 
+mod common;
+
 use npu::{Bf16, DType, Graph, Session, TensorType};
 
 /// Pseudo-random numbers in [-1, 1).
@@ -85,13 +87,7 @@ fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
         cpu.run();
         for index in 0..cpu.graph().outputs().len() {
             let (a, b) = (dsp.output::<f32>(index), cpu.output::<f32>(index));
-            let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let errors = a.iter().zip(b).map(|(a, b)| (a - b).abs() / scale);
-            let (at, worst) =
-                errors.enumerate().fold(
-                    (0, 0.0),
-                    |m, (i, e)| if e.is_nan() || e > m.1 { (i, e) } else { m },
-                );
+            let (at, worst) = common::worst(a, b);
             assert!(
                 worst <= tolerance,
                 "Output {index} at position {position} is off by {worst} at {at}: {} instead of {}",

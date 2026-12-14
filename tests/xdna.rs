@@ -3,6 +3,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use npu::{Bf16, DType, Graph, Session, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
@@ -97,11 +99,7 @@ fn compare_at(g: Graph, cpu_nodes: usize, tolerance: f32, positions: &[u32]) {
         cpu.run();
         for index in 0..cpu.graph().outputs().len() {
             let (a, b) = (npu.output::<f32>(index), cpu.output::<f32>(index));
-            let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let errors = a.iter().zip(b).map(|(a, b)| (a - b).abs() / scale);
-            let (at, worst) = errors
-                .enumerate()
-                .fold((0, 0.0), |m, (i, e)| if e > m.1 { (i, e) } else { m });
+            let (at, worst) = common::worst(a, b);
             assert!(
                 worst <= tolerance,
                 "Output {index} at position {position} is off by {worst} at {at}: {} instead of {}",
@@ -444,9 +442,7 @@ fn exported() {
     unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), base.add(x_at) as *mut f32, x.len()) };
     npu.run();
     let y = unsafe { std::slice::from_raw_parts(base.add(y_at) as *const f32, tokens * rows) };
-    let expected = cpu.output::<f32>(0);
-    let scale = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
-    let worst = (y.iter().zip(expected)).fold(0f32, |m, (a, b)| m.max((a - b).abs() / scale));
+    let (_, worst) = common::worst(y, cpu.output::<f32>(0));
     assert!(worst <= 1e-4, "Off by {worst}");
     unsafe { libc::munmap(map, size) };
 }
