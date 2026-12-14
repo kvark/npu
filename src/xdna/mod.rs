@@ -96,6 +96,9 @@ pub(crate) struct Backend {
     image: Buffer,
     pool: Buffer,
     weights: Buffer,
+    /// Bytes of the weights the host wrote since the NPU last ran, from the
+    /// first to the end of the last, which it then sees at once.
+    changed: Cell<(usize, usize)>,
     /// Where receipts go in the pool.
     receipt: usize,
     lowerer: Lowerer,
@@ -283,16 +286,26 @@ fn int8_tiles(values: &[u8], first: usize, columns: usize, block: &mut [u8]) {
     }
 }
 
-/// Where value `i` of the weights of a block of rows goes in a tile, in
-/// the order the cores take them: its row and column. Tiles take 8 columns
-/// by 4 rows on AIE2, a column at a time, and 2 columns by 16 rows on
-/// AIE2P, a row at a time, 4 tiles for each 8 columns either way.
-fn tile_position(arch: Arch, i: usize) -> (usize, usize) {
-    let (group, tile, lane) = (i / 128, i / 32 % 4, i % 32);
-    match arch {
-        Arch::Aie2 => (4 * tile + lane % 4, 8 * group + lane / 4),
-        Arch::Aie2p => (lane / 2, 8 * group + 2 * tile + lane % 2),
+/// A block of rows of the weights, `columns` long, in the order the cores
+/// take them: tiles of 8 columns by 4 rows on AIE2, a column at a time, and
+/// of 2 columns by 16 rows on AIE2P, a row at a time, 4 tiles for each 8
+/// columns either way.
+fn tiles<T: Copy>(arch: Arch, block: &[T], columns: usize) -> Vec<T> {
+    let mut tiled = Vec::with_capacity(block.len());
+    for group in (0..columns).step_by(8) {
+        for tile in 0..4 {
+            let value = |row: usize, column: usize| block[row * columns + column];
+            match arch {
+                Arch::Aie2 => (group..group + 8)
+                    .for_each(|c| tiled.extend((4 * tile..4 * tile + 4).map(|r| value(r, c)))),
+                Arch::Aie2p => (0..core::BLOCK).for_each(|r| {
+                    let first = group + 2 * tile;
+                    tiled.extend((first..first + 2).map(|c| value(r, c)))
+                }),
+            }
+        }
     }
+    tiled
 }
 
 /// The NPU that sessions run on.
@@ -562,6 +575,7 @@ impl Backend {
             image,
             pool,
             weights,
+            changed: Cell::new((usize::MAX, 0)),
             receipt,
             lowerer,
             segments,
@@ -609,10 +623,11 @@ impl Backend {
         self.lowerer.refusal(graph, id)
     }
 
-    /// Updates the NPU's copies of a parameter: blocks of 16 rows, in tiles,
-    /// see [`tile_position`]. `int8` ones go as nibbles on AIE2, see
-    /// `core::products`, and as bytes on AIE2P, see `core2p::products_int8`,
-    /// with their scales.
+    /// Updates the NPU's copies of a parameter: blocks of 16 rows, in
+    /// [`tiles`]. `int8` ones go as nibbles on AIE2, see `core::products`,
+    /// and as bytes on AIE2P, see `core2p::products_int8`, with their
+    /// scales. Those of GEMMs go a chunk a step, with the scales of `int8`
+    /// rows in every step: on AIE2, `int8` ones in `bf16`.
     pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
         let Some(placements) = self.lowerer.placements.get(&id) else {
             return;
@@ -620,112 +635,66 @@ impl Backend {
         let ty = &graph.node(id).ty;
         let (rows, columns) = (ty.shape[0], ty.shape[1]);
         let block = core::BLOCK * columns;
-        let target = |offset: usize, bytes: usize| {
-            assert!(
-                offset + bytes <= self.weights.size() as usize,
-                "Past the weights"
-            );
-            unsafe { std::slice::from_raw_parts_mut(self.weights.data().add(offset), bytes) }
+        // The NPU sees them once it runs next, see `start`.
+        let write = |offset: usize, bytes: &[u8]| {
+            if bytes.is_empty() {
+                return;
+            }
+            let end = offset + bytes.len();
+            assert!(end <= self.weights.size() as usize, "Past the weights");
+            let target = unsafe { self.weights.data().add(offset) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len()) };
+            let (first, last) = self.changed.get();
+            self.changed.set((first.min(offset), last.max(end)));
         };
-        let sync = |offset: usize, bytes: usize| {
-            let piece = self.weights.at(offset as u64);
-            (self.context)
-                .sync_buffer(piece, bytes as u64, SyncDirection::ToDevice)
-                .unwrap();
-        };
+        let (scales, values) = data.split_at(rows * 4 * (ty.dtype == DType::Q8) as usize);
         for placement in placements {
             let first = placement.block * core::BLOCK;
-            if let Some(stride) = placement.stride {
-                // Tiles as below, a chunk a step, and the scales of `int8`
-                // rows in every step: on AIE2, `int8` ones in `bf16`.
-                if (self.arch, ty.dtype) == (Arch::Aie2p, DType::Q8) {
+            let gemm = placement.stride.is_some();
+            let bytes = match (ty.dtype, self.arch) {
+                (DType::BF16, arch) => {
+                    let block = &values.as_chunks::<2>().0[first * columns..][..block];
+                    tiles(arch, block, columns).into_flattened()
+                }
+                (_, Arch::Aie2p) => {
                     let mut bytes = vec![0; block];
-                    int8_tiles(&data[rows * 4..], first, columns, &mut bytes);
-                    let scales = &data[first * 4..][..core::BLOCK * 4];
+                    int8_tiles(values, first, columns, &mut bytes);
+                    bytes
+                }
+                (_, Arch::Aie2) if gemm => {
+                    let tiled = tiles(Arch::Aie2, &values[first * columns..][..block], columns);
+                    let bf16 = |&v: &u8| Bf16::from_f32(v as i8 as f32).0.to_le_bytes();
+                    tiled.iter().flat_map(bf16).collect()
+                }
+                // Tiles of nibbles of `int8 + 128`: of 32 values, the low
+                // ones, then the high ones.
+                (_, Arch::Aie2) => {
+                    let tiled = tiles(Arch::Aie2, &values[first * columns..][..block], columns);
+                    let lanes = tiled.as_chunks::<32>().0.iter();
+                    (lanes.flat_map(|lanes| {
+                        let pairs = lanes.as_chunks::<2>().0;
+                        let nibbles = |s: u32| pairs.iter().map(move |p| p.map(|v| (v ^ 128) >> s));
+                        (nibbles(0).map(|[a, b]| a & 15 | b << 4))
+                            .chain(nibbles(4).map(|[a, b]| a | b << 4))
+                    }))
+                    .collect()
+                }
+            };
+            let scales: &[u8] = match ty.dtype {
+                DType::Q8 => &scales[first * 4..][..core::BLOCK * 4],
+                _ => &[],
+            };
+            match placement.stride {
+                Some(stride) => {
                     for (step, chunk) in bytes.chunks(core::CHUNK_BYTES).enumerate() {
-                        let at = placement.offset + step * stride;
-                        target(at, chunk.len()).copy_from_slice(chunk);
-                        sync(at, chunk.len());
-                        let at = placement.scales + step * stride;
-                        target(at, scales.len()).copy_from_slice(scales);
-                        sync(at, scales.len());
-                    }
-                    continue;
-                }
-                let source = |row: usize, column: usize| match ty.dtype {
-                    DType::BF16 => {
-                        let at = 2 * ((first + row) * columns + column);
-                        [data[at], data[at + 1]]
-                    }
-                    _ => {
-                        let at = rows * 4 + (first + row) * columns + column;
-                        Bf16::from_f32(data[at] as i8 as f32).0.to_le_bytes()
-                    }
-                };
-                let tiles: Vec<[u8; 2]> = (0..block)
-                    .map(|i| {
-                        let (row, column) = tile_position(self.arch, i);
-                        source(row, column)
-                    })
-                    .collect();
-                let chunks = tiles.as_flattened().chunks(core::CHUNK_BYTES);
-                let scales = &data[first * 4..][..core::BLOCK * 4];
-                for (step, chunk) in chunks.enumerate() {
-                    let at = placement.offset + step * stride;
-                    target(at, chunk.len()).copy_from_slice(chunk);
-                    sync(at, chunk.len());
-                    if ty.dtype == DType::Q8 {
-                        let at = placement.scales + step * stride;
-                        target(at, scales.len()).copy_from_slice(scales);
-                        sync(at, scales.len());
+                        write(placement.offset + step * stride, chunk);
+                        write(placement.scales + step * stride, scales);
                     }
                 }
-                continue;
-            }
-            match ty.dtype {
-                DType::BF16 => {
-                    let source = |row: usize, column: usize| {
-                        let at = 2 * ((first + row) * columns + column);
-                        [data[at], data[at + 1]]
-                    };
-                    let weights = target(placement.offset, block * 2);
-                    for (i, value) in weights.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                        let (row, column) = tile_position(self.arch, i);
-                        *value = source(row, column);
-                    }
-                    sync(placement.offset, block * 2);
+                None => {
+                    write(placement.offset, &bytes);
+                    write(placement.scales, scales);
                 }
-                DType::Q8 if self.arch == Arch::Aie2p => {
-                    let (scales, values) = data.split_at(rows * 4);
-                    int8_tiles(values, first, columns, target(placement.offset, block));
-                    sync(placement.offset, block);
-                    let scales = &scales[first * 4..][..core::BLOCK * 4];
-                    target(placement.scales, scales.len()).copy_from_slice(scales);
-                    sync(placement.scales, scales.len());
-                }
-                DType::Q8 => {
-                    let (scales, values) = data.split_at(rows * 4);
-                    let stored = |row: usize, column: usize| {
-                        (values[(first + row) * columns + column] as i8 as i32 + 128) as u8
-                    };
-                    let weights = target(placement.offset, block);
-                    // Tiles as for `bf16`, of nibbles: the low ones, then the
-                    // high ones.
-                    for (t, bytes) in weights.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-                        bytes.fill(0);
-                        for k in 0..64 {
-                            let (high, lane) = (k / 32, k % 32);
-                            let (row, column) = tile_position(self.arch, 32 * t + lane);
-                            let nibble = stored(row, column) >> (4 * high) & 15;
-                            bytes[k / 2] |= nibble << (4 * (k % 2));
-                        }
-                    }
-                    sync(placement.offset, block);
-                    let scales = &scales[first * 4..][..core::BLOCK * 4];
-                    target(placement.scales, scales.len()).copy_from_slice(scales);
-                    sync(placement.scales, scales.len());
-                }
-                _ => unreachable!(),
             }
         }
     }
@@ -736,6 +705,13 @@ impl Backend {
     }
 
     fn start(&mut self, instructions: Buffer, words: u32) -> SyncPoint {
+        let (first, end) = self.changed.replace((usize::MAX, 0));
+        if first < end {
+            let piece = self.weights.at(first as u64);
+            (self.context)
+                .sync_buffer(piece, (end - first) as u64, SyncDirection::ToDevice)
+                .unwrap();
+        }
         self.encoder.start();
         let arguments = [self.pool, self.weights];
         (self.encoder).transaction(instructions, words, &arguments);
