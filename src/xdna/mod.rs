@@ -272,6 +272,17 @@ fn arch(context: &Context) -> Option<Arch> {
     }
 }
 
+/// A block of `int8` rows from row `first` of `values`, as AIE2P takes
+/// them, see `core2p::products_int8`: signed bytes, for each 8 columns two
+/// matrices of 8 columns by 8 rows, a row of 8 columns at a time.
+fn int8_tiles(values: &[u8], first: usize, columns: usize, block: &mut [u8]) {
+    for (i, value) in block.iter_mut().enumerate() {
+        let row = 8 * (i / 64 % 2) + i % 8;
+        let column = 8 * (i / 128) + i % 64 / 8;
+        *value = values[(first + row) * columns + column];
+    }
+}
+
 /// Where value `i` of the weights of a block of rows goes in a tile, in
 /// the order the cores take them: its row and column. Tiles take 8 columns
 /// by 4 rows on AIE2, a column at a time, and 2 columns by 16 rows on
@@ -593,9 +604,10 @@ impl Backend {
         self.lowerer.refusal(graph, id)
     }
 
-    /// Updates the NPU's copies of a parameter: blocks of 16 rows, in tiles
-    /// of 8 columns by 4 rows. `int8` ones go as nibbles, see
-    /// `core::products`, with their scales.
+    /// Updates the NPU's copies of a parameter: blocks of 16 rows, in tiles,
+    /// see [`tile_position`]. `int8` ones go as nibbles on AIE2, see
+    /// `core::products`, and as bytes on AIE2P, see `core2p::products_int8`,
+    /// with their scales.
     pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
         let Some(placements) = self.lowerer.placements.get(&id) else {
             return;
@@ -619,8 +631,22 @@ impl Backend {
         for placement in placements {
             let first = placement.block * core::BLOCK;
             if let Some(stride) = placement.stride {
-                // Tiles in `bf16` as below, a chunk a step, and the scales of
-                // `int8` rows in every step.
+                // Tiles as below, a chunk a step, and the scales of `int8`
+                // rows in every step: on AIE2, `int8` ones in `bf16`.
+                if (self.arch, ty.dtype) == (Arch::Aie2p, DType::Q8) {
+                    let mut bytes = vec![0; block];
+                    int8_tiles(&data[rows * 4..], first, columns, &mut bytes);
+                    let scales = &data[first * 4..][..core::BLOCK * 4];
+                    for (step, chunk) in bytes.chunks(core::CHUNK_BYTES).enumerate() {
+                        let at = placement.offset + step * stride;
+                        target(at, chunk.len()).copy_from_slice(chunk);
+                        sync(at, chunk.len());
+                        let at = placement.scales + step * stride;
+                        target(at, scales.len()).copy_from_slice(scales);
+                        sync(at, scales.len());
+                    }
+                    continue;
+                }
                 let source = |row: usize, column: usize| match ty.dtype {
                     DType::BF16 => {
                         let at = 2 * ((first + row) * columns + column);
@@ -663,6 +689,14 @@ impl Backend {
                         *value = source(row, column);
                     }
                     sync(placement.offset, block * 2);
+                }
+                DType::Q8 if self.arch == Arch::Aie2p => {
+                    let (scales, values) = data.split_at(rows * 4);
+                    int8_tiles(values, first, columns, target(placement.offset, block));
+                    sync(placement.offset, block);
+                    let scales = &scales[first * 4..][..core::BLOCK * 4];
+                    target(placement.scales, scales.len()).copy_from_slice(scales);
+                    sync(placement.scales, scales.len());
                 }
                 DType::Q8 => {
                     let (scales, values) = data.split_at(rows * 4);

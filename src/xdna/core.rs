@@ -65,11 +65,47 @@ const _: () = assert!(MAX_TOKENS * 4 <= (memory::X - memory::SUMS) as usize);
 /// Bytes of the ring of input buffers.
 pub(super) const RING: u32 = memory::W.len() as u32 * CHUNK_BYTES as u32;
 const _: () = assert!(RING.is_power_of_two() && memory::W[0].is_multiple_of(RING));
-/// Most tokens of a GEMM, by their parts.
-pub const GEMM_TOKENS: usize = (memory::SCALES - memory::PARTS) as usize / (4 * CHUNK);
-/// Most tokens of a core in a GEMM with its partner: the halves of a step
-/// of `x` in `f32` fit the ring together, for both to take theirs at once.
-pub const PAIRED_TOKENS: usize = RING as usize / 2 / (4 * CHUNK);
+/// How a GEMM goes: columns a step, and its products of a token and block
+/// until the last step, by the bytes of their sums. On AIE2P, `int8` rows
+/// take steps of 64 columns, a chunk of bytes each, and their products by
+/// slice of `x`, see `core2p::gemm_products_int8`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GemmShape {
+    pub step: usize,
+    pub spread: usize,
+}
+
+impl GemmShape {
+    /// Steps of [`CHUNK`] columns, and products of their sums.
+    const PLAIN: Self = Self {
+        step: CHUNK,
+        spread: 1,
+    };
+
+    pub fn new(arch: Arch, int8: bool) -> Self {
+        match (arch, int8) {
+            (Arch::Aie2p, true) => Self {
+                step: 2 * CHUNK,
+                spread: 4,
+            },
+            _ => Self::PLAIN,
+        }
+    }
+
+    /// Most tokens, by their parts of a step: 4 bytes a column.
+    pub const fn tokens(self) -> usize {
+        (memory::SCALES - memory::PARTS) as usize / (4 * self.step)
+    }
+
+    /// Most tokens of a core with its partner: the halves of a step of `x`
+    /// in `f32` fit the ring together, for both to take theirs at once.
+    pub const fn paired_tokens(self) -> usize {
+        RING as usize / 2 / (4 * self.step)
+    }
+}
+/// Most tokens of a core of AIE2 in a GEMM with its partner, and so with a
+/// norm.
+const PAIRED_TOKENS: usize = GemmShape::PLAIN.paired_tokens();
 // The squares of each token of a GEMM with a norm, 16 lanes each.
 const _: () = assert!(PAIRED_TOKENS * 64 <= (memory::W[0] - memory::TILES) as usize);
 /// Tokens of a GEMM go this many at a time, the last maybe in part.
@@ -126,8 +162,8 @@ pub mod command {
     ///
     /// The input streams in that order, the weights last, by blocks of 4
     /// tiles of 8 columns by 4 rows, row by row, for every 8 columns. `int8`
-    /// ones come as nibbles, a chunk of their scales before every
-    /// [`SCALED_BLOCKS`](super::SCALED_BLOCKS) blocks.
+    /// ones come as nibbles on AIE2 and bytes on AIE2P, a chunk of their
+    /// scales before every [`SCALED_BLOCKS`](super::SCALED_BLOCKS) blocks.
     pub const MATRIX: u32 = 1;
     /// `y = f(b)` or `f(a, b)` for a routine: its address, the address of
     /// `a`, vectors of 16 lanes, the address of `b`.
@@ -150,14 +186,15 @@ pub mod command {
     /// The core's [`timing`](super::timing) as output.
     pub const TIMES: u32 = 8;
     /// Products of tokens of `x`, a multiple of 8, with blocks of 16 rows
-    /// of `W` in `bf16`, in units through a routine as for [`MATRIX`].
-    /// Words: steps of [`CHUNK`](super::CHUNK) columns, tokens / 4, chunks
-    /// of `x` a step, blocks, bytes from a token of the output to the next,
-    /// blocks per unit, units, the routine, chunks of scales a step for
-    /// `int8` rows or 0, chunks of the residual, which is then `A`, the
-    /// address of the output, the settings of an RMS norm of `x` or zeros,
-    /// as for `RMS_NORM` (on AIE2 alone), and for programs that round `x`
-    /// to `bf16`, [`gemm`](super::gemm) flags. See
+    /// of `W` in `bf16`, or bytes for `int8` ones on AIE2P, in units through
+    /// a routine as for [`MATRIX`]. Words: steps of columns, as
+    /// [`GemmShape`](super::GemmShape) says, tokens / 4, chunks of `x` a
+    /// step, blocks, bytes from a token of the output to the next, blocks
+    /// per unit, units, the routine, chunks of scales a step for `int8` rows
+    /// or 0, chunks of the residual, which is then `A`, the address of the
+    /// output, the settings of an RMS norm of `x` or zeros, as for
+    /// `RMS_NORM` (on AIE2 alone), and for programs that round `x` to
+    /// `bf16`, [`gemm`](super::gemm) flags. See
     /// [`gemm_output`](super::gemm_output).
     ///
     /// The weights of the norm stream first, then the residual, into the
@@ -473,9 +510,15 @@ pub fn output_address(columns: usize, tokens: usize) -> Option<u32> {
 /// streamed in whole chunks, it goes past the products, the rows of tokens
 /// after each other. Without, each unit's goes over its last block, so the
 /// units of a token are the tokens of its blocks apart.
-pub fn gemm_output(tokens: usize, units: usize, blocks: usize, residual: bool) -> Option<u32> {
+pub fn gemm_output(
+    shape: GemmShape,
+    tokens: usize,
+    units: usize,
+    blocks: usize,
+    residual: bool,
+) -> Option<u32> {
     let block = tokens * BLOCK * 4;
-    let products = memory::ACCS as usize + units * blocks * block;
+    let products = memory::ACCS as usize + units * blocks * block * shape.spread;
     let (out, end) = match residual {
         true => (
             products,
@@ -483,7 +526,7 @@ pub fn gemm_output(tokens: usize, units: usize, blocks: usize, residual: bool) -
         ),
         false => (memory::ACCS as usize + (blocks - 1) * block, products),
     };
-    let fits = tokens <= GEMM_TOKENS && end <= memory::PARTS as usize;
+    let fits = tokens <= shape.tokens() && end <= memory::PARTS as usize;
     // Scales of `int8` rows take a chunk at most.
     (fits && units * blocks <= SCALED_BLOCKS).then_some(out as u32)
 }

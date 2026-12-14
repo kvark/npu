@@ -13,7 +13,7 @@
 
 use super::{
     core::{
-        CHUNK_BYTES, Core, INT8_OFFSET, PACKETS, PAST_THE_END, RING, ROUTINES, Routine,
+        CHUNK_BYTES, Core, GemmShape, PACKETS, PAST_THE_END, RING, ROUTINES, Routine,
         SCALED_BLOCKS, attention, command, local, lock, memory, timing,
     },
     math2p::{self, Env, POINTER, high, low, quarter, value},
@@ -35,6 +35,44 @@ mod modes {
     pub const ZIP_16_LOW: i32 = 18;
     /// 16-bit lanes of `a` and `b` in turn, from the last 16 of each.
     pub const ZIP_16_HIGH: i32 = 19;
+    /// Even bytes of `a`, then of `b`.
+    pub const EVEN_8: i32 = 0;
+    /// 64-bit lanes of `a` and `b` in turn, from the first 4 of each.
+    pub const ZIP_64_LOW: i32 = 14;
+    /// 64-bit lanes of `a` and `b` in turn, from the last 4 of each.
+    pub const ZIP_64_HIGH: i32 = 15;
+}
+
+/// What products of `int8` weights keep in [`memory::TILES`], see
+/// [`slice_row`]: zeros in place of the slices of a second token; the
+/// magic numbers of the products of two tokens, see [`magic_pair`]; those
+/// of the slices of a token, each in all lanes, 64 bytes apart; and the
+/// products of a block. GEMMs keep the magic numbers of each two tokens of
+/// a step in [`memory::X`].
+mod slices {
+    use super::memory::{TILES, X};
+    pub const ZEROS: u32 = TILES;
+    pub const MAGIC: u32 = TILES + 256;
+    pub const EACH: u32 = TILES + 512;
+    pub const SUMS: u32 = TILES + 768;
+    const _: () = assert!(SUMS + 512 <= super::memory::W[0]);
+    pub const MAGICS: u32 = X;
+    const _: () = assert!(MAGICS + 256 * 16 <= TILES);
+    /// Slices of each token, a row of the products each.
+    pub const COUNT: i32 = 4;
+}
+
+/// Routines of products of `int8` weights, shared by `MATRIX` and `GEMM`.
+#[derive(Clone, Copy)]
+struct Int8 {
+    /// See [`slice_row`].
+    slice: Label,
+    /// See [`magic_pair`].
+    magic: Label,
+    /// See [`int8_chunk`].
+    chunk: Label,
+    /// See [`sum_slices`].
+    sum: Label,
 }
 
 struct Coder {
@@ -46,6 +84,7 @@ struct Coder {
     exp: Label,
     /// `D = 1 / D`, see [`math2p::reciprocal`].
     reciprocal: Label,
+    int8: Int8,
     parts: i32,
     partner: Option<u32>,
 }
@@ -84,8 +123,6 @@ const CONSTANTS: Reg = P(6);
 /// loads to reach all its words.
 const COMMAND_POINTER: Reg = P(7);
 const COMMAND_OFFSET: i32 = 32;
-/// Takes vector loads from the constants to the entry of nibbles.
-const NIBBLES_INDEX: Reg = Dj(0);
 /// Take the constant pointer to the timing words and back, see [`marks`].
 const TO_TIMES: Reg = M(6);
 const FROM_TIMES: Reg = M(7);
@@ -216,6 +253,12 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     let routines = [(); ROUTINES].map(|_| assembler.label());
     let normalize_rows = assembler.label();
     let (exp, reciprocal) = (assembler.label(), assembler.label());
+    let int8 = Int8 {
+        slice: assembler.label(),
+        magic: assembler.label(),
+        chunk: assembler.label(),
+        sum: assembler.label(),
+    };
     let counted = (desc.timing && partner.is_none()).then(|| Marks {
         open: assembler.label(),
         acquire: assembler.label(),
@@ -227,6 +270,7 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
         normalize: normalize_rows,
         exp,
         reciprocal,
+        int8,
         parts: if desc.bf16_activations { 1 } else { 2 },
         partner,
     };
@@ -249,7 +293,6 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     a.emit(mov(COMMAND_POINTER, R(6)));
     a.emit(movxm(NEXT, local(memory::W[0])));
     a.emit(movxm(CONSTANTS, local(memory::CONSTANTS) + POINTER));
-    a.emit(mova(NIBBLES_INDEX, math2p::NIBBLES - POINTER as i32));
     a.emit(movxm(TO_TIMES, TIMES_SHIFT as u32));
     a.emit(movxm(FROM_TIMES, -TIMES_SHIFT as u32));
     a.emit(mova(GROUP, 32));
@@ -349,6 +392,18 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     a.emit(ret());
     a.bind(reciprocal);
     math2p::reciprocal(&mut a, ENV, D, D, [T, U]);
+    a.emit(ret());
+    a.bind(int8.slice);
+    slice_row(&mut a);
+    a.emit(ret());
+    a.bind(int8.magic);
+    magic_pair(&mut a);
+    a.emit(ret());
+    a.bind(int8.chunk);
+    int8_chunk(&mut a);
+    a.emit(ret());
+    a.bind(int8.sum);
+    sum_slices(&mut a);
     a.emit(ret());
 
     if let Some(routines) = a.marks {
@@ -627,10 +682,9 @@ fn normalize(a: &mut Coder) {
 /// `(x0[c], x1[c + 1])` and `(x0[c + 1], x1[c])`: those of high parts in
 /// place of the first token, of low parts in place of the second. One token
 /// takes the place of both, its high parts first and its low parts second,
-/// in its own place. [`memory::SUMS`] gets `INT8_OFFSET` times the sum of
-/// the parts of each token.
-fn split(a: &mut Coder, row: Reg) {
-    let (first, second, lows, sums) = (P(1), P(2), P(3), P(0));
+/// in its own place.
+fn split_bf16_parts(a: &mut Coder, row: Reg) {
+    let (first, second, lows) = (P(1), P(2), P(3));
     let (tokens, vectors, scalar, flip, zip) = (R(9), R(8), R(7), R(10), R(11));
     a.emit(movxm(scalar, local(memory::IN[0])));
     a.emit(mov(first, scalar));
@@ -645,8 +699,6 @@ fn split(a: &mut Coder, row: Reg) {
     a.bind(single);
     a.emit(mova(flip, modes::FLIP_16));
     a.emit(mova(zip, modes::ZIP_16_LOW));
-    let sum = Dm(1);
-    a.emit(vmul(sum, ZEROS, ZEROS, MODE));
     param(a, vectors, 2);
     repeat(a, vectors, |a| {
         // 16 values of each token, the first's in the low halves.
@@ -657,8 +709,6 @@ fn split(a: &mut Coder, row: Reg) {
         a.emit(vconv_bf16_x(highs, value(Dm(0))));
         a.emit(vmsc(t, Dm(0), highs, ONES, MODE));
         a.emit(vconv_bf16_x(lows_x, value(t)));
-        a.emit(vmac(sum, sum, highs, ONES, MODE));
-        a.emit(vmac(sum, sum, lows_x, ONES, MODE));
         let pairs_of = |a: &mut Coder, i: usize, parts: Reg, ptr: Reg| {
             let (flipped, other, pairs) = [(X(2), X(3), X(4)), (X(5), X(6), X(7))][i];
             a.emit(vshuffle(flipped, parts, parts, flip));
@@ -677,16 +727,222 @@ fn split(a: &mut Coder, row: Reg) {
         pairs_of(a, 1, lows_x, lows);
         a.bind(next);
     });
-    a.emit(movxm(sums, local(memory::SUMS)));
-    math2p::broadcast(a, X(5), INT8_OFFSET);
-    for k in 0..2 {
-        let total = Dm(2);
-        math2p::sum_quarter(a, ENV, total, sum, k as u8, Dm(3), scalar);
-        math2p::parts(a, ENV, total, XS, Dm(3));
-        math2p::scale(a, ENV, Dm(4), XS, X(5));
-        a.emit(vmov_x(X(6), quarter(Dm(4), 0)));
-        math2p::first_lane(a, ENV, scalar, X(6));
-        a.emit(st(scalar, sums, 4 * k));
+}
+
+/// Slices of the rows of the tokens at `IN[0]`, a row `row` bytes, in
+/// place, see [`slice_row`], with their magic numbers at [`slices::MAGIC`].
+/// One token takes its own for the second's.
+fn split_int8(a: &mut Coder, row: Reg) {
+    let (blocks, base, tokens) = (R(10), R(14), R(13));
+    let (x, out) = (P(2), P(1));
+    let [e, e0, e1] = [R(5), R(30), R(31)];
+    a.emit(movxm(base, local(memory::IN[0])));
+    // 64 columns a block, of 16 a vector.
+    param(a, blocks, 2);
+    a.emit(mova(tokens, -2));
+    a.emit(lshl(blocks, blocks, tokens));
+    let slice = a.int8.slice;
+    a.emit(mov(x, base));
+    a.emit(mov(out, base));
+    a.emit(call_label(slice));
+    a.emit(mov(e0, e));
+    a.emit(mov(e1, e));
+    let single = a.label();
+    param(a, tokens, 3);
+    a.emit(add_imm(tokens, tokens, -1));
+    a.emit(jz(tokens, single));
+    a.emit(add(base, base, row));
+    a.emit(mov(x, base));
+    a.emit(mov(out, base));
+    a.emit(call_label(slice));
+    a.emit(mov(e1, e));
+    a.bind(single);
+    a.emit(movxm(P(4), local(slices::MAGIC)));
+    let magic = a.int8.magic;
+    a.emit(call_label(magic));
+}
+
+/// Slices of a row of a token in `f32` at `P(2)`, of `R(10)` times 64
+/// columns, into `P(1)`, which may be the same: both move past them. With
+/// the greatest `|x|` below `2^(e - 126)`, `e` into `R(5)`, the token takes
+/// `k = 131 - e`, for `x 2^k` below 32, and [`slices::COUNT`] slices of
+/// signed bytes `s`, each the rest of `x 2^k` rounded to `2^(-7 s)`: what
+/// adding the magic number `1.5 2^(23 - 7 s - k)` leaves in the low byte
+/// of its word. For each 8 columns a slice takes 8 bytes, a row of a matrix
+/// of the token's slices, 32 bytes for the 32 of the columns in `f32`.
+///
+/// Takes `R(5)`, `R(7)`, `R(9)`, `R(11)`, `R(12)`, `R(16)` to `R(18)`,
+/// `R(26)`, `P(5)`, `X(0)` to `X(9)`, and all accumulators.
+fn slice_row(a: &mut Coder) {
+    let (blocks, count, shift, base) = (R(10), R(7), R(12), R(9));
+    let (bits, mask, e) = (R(17), R(18), R(5));
+    let (x, out, each) = (P(2), P(1), P(5));
+    let (even, zip_low, zip_high) = (ZERO, R(11), R(26));
+    const _: () = assert!(modes::EVEN_8 == 0);
+    a.emit(mov(base, x));
+    // The bits of the greatest `|x|`: the lesser of the word and that with
+    // its sign flipped, unsigned, is that of `|x|`.
+    let (greatest, sign) = (X(8), X(7));
+    math2p::load_x(a, ENV, sign, math2p::SIGN);
+    a.emit(vbcst16(greatest, ZERO));
+    a.emit(mov(count, blocks));
+    repeat(a, count, |a| {
+        for i in 0..4 {
+            a.emit(vlda_x(X(i), x, 64 * i as i32));
+        }
+        a.emit(padda(x, 256));
+        for i in 0..4 {
+            let flipped = X(4 + i % 2);
+            a.emit(vsub32(flipped, X(i), sign));
+            a.emit(vmin(X(i), X(i), flipped, false));
+            a.emit(vmax(greatest, greatest, X(i), false));
+        }
+    });
+    a.emit(mova(shift, 32));
+    for _ in 0..4 {
+        a.emit(vshift(X(9), greatest, greatest, shift));
+        a.emit(vmax(greatest, greatest, X(9), false));
+        a.emit(lshl(shift, shift, MINUS_ONE));
+    }
+    math2p::first_lane(a, ENV, e, greatest);
+    // Its exponent, or that of 1 for none.
+    a.emit(lshl(e, e, ONE));
+    a.emit(mova(shift, -24));
+    a.emit(lshl(e, e, shift));
+    let some = a.label();
+    a.emit(jnz(e, some));
+    a.emit(mova(e, 127));
+    a.bind(some);
+    // The magic numbers: exponents 150 - 7 s - k.
+    a.emit(movxm(each, local(slices::EACH)));
+    a.emit(movxm(mask, 0x40_0000));
+    a.emit(mova(shift, 23));
+    for s in 0..slices::COUNT {
+        a.emit(add_imm(bits, e, 19 - 7 * s));
+        a.emit(lshl(bits, bits, shift));
+        a.emit(or(bits, bits, mask));
+        a.emit(vbcst32(X(0), bits));
+        a.emit(vst_x(X(0), each, 64 * s));
+    }
+    // The slices, 64 columns at a time: the low bytes of each slice, by
+    // their even bytes, each taking another sum to overlap the next.
+    a.emit(mova(zip_low, modes::ZIP_64_LOW));
+    a.emit(mova(zip_high, modes::ZIP_64_HIGH));
+    a.emit(mov(x, base));
+    a.emit(mov(count, blocks));
+    repeat(a, count, |a| {
+        let (rest, rounded, magic) = (A, D, T);
+        for q in 0..4 {
+            a.emit(vlda_x(quarter(rest, q), x, 64 * q as i32));
+        }
+        a.emit(padda(x, 256));
+        let lows = [X(6), X(7), X(8), X(9)];
+        for s in 0..slices::COUNT {
+            let sum = [B, U][s as usize % 2];
+            for q in 0..4 {
+                a.emit(vlda_x(quarter(magic, q), each, 64 * s));
+            }
+            a.emit(vadd(sum, rest, magic, MODE));
+            a.emit(vsub(rounded, sum, magic, MODE));
+            a.emit(vsub(rest, rest, rounded, MODE));
+            for q in 0..4 {
+                a.emit(vmov_x(X(q), quarter(sum, q)));
+            }
+            a.emit(vshuffle(X(4), X(0), X(1), even));
+            a.emit(vshuffle(X(5), X(2), X(3), even));
+            a.emit(vshuffle(lows[s as usize], X(4), X(5), even));
+        }
+        // Slices 0 and 2 in turn, 1 and 3; then a row of 8 bytes of each
+        // slice for each 8 columns.
+        let [s0, s1, s2, s3] = lows;
+        a.emit(vshuffle(X(0), s0, s2, zip_low));
+        a.emit(vshuffle(X(1), s1, s3, zip_low));
+        a.emit(vshuffle(X(2), s0, s2, zip_high));
+        a.emit(vshuffle(X(3), s1, s3, zip_high));
+        a.emit(vshuffle(X(4), X(0), X(1), zip_low));
+        a.emit(vshuffle(X(5), X(0), X(1), zip_high));
+        a.emit(vshuffle(X(6), X(2), X(3), zip_low));
+        a.emit(vshuffle(X(7), X(2), X(3), zip_high));
+        for (i, &rows) in [X(4), X(5), X(6), X(7)].iter().enumerate() {
+            a.emit(vst_x(rows, out, 64 * i as i32));
+        }
+        a.emit(padds(out, 256));
+    });
+}
+
+/// The magic numbers of the products of two tokens' slices, see
+/// [`int8_chunk`], at `P(4)`, which moves past them: of token `t` with
+/// exponent `R(30 + t)`, see [`slice_row`], and slice `s` in lanes
+/// `8 (4 t + s)` to `8 (4 t + s) + 7`. Takes `R(12)`, `R(17)`, `R(18)`,
+/// `X(0)` and `X(1)`.
+fn magic_pair(a: &mut Coder) {
+    let (shift, bits, mask, out) = (R(12), R(17), R(18), P(4));
+    a.emit(movxm(mask, 0x40_0000));
+    a.emit(mova(shift, 23));
+    for q in 0..4 {
+        let (t, s) = (q / 2, 2 * (q % 2));
+        for j in 0..2 {
+            a.emit(add_imm(bits, R(30 + t as u8), 19 - 7 * (s + j)));
+            a.emit(lshl(bits, bits, shift));
+            a.emit(or(bits, bits, mask));
+            a.emit(vbcst32(X(j as u8), bits));
+        }
+        a.emit(vmov(high(X(0)), low(X(1))));
+        a.emit(vst_x(X(0), out, 64 * q));
+    }
+    a.emit(padds(out, 256));
+}
+
+/// Products of a chunk of `int8` weights at `P(2)`, a block of 64 columns,
+/// with the slices of two tokens, at `P(0)` and `P(1)`, see [`slice_row`],
+/// added to `B` for rows 0 to 7 and `D` for rows 8 to 15: in each, row
+/// `4 t + s` of slice `s` of token `t`, by 8 rows. The weights come 8
+/// columns at a time, as two matrices of 8 columns by 8 rows, a row of 8
+/// columns at a time. The products start from the words of their magic
+/// numbers, in `A`, see [`magic_pair`], and less the numbers, go exactly
+/// into `f32`, scaled. `P(0)` moves past the columns, `P(1)` by `M(3)`,
+/// `P(2)` past the chunk. Takes `R(11)`, `X(0)` to `X(5)`, `T` and `U`.
+fn int8_chunk(a: &mut Coder) {
+    let (first, second, walk, step, mode) = (P(0), P(1), P(2), M(3), R(11));
+    let (magic, totals, accs) = (A, [B, D], [T, U]);
+    a.emit(movxm(mode, MODE_INT8 as u32));
+    for g in 0..8 {
+        let x = [X(0), X(1)][g % 2];
+        let weights = [[X(2), X(3)], [X(4), X(5)]][g % 2];
+        a.emit(vlda(low(x), first, 32 * g as i32));
+        a.emit(vlda(high(x), second, 32 * g as i32));
+        for (&acc, &w) in accs.iter().zip(&weights) {
+            a.emit(vldb_x_post(w, walk, 64));
+            let from = if g == 0 { magic } else { acc };
+            a.emit(vmac_int(acc, from, x, w, mode));
+        }
+    }
+    a.emit(padda(first, 256));
+    a.emit(padda_by(second, step));
+    for (&acc, &total) in accs.iter().zip(&totals) {
+        a.emit(vsub(acc, acc, magic, MODE));
+        a.emit(vadd(total, total, acc, MODE));
+    }
+}
+
+/// The slices of each of two tokens summed, from their products at
+/// `P(2) - 256`, see [`int8_chunk`], rows 0 to 7 of each a row of 32 bytes,
+/// rows 8 to 15 from `P(2)`: those of the first token into `B`'s quarter 0,
+/// of the second into quarter 1. Takes `X(0)`, `X(1)` and `T`.
+fn sum_slices(a: &mut Coder) {
+    let at = P(2);
+    for s in 0..slices::COUNT {
+        let sum = if s == 0 { B } else { T };
+        for t in 0..2 {
+            let x = X(t as u8);
+            let product_row = 32 * (slices::COUNT * t + s);
+            a.emit(vlda(low(x), at, product_row - 256));
+            a.emit(vlda(high(x), at, product_row));
+            a.emit(vmov_x(quarter(sum, t as u8), x));
+        }
+        if s > 0 {
+            a.emit(vadd(B, B, T, MODE));
+        }
     }
 }
 
@@ -726,9 +982,18 @@ fn matrix(a: &mut Coder) {
         a.emit(add(at, at, row));
     });
     a.bind(normalized);
-    split(a, row);
-    a.emit(movxm(P(3), local(memory::TILES)));
-    a.emit(vst_x(ZEROS, P(3), 0));
+    let (int8, split_bf16, split) = (R(12), a.label(), a.label());
+    param(a, int8, 12);
+    a.emit(jz(int8, split_bf16));
+    split_int8(a, row);
+    a.emit(jump(split));
+    a.bind(split_bf16);
+    split_bf16_parts(a, row);
+    a.bind(split);
+    a.emit(movxm(P(3), local(slices::ZEROS)));
+    for i in 0..4 {
+        a.emit(vst_x(ZEROS, P(3), 64 * i));
+    }
 
     // Units of blocks of rows.
     let (out, rows_a, units, blocks, stride) = (R(13), R(14), R(15), R(19), R(22));
@@ -744,10 +1009,10 @@ fn matrix(a: &mut Coder) {
             let (int8, bf16, done) = (R(12), a.label(), a.label());
             param(a, int8, 12);
             a.emit(jz(int8, bf16));
-            products(a, true);
+            products_int8(a);
             a.emit(jump(done));
             a.bind(bf16);
-            products(a, false);
+            products(a);
             a.bind(done);
             rows(a);
         });
@@ -807,36 +1072,17 @@ fn group(a: &mut Coder, pointers: &[Reg], weights: Weights) {
 
 /// Products of a block of rows with the pair of tokens, into `B`, the
 /// rows of each in turn. Weights come 8 columns at a time, 2 columns at a
-/// time in lanes `2 r + j`: 64 bytes in `bf16`, or 32 bytes of nibbles in
-/// `int8`, low then high, which add up to `q + INT8_OFFSET`.
-fn products(a: &mut Coder, int8: bool) {
+/// time in lanes `2 r + j`, 64 bytes of `bf16`.
+fn products(a: &mut Coder) {
     let (chunks, w, row) = (R(10), P(3), R(20));
     let (first, lows, walk) = (P(0), P(1), P(2));
-    let (zip_low, zip_high, flip, step) = (R(11), R(12), R(24), M(0));
-    if int8 {
-        let [left, at] = [R(28), R(29)];
-        let have = a.label();
-        a.emit(jnz(left, have));
-        a.emit(movxm(P(3), local(memory::SCALES)));
-        copy_chunks(a, ONE, [P(4), P(3)], R(6));
-        a.emit(movxm(at, local(memory::SCALES)));
-        a.emit(mova(left, SCALED_BLOCKS as i32));
-        a.bind(have);
-        a.emit(add_imm(left, left, -1));
-    }
-    let nibbles = X(7);
+    let flip = R(24);
     zero_accs(a, &ACCS);
     a.emit(mova(flip, modes::FLIP_16));
-    if int8 {
-        a.emit(vlda_x_index(nibbles, CONSTANTS, NIBBLES_INDEX));
-        a.emit(mova(zip_low, shuffle::ZIP_8_LOW));
-        a.emit(mova(zip_high, shuffle::ZIP_8_HIGH));
-        a.emit(mova(step, 64));
-    }
     // Low parts past the first token's, or zeros for one token, which
     // has them in place of a second.
     let (scalar, lows_step) = (R(6), M(3));
-    a.emit(movxm(scalar, local(memory::TILES)));
+    a.emit(movxm(scalar, local(slices::ZEROS)));
     a.emit(mov(lows, scalar));
     a.emit(mova(lows_step, 0));
     param(a, chunks, 3);
@@ -853,26 +1099,13 @@ fn products(a: &mut Coder, int8: bool) {
     each_chunk(a, chunks, w, |a| {
         a.emit(mov(walk, w));
         let groups = R(8);
-        a.emit(mova(groups, if int8 { 8 } else { 4 }));
+        a.emit(mova(groups, 4));
         repeat(a, groups, |a| {
             let weights = |a: &mut Coder, p: usize| {
-                if int8 {
-                    if p.is_multiple_of(2) {
-                        a.emit(vldb_unpack(Y(4), walk, step));
-                    }
-                    let tile = [X(8), X(9)][p % 2];
-                    let (lo, hi, lo_flipped, hi_flipped) = (X(0), X(1), X(2), X(3));
-                    a.emit(vshuffle(lo, tile, nibbles, zip_low));
-                    a.emit(vshuffle(hi, tile, nibbles, zip_high));
-                    a.emit(vshuffle(lo_flipped, lo, lo, flip));
-                    a.emit(vshuffle(hi_flipped, hi, hi, flip));
-                    vec![(lo, lo_flipped), (hi, hi_flipped)]
-                } else {
-                    let (wr, flipped) = [(X(0), X(1)), (X(2), X(3))][p % 2];
-                    a.emit(vldb_x_post(wr, walk, 64));
-                    a.emit(vshuffle(flipped, wr, wr, flip));
-                    vec![(wr, flipped)]
-                }
+                let (wr, flipped) = [(X(0), X(1)), (X(2), X(3))][p % 2];
+                a.emit(vldb_x_post(wr, walk, 64));
+                a.emit(vshuffle(flipped, wr, wr, flip));
+                vec![(wr, flipped)]
             };
             group(a, &[first, lows], &weights);
             a.emit(padda_by(first, GROUP));
@@ -882,13 +1115,80 @@ fn products(a: &mut Coder, int8: bool) {
     add_accs(a);
 }
 
+/// Products of a block of rows of `int8` weights with the slices of the
+/// pair of tokens, see [`split_int8`], into `B` and `D`, see
+/// [`int8_chunk`].
+fn products_int8(a: &mut Coder) {
+    let (chunks, w, row) = (R(10), P(3), R(20));
+    let (first, second, walk, constants) = (P(0), P(1), P(2), P(5));
+    let (scalar, step) = (R(6), M(3));
+    let [left, at] = [R(28), R(29)];
+    let have = a.label();
+    a.emit(jnz(left, have));
+    a.emit(movxm(P(3), local(memory::SCALES)));
+    copy_chunks(a, ONE, [P(4), P(3)], R(6));
+    a.emit(movxm(at, local(memory::SCALES)));
+    a.emit(mova(left, SCALED_BLOCKS as i32));
+    a.bind(have);
+    a.emit(add_imm(left, left, -1));
+
+    a.emit(movxm(constants, local(slices::MAGIC)));
+    for q in 0..4 {
+        a.emit(vlda_x(quarter(A, q), constants, 64 * q as i32));
+    }
+    zero_accs(a, &[B, D]);
+    // The second token's slices, or zeros.
+    a.emit(movxm(scalar, local(slices::ZEROS)));
+    a.emit(mov(second, scalar));
+    a.emit(mova(step, 0));
+    param(a, chunks, 3);
+    a.emit(movxm(scalar, local(memory::IN[0])));
+    a.emit(mov(first, scalar));
+    let single = a.label();
+    a.emit(add_imm(chunks, chunks, -1));
+    a.emit(jz(chunks, single));
+    a.emit(add(scalar, scalar, row));
+    a.emit(mov(second, scalar));
+    a.emit(mova(step, 256));
+    a.bind(single);
+    param(a, chunks, 1);
+    let chunk = a.int8.chunk;
+    each_chunk(a, chunks, w, |a| {
+        a.emit(mov(walk, w));
+        a.emit(call_label(chunk));
+    });
+}
+
 /// The rows of the block for the tokens, from `B`: into the output if
 /// another block of the unit follows, else through the routine.
 fn rows(a: &mut Coder) {
     let (out, rows_a, blocks, stride) = (R(13), R(14), R(19), R(22));
     let (int8, flag, second, scalar) = (R(12), R(9), R(10), R(6));
-    let (y, at, sums) = (P(1), P(2), P(0));
+    let (y, at) = (P(1), P(2));
     let (even, odd) = (R(11), R(7));
+    let (bf16, plain) = (a.label(), a.label());
+    param(a, int8, 12);
+    a.emit(jz(int8, bf16));
+    // `int8`: the slices of each token summed, through memory, by the
+    // scales of the rows.
+    a.emit(movxm(at, local(slices::SUMS + 256)));
+    for q in 0..4 {
+        a.emit(vst_x(quarter(B, q), at, 64 * q as i32 - 256));
+        a.emit(vst_x(quarter(D, q), at, 64 * q as i32));
+    }
+    let sum = a.int8.sum;
+    a.emit(call_label(sum));
+    let scales = R(29);
+    a.emit(mov(P(4), scales));
+    a.emit(vlda_x(quarter(A, 0), P(4), 0));
+    a.emit(vlda_x(quarter(A, 1), P(4), 0));
+    a.emit(padda(P(4), 64));
+    a.emit(mov(scales, P(4)));
+    let multiply = a.routines[Routine::Mul as usize];
+    a.emit(call_label(multiply));
+    a.emit(vmov_dm(B, D));
+    a.emit(jump(plain));
+    a.bind(bf16);
     // Lanes 2 r + k apart.
     a.emit(mova(even, shuffle::EVEN_32));
     a.emit(mova(odd, shuffle::ODD_32));
@@ -906,26 +1206,6 @@ fn rows(a: &mut Coder) {
     a.emit(vmov_x(quarter(T, 0), X(3)));
     a.emit(vadd(B, B, T, MODE));
     a.bind(paired);
-    param(a, int8, 12);
-    let plain = a.label();
-    a.emit(jz(int8, plain));
-    // Less the sums of the tokens, by the scales of the rows.
-    a.emit(movxm(sums, local(memory::SUMS)));
-    for k in 0..2 {
-        a.emit(lda(scalar, sums, 4 * k));
-        a.emit(vbcst32(X(4 + k as u8), scalar));
-        a.emit(vmov_x(quarter(T, k as u8), X(4 + k as u8)));
-    }
-    a.emit(vsub(B, B, T, MODE));
-    let scales = R(29);
-    a.emit(mov(P(4), scales));
-    a.emit(vlda_x(quarter(A, 0), P(4), 0));
-    a.emit(vlda_x(quarter(A, 1), P(4), 0));
-    a.emit(padda(P(4), 64));
-    a.emit(mov(scales, P(4)));
-    let multiply = a.routines[Routine::Mul as usize];
-    a.emit(call_label(multiply));
-    a.emit(vmov_dm(B, D));
     a.bind(plain);
 
     // Into the output, or through the routine. A second token goes
@@ -977,6 +1257,13 @@ fn gemm(a: &mut Coder) {
     let tiles = P(2);
     a.emit(movxm(tiles, local(memory::ACCS)));
     gemm_tiles(a, count, [R(7), R(10)]);
+    // Those of `int8` rows, each slice of `x` apart.
+    let plain = a.label();
+    param(a, R(7), 9);
+    a.emit(jz(R(7), plain));
+    a.emit(mova(R(7), 2));
+    a.emit(lshl(count, count, R(7)));
+    a.bind(plain);
     repeat(a, count, |a| {
         for i in 0..4 {
             a.emit(vst_x(ZEROS, tiles, 64 * i));
@@ -988,7 +1275,14 @@ fn gemm(a: &mut Coder) {
     a.emit(mov(total, steps));
     repeat(a, steps, |a| {
         open(a, timing::PARTS);
+        let (int8, bf16, parted) = (R(12), a.label(), a.label());
+        param(a, int8, 9);
+        a.emit(jz(int8, bf16));
+        gemm_slices(a);
+        a.emit(jump(parted));
+        a.bind(bf16);
         gemm_parts(a);
+        a.bind(parted);
         open(a, timing::SCALES);
         let (scaled, again) = (a.label(), a.label());
         param(a, chunks, 9);
@@ -1002,7 +1296,14 @@ fn gemm(a: &mut Coder) {
         each_chunk(a, chunks, P(0), |_| {});
         a.bind(scaled);
         open(a, timing::PRODUCTS);
+        let (int8, bf16, multiplied) = (R(12), a.label(), a.label());
+        param(a, int8, 9);
+        a.emit(jz(int8, bf16));
+        gemm_products_int8(a);
+        a.emit(jump(multiplied));
+        a.bind(bf16);
         gemm_products(a);
+        a.bind(multiplied);
     });
     open(a, timing::ROWS);
     gemm_rows(a);
@@ -1013,9 +1314,9 @@ fn gemm(a: &mut Coder) {
 }
 
 /// A step of `x` into [`memory::PARTS`]: for each two tokens, the pairs
-/// of their parts of the step's columns, as [`split`] makes them, those of
-/// high parts then of low parts, 128 bytes each. Rounded to `bf16`, or in
-/// it, the high parts alone.
+/// of their parts of the step's columns, as [`split_bf16_parts`] makes
+/// them, those of high parts then of low parts, 128 bytes each. Rounded to
+/// `bf16`, or in it, the high parts alone.
 fn gemm_parts(a: &mut Coder) {
     let (chunks, flip, zip, count) = (R(6), R(10), R(11), R(12));
     let (x, parts) = (P(0), P(1));
@@ -1079,6 +1380,71 @@ fn gemm_parts(a: &mut Coder) {
         });
     });
     a.bind(done);
+}
+
+/// A step of `x` for `int8` weights: the slices of each token, see
+/// [`slice_row`], 256 bytes each into [`memory::PARTS`], and the magic
+/// numbers of each two, see [`magic_pair`], into [`slices::MAGICS`].
+fn gemm_slices(a: &mut Coder) {
+    let (chunks, blocks, pairs) = (R(6), R(10), R(19));
+    let (x, out, magics) = (P(2), P(1), P(4));
+    let [e, e0, e1] = [R(5), R(30), R(31)];
+    a.emit(movxm(out, local(memory::PARTS)));
+    a.emit(movxm(magics, local(slices::MAGICS)));
+    let step = GemmShape::new(Arch::Aie2p, true).step;
+    a.emit(mova(blocks, (step / 64) as i32));
+    param(a, chunks, 3);
+    let (slice, magic) = (a.int8.slice, a.int8.magic);
+    each_own_chunk(a, chunks, x, |a| {
+        a.emit(mova(pairs, (CHUNK_BYTES / 512) as i32));
+        repeat(a, pairs, |a| {
+            a.emit(call_label(slice));
+            a.emit(mov(e0, e));
+            a.emit(call_label(slice));
+            a.emit(mov(e1, e));
+            a.emit(call_label(magic));
+        });
+    });
+}
+
+/// Products of a step with `int8` weights: for each block, for each two
+/// tokens their products by slice from [`memory::ACCS`], 512 bytes, all of
+/// the block's columns, see [`int8_chunk`], and back.
+fn gemm_products_int8(a: &mut Coder) {
+    let (chunks, pairs, parts, size) = (R(6), R(12), R(9), R(7));
+    let (first, second, walk, w, accs, magics) = (P(0), P(1), P(2), P(3), P(4), P(5));
+    // Which `P(1)` also moves by, in vain.
+    let (size, step) = (size, M(3));
+    a.emit(movxm(accs, local(memory::ACCS)));
+    a.emit(mova(size, 512));
+    a.emit(mova(step, 512));
+    param(a, chunks, 4);
+    let chunk = a.int8.chunk;
+    each_chunk(a, chunks, w, |a| {
+        a.emit(movxm(magics, local(slices::MAGICS)));
+        a.emit(movxm(parts, local(memory::PARTS)));
+        param(a, pairs, 2);
+        a.emit(lshl(pairs, pairs, ONE));
+        repeat(a, pairs, |a| {
+            for q in 0..4 {
+                a.emit(vlda_x(quarter(B, q), accs, 64 * q as i32));
+                a.emit(vlda_x(quarter(D, q), accs, 256 + 64 * q as i32));
+                a.emit(vlda_x(quarter(A, q), magics, 64 * q as i32));
+            }
+            a.emit(padda(magics, 256));
+            a.emit(mov(first, parts));
+            a.emit(mov(second, parts));
+            a.emit(padda(second, 256));
+            a.emit(add(parts, parts, size));
+            a.emit(mov(walk, w));
+            a.emit(call_label(chunk));
+            for q in 0..4 {
+                a.emit(vst_x(quarter(B, q), accs, 64 * q as i32));
+                a.emit(vst_x(quarter(D, q), accs, 256 + 64 * q as i32));
+            }
+            a.emit(padda_by(accs, step));
+        });
+    });
 }
 
 /// Products of a step: for each block, its weights flipped into
@@ -1150,6 +1516,30 @@ fn gemm_tiles(a: &mut Coder, count: Reg, [blocks, quads]: [Reg; 2]) {
 fn gemm_rows(a: &mut Coder) {
     let (count, tokens, scalar) = (R(9), R(10), R(11));
     let (even, odd) = (R(12), R(13));
+    let (unzip, sorted) = (a.label(), a.label());
+    param(a, scalar, 9);
+    a.emit(jz(scalar, unzip));
+    // `int8`: the slices of each two tokens summed, see [`sum_slices`],
+    // into the places of products of `bf16` weights after theirs, in turn.
+    let (at, out) = (P(2), P(0));
+    a.emit(movxm(at, local(memory::ACCS) + 256));
+    a.emit(movxm(out, local(memory::ACCS)));
+    param(a, count, 4);
+    let sum = a.int8.sum;
+    repeat(a, count, |a| {
+        param(a, tokens, 2);
+        a.emit(lshl(tokens, tokens, ONE));
+        repeat(a, tokens, |a| {
+            a.emit(call_label(sum));
+            a.emit(vst_x(quarter(B, 0), out, 0));
+            a.emit(vst_x(quarter(B, 1), out, 64));
+            a.emit(padds(out, 128));
+            a.emit(padda(at, 256));
+            a.emit(padda(at, 256));
+        });
+    });
+    a.emit(jump(sorted));
+    a.bind(unzip);
     let tiles = P(2);
     a.emit(movxm(tiles, local(memory::ACCS)));
     a.emit(mova(even, shuffle::EVEN_32));
@@ -1165,6 +1555,7 @@ fn gemm_rows(a: &mut Coder) {
         a.emit(vst_x(X(3), tiles, 64));
         a.emit(padds(tiles, 128));
     });
+    a.bind(sorted);
 
     let (b, scales) = (P(0), P(5));
     let [at, y, s_step, row] = [R(12), R(13), R(14), R(15)];
