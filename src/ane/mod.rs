@@ -30,7 +30,7 @@ use std::{
 use crate::{
     Bf16, Device, NotSupportedError,
     ir::{DType, Graph, NodeId, Op, Unary},
-    session::Step,
+    session::{Line, Step},
 };
 use lower::{MASKED, MAX_WIDTH, Program, Segment, Source, root, split};
 pub(crate) use sys::temporary;
@@ -68,7 +68,7 @@ struct Compiled {
 
 pub(crate) struct Backend {
     /// Owned, written through pointers the session holds.
-    pool: *mut [[u8; ALIGNMENT]],
+    pool: *mut [Line],
     segments: Vec<Segment>,
     states: Vec<State>,
     /// Parameters that programs hold as constants.
@@ -465,9 +465,7 @@ impl Backend {
             plan.iter().filter(|s| matches!(s, Step::Cpu(_))).count()
         );
         let backend = Self {
-            pool: Box::into_raw(
-                vec![[0; ALIGNMENT]; pool_size.div_ceil(ALIGNMENT)].into_boxed_slice(),
-            ),
+            pool: Box::into_raw(vec![Line::ZERO; pool_size.div_ceil(ALIGNMENT)].into_boxed_slice()),
             segments,
             states,
             constants,

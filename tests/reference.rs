@@ -317,3 +317,15 @@ fn comparisons() {
         assert_eq!(common::worst(&[0.5, bad, 1.0], &b), (1, f32::INFINITY));
     }
 }
+
+/// Values of the CPU's pool are aligned to cache lines.
+#[test]
+fn values_aligned() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::new(&[3], DType::BF16));
+    let y = g.input("y", TensorType::f32(&[5]));
+    g.set_outputs(&[x, y]);
+    let s = Session::new_cpu(g);
+    assert_eq!(s.output::<Bf16>(0).as_ptr() as usize % 64, 0);
+    assert_eq!(s.output::<f32>(1).as_ptr() as usize % 64, 0);
+}
