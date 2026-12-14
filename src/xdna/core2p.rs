@@ -147,6 +147,11 @@ const TIMES_BASE: i32 = 4 * 24;
 /// What takes the constant pointer there.
 const TIMES_SHIFT: i32 = (memory::TIMES as i32 + TIMES_BASE) - (memory::CONSTANTS + POINTER) as i32;
 
+/// Bundles from an acquire to a read of the cycles that counts its wait:
+/// the core waits at a later stage of the acquire than that of the read,
+/// which next to it misses most of the wait, as measured on Strix.
+const ACQUIRED: usize = 8;
+
 /// The routines of [`Marks`], as on AIE2.
 fn marks(a: &mut Assembler, marks: Marks) {
     let (taken, now, elapsed, open) = (R(28), R(30), R(29), P(5));
@@ -197,6 +202,9 @@ fn marks(a: &mut Assembler, marks: Marks) {
     charge(a);
     waits(a, 1);
     a.emit(acquire(lock(lock::W_FULL), MINUS_ONE));
+    for _ in 1..ACQUIRED {
+        a.emit(mov_cycles(now));
+    }
     charge(a);
     waits(a, -1);
     restore(a);
