@@ -25,6 +25,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     ops::Range as Words,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use crate::{
@@ -89,10 +90,21 @@ struct Dynamic {
 use lower::{Lowered, Lowerer, Operation};
 use transport::{Cursor, Host, Planned};
 
+/// Sessions of this process, each told apart by its number, and the one
+/// whose state the array holds.
+static SESSIONS: AtomicUsize = AtomicUsize::new(0);
+static LAST: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 pub(crate) struct Backend {
     context: Context,
     arch: Arch,
     hw: HwContext,
+    /// Its number, see [`SESSIONS`].
+    number: usize,
+    /// Instructions of the code, routes, locks and rings that stay: the
+    /// array loses them to the context of another session, and takes them
+    /// again before the next submission.
+    setup: (Buffer, u32),
     encoder: CommandEncoder,
     image: Buffer,
     pool: Buffer,
@@ -601,11 +613,13 @@ impl Backend {
             })
             .collect();
 
-        let (instructions, words) = upload(&setup(&core, arch));
-        let mut backend = Self {
+        let setup = upload(&setup(&core, arch));
+        let backend = Self {
             context,
             arch,
             hw,
+            number: SESSIONS.fetch_add(1, Ordering::Relaxed),
+            setup,
             encoder,
             image,
             pool,
@@ -617,8 +631,6 @@ impl Backend {
             timing,
             running: None,
         };
-        backend.submit(instructions, words);
-        backend.context.destroy_buffer(instructions);
         log::info!(
             "NPU runs {} segments, with {} MB of weights",
             backend.segments.len(),
@@ -735,12 +747,16 @@ impl Backend {
         }
     }
 
-    fn submit(&mut self, instructions: Buffer, words: u32) {
-        let sync_point = self.start(instructions, words);
-        self.wait(&sync_point);
+    fn start(&mut self, instructions: Buffer, words: u32) -> SyncPoint {
+        if LAST.swap(self.number, Ordering::Relaxed) != self.number {
+            let (setup, setup_words) = self.setup;
+            let sync_point = self.transact(setup, setup_words);
+            self.wait(&sync_point);
+        }
+        self.transact(instructions, words)
     }
 
-    fn start(&mut self, instructions: Buffer, words: u32) -> SyncPoint {
+    fn transact(&mut self, instructions: Buffer, words: u32) -> SyncPoint {
         let (first, end) = self.changed.replace((usize::MAX, 0));
         if first < end {
             let piece = self.weights.at(first as u64);
@@ -930,7 +946,7 @@ impl Drop for Backend {
         for segment in self.segments.drain(..) {
             self.context.destroy_buffer(segment.instructions);
         }
-        for buffer in [self.pool, self.weights, self.image] {
+        for buffer in [self.pool, self.weights, self.image, self.setup.0] {
             self.context.destroy_buffer(buffer);
         }
     }

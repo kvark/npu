@@ -293,8 +293,23 @@ takes 31 ms rather than 250, adds 18 rather than 72, and the encoder 463,
 381 and 260 ms rather than 739, 634 and 510. `erf` in `f32` was 18%
 faster alone, off by 1.4e-4 of GELU near 0: not taken.
 
-1. The transcripts of the assistant with the encoder in `bf16`: whether
-   the error of its scores changes them. If so, `q` in two parts.
+Done: sessions in turn, as the assistant's encoder and decoder. Each has a
+hardware context of its own, and the array loses its code, locks and
+rings to the context of another: a session takes them again before its
+next submission when another ran since, in 1.3 ms. Before, the first
+session's next run waited forever.
+
+The assistant's transcripts of the 8 spoken words of ALSA's tests, alone
+and in a row, are the same on the CPU, on the NPU and on the NPU in
+`bf16`. Of a clip of 1.4 s (256 frames), the encoder takes 51 ms on the
+NPU and 65 on the CPU, but the decoder 12 ms a token on the NPU and 5.3
+on the CPU: its 37 segments a token go between the NPU and the CPU for 19
+layer norms and 6 GELUs, which the NPU does not take, its 12 attentions
+(cross attention of one row of `q`, and self attention of keys from the
+CPU), and its logits, of 51865 rows.
+
+1. The decoder of Whisper in fewer segments: layer norms in GEMMs, as RMS
+   norms are, and its attentions.
 2. GELU and the biases in the GEMMs that come before them.
 3. Attention's stream of `k` and `v` in `bf16`, from the products that
    write them.

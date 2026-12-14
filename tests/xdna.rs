@@ -183,6 +183,42 @@ fn segments() {
     compare(g, 1, 1e-4);
 }
 
+/// Sessions that run in turn, of other code and other products: each takes
+/// the array back from the one before.
+#[test]
+fn sessions_in_turn() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let session = |rows: usize, bf16_activations: bool| {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[4, 576]));
+        let w = g.parameter("w", TensorType::new(&[rows, 576], DType::BF16));
+        let y = g.matmul_bt(x, w);
+        g.set_outputs(&[y]);
+        let desc = SessionDesc {
+            bf16_activations,
+            ..SessionDesc::default()
+        };
+        let mut session = on_npu(g, &desc)?;
+        let w: Vec<Bf16> = noise(rows * 576, 1)
+            .into_iter()
+            .map(Bf16::from_f32)
+            .collect();
+        session.set("w", &w);
+        session.set("x", &noise(4 * 576, 2));
+        Some(session)
+    };
+    let (Some(mut a), Some(mut b)) = (session(64, false), session(192, true)) else {
+        return;
+    };
+    let run = |s: &mut Session| {
+        s.run();
+        s.output::<f32>(0).to_vec()
+    };
+    let (first, other) = (run(&mut a), run(&mut b));
+    assert_eq!(run(&mut a), first);
+    assert_eq!(run(&mut b), other);
+}
+
 #[test]
 fn lane_wise() {
     for count in [16, 576, 1536, 4096] {
