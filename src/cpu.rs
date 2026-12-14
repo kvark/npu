@@ -627,25 +627,34 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
         }
         return;
     }
-    // Split the columns between threads: each reads its part of `b` once.
+    // Split the columns between threads: each reads its part of `b` once,
+    // and writes its own pieces of the rows.
     let threads = threads_for(n, m * n * k);
-    let columns = n.div_ceil(threads);
-    let compute = |n0: usize, n1: usize, out: &mut [f32]| {
-        for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
-            for (j, o) in out_row[n0..n1].iter_mut().enumerate() {
+    let bound = |t: usize| t * n / threads;
+    let compute = |n0: usize, rows: &mut dyn Iterator<Item = &mut [f32]>| {
+        for (a_row, out) in a.chunks_exact(k).zip(rows) {
+            for (j, o) in out.iter_mut().enumerate() {
                 *o = dot(a_row, &b[(n0 + j) * k..][..k]);
             }
         }
     };
     if threads == 1 {
-        return compute(0, n, out);
+        return compute(0, &mut out.chunks_exact_mut(n));
     }
-    let out_ptr = out.as_mut_ptr() as usize;
+    let mut pieces: Vec<Vec<&mut [f32]>> = (0..threads).map(|_| Vec::with_capacity(m)).collect();
+    for mut row in out.chunks_exact_mut(n) {
+        for (t, piece) in pieces.iter_mut().enumerate() {
+            let (first, rest) = std::mem::take(&mut row).split_at_mut(bound(t + 1) - bound(t));
+            piece.push(first);
+            row = rest;
+        }
+    }
+    let pieces: Vec<_> = pieces.into_iter().map(std::sync::Mutex::new).collect();
     on_threads(threads, &|t| {
-        let (n0, n1) = (t * columns, ((t + 1) * columns).min(n));
-        // Threads write disjoint columns of every row.
-        let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f32, m * n) };
-        compute(n0, n1, out)
+        compute(
+            bound(t),
+            &mut pieces[t].lock().unwrap().iter_mut().map(|p| &mut **p),
+        )
     });
 }
 

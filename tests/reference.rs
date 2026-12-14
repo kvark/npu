@@ -17,6 +17,24 @@ fn matmul_bf16_weights() {
     assert_eq!(s.output::<f32>(0), [5.0, 11.0, 0.0]);
 }
 
+/// Products of fewer, as many and more columns than threads: each output
+/// once.
+#[test]
+fn matmul_columns_apart() {
+    let (rows, k) = (1024, 832);
+    for columns in [1, 2, 3, 5, 7, 16, 17, 33] {
+        let mut g = Graph::new();
+        let a = g.input("a", TensorType::f32(&[rows, k]));
+        let b = g.input("b", TensorType::f32(&[columns, k]));
+        let y = g.matmul_bt(a, b);
+        g.set_outputs(&[y]);
+        let b: Vec<f32> = (0..columns * k).map(|i| (i / k + 1) as f32).collect();
+        let y = run(g, &[("a", &vec![1.0; rows * k]), ("b", &b)]);
+        let expected = (0..rows * columns).map(|i| ((i % columns + 1) * k) as f32);
+        assert!(y.iter().copied().eq(expected), "{columns} columns");
+    }
+}
+
 #[test]
 fn rope_at_origin_is_identity() {
     let mut g = Graph::new();
