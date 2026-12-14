@@ -281,7 +281,20 @@ values. On this machine, blade imported it on the Radeon 780M (RADV), a
 copy of the GPU wrote `x` in it, the NPU took `x` by a matrix of 1536 rows
 and 576 columns, and the GPU read `y` as the CPU computes it (measured,
 4e-6 apart). Runs of an exported session end with their outputs in
-memory: what the CPU or the NPU wrote reaches the GPU.
+memory: what the CPU or the NPU wrote reaches the GPU. The pool holds no
+weights (matrices that only the NPU reads are not in it), but it holds
+every value, tables of ropes, receipts and counts of time, not only what
+the host sees.
+
+Tried, to export only what the host sees: the pool in memory of the
+process, its values that the host sees first, and a BO of the driver's
+over their pages (`amdxdna_drm_va_tbl`), exported. The CPU maps that
+DMA-BUF right, but the GPU read and wrote the pages a page off (measured,
+RADV, Linux 7.0): a driver's export of such BOs to another device is not
+to be trusted yet. A driver's own BO cannot wrap the pages of another
+(EFAULT), so the values that the host sees would need a BO of their own,
+which every transfer and pointer of the host then tells apart from the
+pool.
 
 1. Meganeura, not yet: buffers bound to values at their offsets, as its
    `bind_external_buffer` binds a whole import, and the copy where the
