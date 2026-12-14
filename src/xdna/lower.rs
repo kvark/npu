@@ -370,6 +370,32 @@ fn takes_norm_alone(graph: &Graph, id: NodeId) -> Result<(), String> {
     operations(rows.div_ceil(each), || format!("{rows} rows"))
 }
 
+/// Whether the NPU takes a layer norm, or why not: of `w` and `b` that
+/// stream in whole chunks each, reading past them.
+fn takes_layer_norm(arch: Arch, graph: &Graph, id: NodeId) -> Result<(), String> {
+    let node = graph.node(id);
+    let Op::LayerNorm { .. } = node.op else {
+        return Err("not a layer norm".into());
+    };
+    require(arch == Arch::Aie2, || "layer norms on AIE2 alone".into())?;
+    for &input in &node.inputs {
+        let dtype = graph.node(input).ty.dtype;
+        require(dtype == DType::F32, || format!("an input in {dtype:?}"))?;
+    }
+    let length = graph.node(node.inputs[1]).ty.num_elements();
+    require(length.is_multiple_of(16), || {
+        format!("rows of {length}, not a multiple of 16")
+    })?;
+    let fits = 2 * core::chunks(length * 4) * core::CHUNK_BYTES
+        <= (memory::TILES - memory::X) as usize
+        && length * 2 <= core::layer::LOW_PARTS as usize
+        && length * 4 <= (memory::SCORES - memory::Y) as usize;
+    require(fits, || format!("rows of {length}, too long"))?;
+    let rows = node.ty.num_elements() / length;
+    let each = CORES.min(core::MAX_INPUT / length);
+    operations(rows.div_ceil(each), || format!("{rows} rows"))
+}
+
 /// Whether the NPU takes rope: of one token, from a table per position. Or
 /// why not.
 fn takes_rope(graph: &Graph, id: NodeId) -> Result<(), String> {
@@ -1021,6 +1047,11 @@ impl Lowerer {
                 lowerer.together.insert(ids[0], ids.to_vec());
             }
         }
+        // Layer norms read a chunk past their weights at most.
+        let layer_norm = |id| takes_layer_norm(arch, graph, id as NodeId).is_ok();
+        if (0..nodes.len()).any(layer_norm) {
+            lowerer.pool_size += core::CHUNK_BYTES;
+        }
         lowerer.linears = linears;
         lowerer
     }
@@ -1112,6 +1143,7 @@ impl Lowerer {
         let why = match graph.node(id).op {
             Op::MatMul { .. } => takes_product(graph, id),
             Op::RmsNorm { .. } => takes_norm_alone(graph, id),
+            Op::LayerNorm { .. } => takes_layer_norm(self.arch, graph, id),
             Op::Rope { .. } => takes_rope(graph, id),
             Op::Add | Op::Mul | Op::Unary(Unary::Silu) => takes_map(graph, id),
             _ => Ok(()),
@@ -1492,6 +1524,41 @@ impl Context<'_> {
                         core,
                         command,
                         inputs: vec![input(ARG_POOL, offset(1), length * 2)],
+                        local: memory::Y,
+                        apart: None,
+                        partner: None,
+                        outputs: vec![(y + row * bytes, length, 0)],
+                        rows: 1,
+                    }
+                };
+                // Rows of a few at a time, a core each.
+                let rows: Vec<_> = (0..rows).collect();
+                let each = CORES.min(core::MAX_INPUT / length);
+                let operations = rows.chunks(each).map(|rows| Operation {
+                    tasks: rows.iter().enumerate().map(|(c, &r)| task(c, r)).collect(),
+                    broadcasts: vec![(offset(0) + rows[0] * bytes, rows.len() * bytes)],
+                });
+                Some(operations.collect())
+            }
+            Op::LayerNorm { eps } if takes_layer_norm(self.lowerer.arch, graph, id).is_ok() => {
+                let length = graph.node(node.inputs[1]).ty.num_elements();
+                let (rows, bytes) = (node.ty.num_elements() / length, length * 4);
+                let padded = core::chunks(bytes) * core::CHUNK_BYTES;
+                let task = |core: usize, row: usize| {
+                    let mut command = vec![
+                        command::LAYER_NORM,
+                        input_address(0, core * bytes),
+                        core::chunks(2 * padded) as u32,
+                        (length / 16) as u32,
+                    ];
+                    // The mean's settings: those of a norm with no `eps`.
+                    command.extend(norm_words(length, 0.0));
+                    command.extend(norm_words(length, eps));
+                    command.push(core::local(memory::X) + padded as u32);
+                    Task {
+                        core,
+                        command,
+                        inputs: [1, 2].map(|i| input(ARG_POOL, offset(i), padded)).into(),
                         local: memory::Y,
                         apart: None,
                         partner: None,

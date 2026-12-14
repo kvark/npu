@@ -215,6 +215,11 @@ pub mod command {
     /// of `k` and the same of `v`. Rows past the last of the last block can
     /// be anything.
     pub const FULL_ATTENTION: u32 = 9;
+    /// `y = (x - mean(x)) / sqrt(var(x) + eps) * w + b` for `w` and `b` in
+    /// `f32`: the address of `x`, chunks of `w` and `b`, length / 16, then
+    /// as [`layer`](super::layer) says. Each streams in whole chunks to
+    /// `memory::X`, `w` first.
+    pub const LAYER_NORM: u32 = 10;
 }
 
 /// Flags of a [GEMM](command::GEMM) in programs that round `x` to `bf16`.
@@ -258,7 +263,7 @@ pub fn input_bytes(command: &[u32]) -> usize {
             let scales = int8 * blocks.div_ceil(SCALED_BLOCKS);
             word(4) + word(13) + word(14) + blocks * word(1) + scales
         }
-        command::RMS_NORM => word(2),
+        command::RMS_NORM | command::LAYER_NORM => word(2),
         command::ROPE => word(4),
         command::ATTENTION => 2 * word(attention::CHUNKS as usize),
         command::FULL_ATTENTION => {
@@ -647,6 +652,7 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
             (command::GEMM, gemm),
             (command::MAP, map),
             (command::RMS_NORM, rms_norm),
+            (command::LAYER_NORM, layer_norm),
             (command::ROPE, rope),
             (command::LOAD, load_values),
             (command::TIMES, times),
@@ -936,7 +942,7 @@ fn times(a: &mut Coder) {
 
 /// `x / sqrt(mean(x^2) + eps) * w`, for one row, into `memory::Y`.
 fn rms_norm(a: &mut Coder) {
-    let [x, y, vectors, settings] = NORMALIZE;
+    let [x, y, vectors, settings, weights] = NORMALIZE;
     let weight_chunks = R(9);
     param(a, x, 1);
     param(a, weight_chunks, 2);
@@ -944,6 +950,7 @@ fn rms_norm(a: &mut Coder) {
     copy_input(a, weight_chunks, memory::X);
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
     a.emit(movxm(y, local(memory::Y)));
+    a.emit(movxm(weights, local(memory::X)));
     a.emit(mov(settings, COMMAND_POINTER));
     a.emit(padda(settings, 16));
     let normalize = a.normalize;
@@ -952,15 +959,15 @@ fn rms_norm(a: &mut Coder) {
 }
 
 /// Arguments of [`normalize`]: where the rows are, where they go, the
-/// vectors in a row, and the settings of the norm.
-const NORMALIZE: [Reg; 4] = [R(18), R(13), R(8), P(3)];
+/// vectors in a row, the settings of the norm, and where its weights are.
+const NORMALIZE: [Reg; 5] = [R(18), R(13), R(8), P(3), P(4)];
 
 /// `vectors` of 16 values of `x` at the address in `at`, divided by their
-/// root mean square and scaled by `w` in `bf16` at `memory::X`, to the
-/// address in `out`. The scale and `eps / 2` are the words `settings`
-/// points to. A subroutine, with the registers of [`NORMALIZE`].
+/// root mean square and scaled by `w` in `bf16` at the address in `base`,
+/// to the address in `out`. The scale and `eps / 2` are the words
+/// `settings` points to. A subroutine, with the registers of [`NORMALIZE`].
 fn normalize(a: &mut Coder) {
-    let [at, out, vectors, settings] = NORMALIZE;
+    let [at, out, vectors, settings, base] = NORMALIZE;
     let (scalar, odd, count) = (R(10), R(11), R(12));
     let (first, weights, y) = (P(1), P(2), P(5));
     let (x, sum, t, u) = (Bm(0), Bm(1), Bm(2), Bm(3));
@@ -980,7 +987,7 @@ fn normalize(a: &mut Coder) {
     let (pair, single) = (X(8), X(9));
     a.emit(mov(first, at));
     a.emit(mov(y, out));
-    a.emit(movxm(weights, local(memory::X)));
+    a.emit(mov(weights, base));
     a.emit(mov(count, vectors));
     repeat(a, count, |a| {
         load(a, x, first);
@@ -1019,6 +1026,87 @@ fn half_mean_square(a: &mut Coder, h: Reg, sums: Reg, settings: Reg, [scalar, od
     math::product(a, ENV, h, Some(u), left, right);
 }
 
+/// See [`command::LAYER_NORM`]: `x` less its mean, through [`normalize`]
+/// by the high `bf16` parts of `w` and again by the low ones, in place,
+/// which add up with `b`.
+fn layer_norm(a: &mut Coder) {
+    let [x, out, vectors, settings, base] = NORMALIZE;
+    let (chunks, count, scalar, odd) = (R(9), R(12), R(10), R(11));
+    let (first, weights, high_parts, low_parts, y) = (P(1), P(2), P(0), P(4), P(5));
+    let (v, sum, t, mean) = (Bm(0), Bm(1), Bm(2), Bm(4));
+    let parts = [low(X(0)), low(X(1)), low(X(2))];
+    param(a, x, 1);
+    param(a, chunks, 2);
+    param(a, vectors, 3);
+    copy_input(a, chunks, memory::X);
+    a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
+    // The mean, by settings with no `eps`.
+    a.emit(mov(settings, COMMAND_POINTER));
+    a.emit(padda(settings, 4 * layer::SETTINGS));
+    a.emit(vmul(sum, ZEROS, ZEROS, MODE_BF16));
+    a.emit(mov(first, x));
+    a.emit(mov(count, vectors));
+    repeat(a, count, |a| {
+        load(a, v, first);
+        a.emit(vadd(sum, sum, v, MODE_ACC));
+    });
+    math::sum_lanes(a, ENV, t, sum, scalar);
+    half_mean_square(a, sum, t, settings, [scalar, odd]);
+    a.emit(vadd(mean, sum, sum, MODE_ACC));
+    // `x` less it, and the parts of `w`.
+    a.emit(mov(first, x));
+    a.emit(mov(y, x));
+    a.emit(movxm(weights, local(memory::X)));
+    a.emit(movxm(high_parts, local(memory::TILES)));
+    a.emit(movxm(low_parts, local(memory::TILES) + layer::LOW_PARTS));
+    a.emit(mov(count, vectors));
+    repeat(a, count, |a| {
+        load(a, v, first);
+        a.emit(vsub(v, v, mean, MODE_ACC));
+        store(a, v, y);
+        load(a, v, weights);
+        math::parts(a, ENV, v, parts, [sum, t]);
+        a.emit(vst(parts[0], high_parts, 0));
+        a.emit(padda(high_parts, 32));
+        a.emit(vst(parts[1], low_parts, 0));
+        a.emit(padda(low_parts, 32));
+    });
+    a.emit(padda(settings, 12));
+    let normalize = a.normalize;
+    a.emit(movxm(out, local(memory::Y)));
+    a.emit(movxm(base, local(memory::TILES)));
+    a.emit(call_label(normalize));
+    a.emit(mov(out, x));
+    a.emit(movxm(base, local(memory::TILES) + layer::LOW_PARTS));
+    a.emit(call_label(normalize));
+    // Both, and `b`.
+    a.emit(mov(first, x));
+    a.emit(movxm(y, local(memory::Y)));
+    a.emit(movxm(high_parts, local(memory::Y)));
+    param(a, weights, layer::BIASES);
+    a.emit(mov(count, vectors));
+    repeat(a, count, |a| {
+        load(a, v, first);
+        load(a, sum, high_parts);
+        a.emit(vadd(sum, sum, v, MODE_ACC));
+        load(a, v, weights);
+        a.emit(vadd(sum, sum, v, MODE_ACC));
+        store(a, sum, y);
+    });
+    a.emit(release(lock(lock::Y_FULL), ONE));
+}
+
+/// Words of a [layer norm](command::LAYER_NORM).
+pub mod layer {
+    /// Where the settings of the mean go, then those of the norm, each as
+    /// for [`RMS_NORM`](super::command::RMS_NORM): the mean's with no `eps`.
+    pub const SETTINGS: i32 = 4;
+    /// The address of `b`.
+    pub const BIASES: i32 = 10;
+    /// Bytes from the high parts of `w` to the low ones, in `memory::TILES`.
+    pub const LOW_PARTS: u32 = 1024;
+}
+
 /// See [`command::MATRIX`].
 fn matrix(a: &mut Coder) {
     // The input, in the order it streams: the weights of a norm, `x` and the
@@ -1039,7 +1127,7 @@ fn matrix(a: &mut Coder) {
     }
 
     // Rows of tokens, normalized in place, then split.
-    let [at, out, vectors, settings] = NORMALIZE;
+    let [at, out, vectors, settings, weights] = NORMALIZE;
     let (tokens, row, scalar) = (R(16), R(20), R(9));
     param(a, vectors, 2);
     a.emit(mova(scalar, 6));
@@ -1051,6 +1139,7 @@ fn matrix(a: &mut Coder) {
     a.emit(movxm(at, local(memory::IN[0])));
     a.emit(mov(settings, COMMAND_POINTER));
     a.emit(padda(settings, 20));
+    a.emit(movxm(weights, local(memory::X)));
     let normalize = a.normalize;
     repeat(a, tokens, |a| {
         a.emit(mov(out, at));

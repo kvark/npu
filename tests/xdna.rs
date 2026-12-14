@@ -255,6 +255,18 @@ fn rms_norm() {
     }
 }
 
+#[test]
+fn layer_norm() {
+    for (rows, length) in [(1, 512), (3, 384), (9, 512)] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[rows, length]));
+        let [w, b] = ["w", "b"].map(|name| g.parameter(name, TensorType::f32(&[length])));
+        let y = g.layer_norm(x, w, b, 1e-5);
+        g.set_outputs(&[y]);
+        compare(g, 0, 1e-5);
+    }
+}
+
 /// Lane-wise functions over a wide range, value by value.
 #[test]
 fn ranges() {

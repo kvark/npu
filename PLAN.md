@@ -308,8 +308,22 @@ layer norms and 6 GELUs, which the NPU does not take, its 12 attentions
 (cross attention of one row of `q`, and self attention of keys from the
 CPU), and its logits, of 51865 rows.
 
-1. The decoder of Whisper in fewer segments: layer norms in GEMMs, as RMS
-   norms are, and its attentions.
+Done: layer norms of rows up to 512 on the cores, `f32` weights and all:
+`x` less its mean through the RMS norm's code, by the high `bf16` parts of
+`w` and by the low ones, which add up with `b`. The decoder runs in 19
+segments rather than 37, and a token takes 9.9 ms rather than 12: 6.2 in
+the NPU's segments, each now longer by its operations of 10 to 20 µs, 2.8
+in the logits on the CPU, and 0.8 in attention and GELU. The code of the
+cores' programs is full: 96 bytes are left in the largest, with timing
+and `bf16` activations.
+
+On this NPU the decoder of a token is bound by its operations, not its
+42 MB of weights (1.3 ms): about 100 a token, with the biases on their
+own. Even in one segment, with biases in their GEMMs and logits on the
+NPU, it would take about 5 ms, as the CPU does.
+
+1. The decoder's operations fewer: biases and layer norms in the GEMMs
+   before and after them, which takes room from other code first.
 2. GELU and the biases in the GEMMs that come before them.
 3. Attention's stream of `k` and `v` in `bf16`, from the products that
    write them.
