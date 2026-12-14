@@ -9,7 +9,7 @@
 
 mod tokenizer;
 
-use std::{io::Write as _, path::Path, time::Instant};
+use std::{borrow::Cow, io::Write as _, path::Path, time::Instant};
 
 use npu::{Bf16, DType, Graph, NodeId, Op, Session, SessionDesc, TensorType, Unary};
 use serde_json::Value;
@@ -181,9 +181,11 @@ fn build(c: &Config, tokens: usize, chunks: usize, matrices: DType) -> Graph {
 
 /// A session of `graph` with the model's weights, on the CPU or wherever it
 /// runs best.
-fn session(graph: Graph, desc: &SessionDesc, weights: &Path) -> Session {
+fn session(graph: Graph, desc: &SessionDesc, parameters: &[(String, Cow<[u8]>)]) -> Session {
     let mut session = Session::with_desc(graph, desc);
-    load_weights(&mut session, weights);
+    for (name, bytes) in parameters {
+        session.set_bytes(name, bytes);
+    }
     session
 }
 
@@ -213,35 +215,33 @@ fn argmax(logits: &[f32]) -> u32 {
         .unwrap() as u32
 }
 
-/// Binds every parameter of the session from a safetensors file of `bf16`
-/// ones, quantizing those it takes as `int8`.
-fn load_weights(session: &mut Session, path: &Path) {
-    let data = std::fs::read(path).expect("weights");
+/// Every parameter of a graph from the bytes of a safetensors file of
+/// `bf16` ones, by name, quantizing those it takes as `int8`.
+fn parameters<'a>(graph: &Graph, data: &'a [u8]) -> Vec<(String, Cow<'a, [u8]>)> {
     let header_size = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
     let header: Value = serde_json::from_slice(&data[8..8 + header_size]).expect("header");
-    let parameters: Vec<(String, TensorType)> = (session.graph().nodes().iter())
-        .filter_map(|node| match node.op {
-            Op::Parameter { ref name } => Some((name.clone(), node.ty.clone())),
-            _ => None,
-        })
-        .collect();
-    for (name, ty) in parameters {
-        let info = &header[&name];
+    let parameters = graph.nodes().iter().filter_map(|node| {
+        let Op::Parameter { ref name } = node.op else {
+            return None;
+        };
+        let info = &header[name];
         assert_eq!(info["dtype"], "BF16", "{name}");
         let range = &info["data_offsets"];
         let start = 8 + header_size + range[0].as_u64().unwrap() as usize;
         let end = 8 + header_size + range[1].as_u64().unwrap() as usize;
         let bytes = &data[start..end];
-        match ty.dtype {
+        let bytes = match node.ty.dtype {
             DType::Q8 => {
                 let values: Vec<f32> = (bytes.as_chunks::<2>().0.iter())
                     .map(|&pair| Bf16(u16::from_le_bytes(pair)).to_f32())
                     .collect();
-                session.set_bytes(&name, &npu::quantize_q8(&values, ty.shape[1]));
+                Cow::Owned(npu::quantize_q8(&values, node.ty.shape[1]))
             }
-            _ => session.set_bytes(&name, bytes),
-        }
-    }
+            _ => Cow::Borrowed(bytes),
+        };
+        Some((name.clone(), bytes))
+    });
+    parameters.collect()
 }
 
 fn main() {
@@ -268,7 +268,7 @@ fn main() {
     let config = Config::load(&dir.join("config.json"));
     let tokenizer = tokenizer::Tokenizer::load(&dir.join("tokenizer.json"));
     let matrices = if int8 { DType::Q8 } else { DType::BF16 };
-    let weights = dir.join("model.safetensors");
+    let weights = std::fs::read(dir.join("model.safetensors")).expect("weights");
     let prompt_ids = tokenizer.encode(&prompt);
     let prompt_ids = &prompt_ids[..prompt_ids.len().min(CONTEXT - 1)];
 
@@ -276,7 +276,9 @@ fn main() {
     // filled. Sessions take the whole NPU, one at a time.
     let tokens = prompt_ids.len();
     let chunks = tokens.div_ceil(CHUNK);
-    let mut prefill = session(build(&config, tokens, chunks, matrices), &desc, &weights);
+    let graph = build(&config, tokens, chunks, matrices);
+    let parameters = parameters(&graph, &weights);
+    let mut prefill = session(graph, &desc, &parameters);
     describe(&prefill);
     let start = Instant::now();
     prefill.set("tokens", prompt_ids);
@@ -289,14 +291,17 @@ fn main() {
     let prompt_time = start.elapsed();
     report("Prompt", &prefill, &before);
     let mut token = argmax(prefill.output(0));
-    let caches: Vec<Vec<f32>> = (1..prefill.graph().outputs().len())
-        .map(|i| prefill.output::<f32>(i).to_vec())
+    // The rows of the caches that the prompt filled.
+    let filled = tokens * config.kv_heads * (config.hidden / config.heads);
+    let caches: Vec<Vec<u8>> = (1..prefill.graph().outputs().len())
+        .map(|i| (prefill.output::<f32>(i)[..filled].iter()).flat_map(|v| v.to_le_bytes()))
+        .map(|bytes| bytes.collect())
         .collect();
     drop(prefill);
-    let mut decode = session(build(&config, 1, 1, matrices), &desc, &weights);
+    let mut decode = session(build(&config, 1, 1, matrices), &desc, &parameters);
     for (i, cache) in caches.iter().enumerate() {
         let name = format!("model.layers.{}.{}_cache", i / 2, ["k", "v"][i % 2]);
-        decode.set(&name, cache);
+        decode.set_bytes_at(&name, 0, cache);
     }
 
     print!("{prompt}");
