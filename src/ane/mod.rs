@@ -145,7 +145,10 @@ fn supported(graph: &Graph, id: NodeId, absorbed: &[bool]) -> bool {
         Op::Unary(Unary::Silu) => value(i[0]),
         Op::RmsNorm { .. } => value(i[0]) && parameter(i[1]),
         Op::Rope { .. } => value(i[0]) && shape(id)[2] % 2 == 0,
-        Op::Attention { causal: true } => {
+        Op::Attention {
+            causal: true,
+            window: 0,
+        } => {
             let fresh = absorbed[i[1] as usize];
             let rows = shape(i[1])[0] + if fresh { shape(i[0])[0] } else { 0 };
             value(i[0])
@@ -190,7 +193,11 @@ fn plan(graph: &Graph) -> (Vec<Step>, Vec<Segment>) {
                 && users[id].iter().all(|&user| {
                     let attention = graph.node(user);
                     let i = &attention.inputs;
-                    attention.op == (Op::Attention { causal: true })
+                    attention.op
+                        == (Op::Attention {
+                            causal: true,
+                            window: 0,
+                        })
                         && i[0] != id as NodeId
                         && (i[1] == id as NodeId || i[2] == id as NodeId)
                         && root(i[3]) == root(pos)
@@ -511,7 +518,10 @@ impl Backend {
             | Op::Unary(Unary::Silu)
             | Op::RmsNorm { .. }
             | Op::Rope { .. }
-            | Op::Attention { causal: true } => "shapes or types the Neural Engine does not take",
+            | Op::Attention {
+                causal: true,
+                window: 0,
+            } => "shapes or types the Neural Engine does not take",
             Op::Write => "a write no attention on the Neural Engine takes in",
             _ => "no Neural Engine operation",
         };
