@@ -1,8 +1,9 @@
 # npu
 
-Runs neural networks on NPUs: AMD XDNA (Ryzen AI) without a vendor runtime or
-compiler, the Apple Neural Engine on macOS and iOS without Core ML, and the
-Hexagon DSP of Qualcomm chips without the Hexagon SDK.
+Runs neural networks on NPUs: AMD XDNA (Ryzen AI) and Intel's NPU 4 (Lunar
+Lake) without a vendor runtime or compiler, the Apple Neural Engine on macOS
+and iOS without Core ML, and the Hexagon DSP of Qualcomm chips without the
+Hexagon SDK.
 
 Models are graphs of tensor operations in a small public [IR](src/ir.rs):
 products and convolutions, norms, rope and attention, functions of each value,
@@ -10,11 +11,12 @@ reductions of rows, and moves of data. Each is an operation of OpenVINO and of
 Apple's MIL, or a few of them, and the CPU defines what it computes. A
 `Session` lowers a graph for the device it finds at run time. On XDNA, the
 machine code of the cores, the array setup and every data transfer are
-generated in Rust, when the session is made, and so is the DSP's shared
-object on Hexagon; on the Neural Engine, programs are generated in Apple's
-MIL and compiled by the system. There is nothing to
-build ahead for a device, and nothing to install but the kernel driver. The
-CPU runs what the device does not, and `Session::cpu_operations` says why.
+generated in Rust, when the session is made, and so are the inferences
+Intel's firmware runs, with the code of its SHAVE cores, and the DSP's
+shared object on Hexagon; on the Neural Engine, programs are generated in
+Apple's MIL and compiled by the system. There is nothing to build ahead for
+a device, and nothing to install but the kernel driver. The CPU runs what
+the device does not, and `Session::cpu_operations` says why.
 
 ```rust
 let mut g = Graph::new();
@@ -66,6 +68,18 @@ average over 300 tokens:
 | `bf16` | 0.18 s, then 89, 86 | 0.57 s, then 89, 82 |
 | `int8` | 0.19 s, then 143, 133 | 0.58 s, then 152, 135 |
 
+On a Core Ultra 5 226V (Lunar Lake), the NPU runs the matrix products, an
+inference per run of them, and the CPU the rest. The text is the same as the
+CPU's, in every mode. A prompt of 550 tokens, then tokens/s on average over
+300 tokens (from run to run, these vary by up to 10):
+
+| | NPU | NPU, `--bf16-activations` | CPU |
+|---|---|---|---|
+| `bf16` | 0.48 s, then 40 | 0.36 s, then 42 | 1.08 s, then 64 |
+| `int8` | 0.49 s, then 39 | 0.35 s, then 41 | 1.07 s, then 83 |
+
+So the NPU takes prompts, and the CPU generates faster.
+
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
 300 tokens: 179 tokens/s on average (the CPU: 124). On an iPhone SE (3rd
@@ -116,6 +130,45 @@ HX 370, `int8` ones 1.14 ms.
 
 Needs read and write access to `/dev/accel/accel0`, usually through the
 `render` group. Tests compare the NPU with the CPU: `cargo test --release`.
+
+## Intel NPU 4
+
+The `intel_vpu` driver (in Linux since 6.3) runs jobs of the NPU's firmware
+directly: no OpenVINO, no Level Zero, no compiler. A session encodes each run
+of matrix products into an inference ([`inference`](src/ivpu/inference.rs))
+whose workloads the firmware manages itself: two DMA engines, the DPU of
+each of 5 tiles (one of 6 is fused off), and the barriers between them.
+Products are 1×1 convolutions on the DPUs, whose registers
+([`dpu`](src/ivpu/dpu.rs)) are set from Rust. The
+[`pipeline`](src/ivpu/pipeline.rs) spreads output channels over the tiles.
+It broadcasts each block of activations to all of them, and streams weights
+through three buffers per tile, so loads overlap products: about 2 TFLOPS
+on a product of 2048³, and 39 GB/s of weights for a single row.
+
+The DPUs multiply `bf16` into `f32` sums. Weights become `bf16` as they are
+set, `int8` ones exactly, with their scales in the weights tables.
+Activations are rounded to `bf16` by the DMA engine with
+`--bf16-activations`. Otherwise they go in two `bf16` parts that sum to them,
+which the host splits before an inference, so results follow the CPU's to
+about 1e-5. For a few rows the parts are stacked and the host adds their
+results, so weights are read once.
+
+Sums and products of values between products of `bf16` activations run on
+the first SHAVE core of each tile, in `f32`, so that the products stay in
+one inference. The core runs our own runtime and kernels, generated in Rust
+([`shave`](src/ivpu/shave.rs)) from an encoding of its instructions found
+by probing it: the runtime takes tasks off the core's FIFO, waits for their
+barriers, calls the kernel and posts. A product, a sum of 512×576 values
+and another product take 0.45 ms so, and 0.92 ms with the sum on the CPU,
+between two inferences.
+
+The rest of the graph runs on the CPU, between inferences. Generating is
+bound by those: each takes about 130 µs, of which about 60 are the
+firmware's. Columns of activations must be a multiple of 16.
+
+Needs read and write access to `/dev/accel/accel0`, usually through the
+`render` group. Tests compare the NPU with the CPU: `cargo test --release
+--test ivpu`.
 
 ## Apple Neural Engine
 

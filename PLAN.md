@@ -355,7 +355,7 @@ discrete GPU, a driver that refuses), the same interface copies.
 | System | NPU side | GPU side, in blade | State |
 |---|---|---|---|
 | Linux, AMD XDNA and Radeon | The pool as a DMA-BUF (`PRIME_HANDLE_TO_FD`); or host memory of the process, as a buffer of the user's (`amdxdna_drm_va_tbl`) | `External(Dma)`, or `HostAllocation` | Works: the pool as a DMA-BUF, which RADV imports (kernel 7.0, blade 0.9) |
-| Linux, Intel NPU and GPU | DMA-BUF of its `accel` driver | `External(Dma)` | Needs a backend; the driver's part to check |
+| Linux, Intel NPU and GPU | DMA-BUF of its `accel` driver | `External(Dma)` | The pool as a DMA-BUF, which maps the session's values; not tried with a GPU |
 | macOS, Neural Engine and Apple GPU | Its IOSurfaces, which hold `fp16` in rows of its own | A buffer over the surface's memory | `External` is not implemented for Metal; `npu` copies `f32` in and out today |
 | Windows | None: no backend there | `Win32` handles | With a backend, shared heaps of D3D12 for the NPUs it shows as compute devices |
 
@@ -386,7 +386,7 @@ pool.
 2. A graph of SmolLM2 across the GPU and the NPU, timed against each alone.
 3. blade: `External` for Metal. `npu`: the Neural Engine's surfaces
    exported, with their layout.
-4. Intel and Windows, as their backends come.
+4. Intel, then Windows as its backend comes.
 
 For SmolLM2 a value is 1 MB, so copies are not what it saves: it lets each
 device take the operations it is best at. Whether this GPU beats the CPU at
@@ -425,3 +425,41 @@ The search takes 1 ms for SmolLM2 and 20 to 40 for Whisper's encoder.
 2. Graphs at random against the CPU, for lowering as it generalizes.
 3. Estimates of products of few tokens on the CPU, which take twice as long
    as the stream of their weights.
+
+## 8. Intel NPU 4
+
+Numbers of 2026-12-14 on a Core Ultra 5 226V (Lunar Lake, 5 tiles),
+measured. Of SmolLM2, the NPU takes only the matrix products, an inference
+per run of them. Over a prompt of 560 tokens, the NPU is busy for about 90
+ms of 0.44 s, and the CPU's attention and norms take the rest. A token takes
+about 120 inferences, each about 130 µs: a minimal one is 63 µs on the NPU
+and 65 on the host. Since 2026-12-15 the CPU generates faster, at 64
+tokens/s in `bf16` against about 40: until a layer is one inference,
+sessions should leave tokens to it by estimates of both, as on XDNA.
+
+1. **Fewer inferences per token.** Norms, rope, silu and residuals on the
+   NPU, so that a layer is one inference, then the whole model is. The
+   DPU's PPE has only scale, bias, PReLU and clamp, so exp, sigmoid and
+   rsqrt need the SHAVE cores. Intel builds their code with its own
+   closed tools, and their instructions are not documented. The firmware
+   brings no runtime for them either: an inference embeds its own. Ours,
+   and kernels of sums and products in `f32`, are now generated in Rust
+   and run between products of `bf16` activations, on the first core of
+   each tile, whose FIFOs are at the same addresses: as fast as DMA brings
+   their operands, about 0.5 ns a value against the CPU's 0.85, but an
+   inference with them takes about 40 µs more, so only where they spare
+   one. SmolLM2's residuals feed norms, so they stay on the CPU. Next:
+   reductions, rsqrt and the vector unit's exp and sigmoid, which take
+   `fp16`, for norms and silu. This counts most for generating.
+2. **Attention on the NPU**, as products of the cache's rows, for the
+   prompt. Then the prompt is bound by the DPUs.
+3. **Fewer bytes of weights.** Decode reads 39 GB/s of `bf16` weights.
+   The DPU takes integer weights against float activations only through a
+   palette of 16 values, for indices of 1, 2 or 4 bits. So `int8` weights
+   stay `bf16`: tried as `int8` and as `uint8` with a zero point, against
+   `bf16` or `fp16`, they give wrong sums. The IR's `Q4` weights would read
+   a quarter of the bytes, but their scale and zero point for each block of
+   32 columns fit neither the palette nor the weights tables, which hold a
+   scale for each output channel.
+4. **The output in `bf16`** for products whose consumer rounds anyway, and
+   the `16×16` cuboid of the ODU.
