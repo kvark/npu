@@ -297,10 +297,18 @@ fn arch_of(pci_id: [u16; 3]) -> Option<Arch> {
 /// them, see `core2p::products_int8`: signed bytes, for each 8 columns two
 /// matrices of 8 columns by 8 rows, a row of 8 columns at a time.
 fn int8_tiles(values: &[u8], first: usize, columns: usize, block: &mut [u8]) {
-    for (i, value) in block.iter_mut().enumerate() {
-        let row = 8 * (i / 64 % 2) + i % 8;
-        let column = 8 * (i / 128) + i % 64 / 8;
-        *value = values[(first + row) * columns + column];
+    // Value `i`: row `8 (i / 64 % 2) + i % 8` and column
+    // `8 (i / 128) + i % 64 / 8`.
+    let rows = &values[first * columns..][..core::BLOCK * columns];
+    let mut bytes = block.iter_mut();
+    for group in (0..columns).step_by(8) {
+        for half in rows.chunks_exact(8 * columns) {
+            for column in group..group + 8 {
+                for row in half.chunks_exact(columns) {
+                    *bytes.next().unwrap() = row[column];
+                }
+            }
+        }
     }
 }
 
@@ -758,26 +766,29 @@ impl Backend {
         let ty = &graph.node(id).ty;
         let (rows, columns) = (ty.shape[0], ty.shape[1]);
         let block = core::BLOCK * columns;
-        // The NPU sees them once it runs next, see `start`.
-        let write = |offset: usize, bytes: &[u8]| {
+        let (weights, size) = (self.weights.data() as usize, self.weights.size() as usize);
+        // The NPU sees them once it runs next, see `start`: `changed` covers
+        // them.
+        let write = |changed: &mut (usize, usize), offset: usize, bytes: &[u8]| {
             if bytes.is_empty() {
                 return;
             }
             let end = offset + bytes.len();
-            assert!(end <= self.weights.size() as usize, "Past the weights");
-            let target = unsafe { self.weights.data().add(offset) };
+            assert!(end <= size, "Past the weights");
+            // Placements take bytes of their own, whatever thread writes them.
+            let target = unsafe { (weights as *mut u8).add(offset) };
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len()) };
-            let (first, last) = self.changed.get();
-            self.changed.set((first.min(offset), last.max(end)));
+            *changed = (changed.0.min(offset), changed.1.max(end));
         };
         let (scales, values) = data.split_at(rows * 4 * (ty.dtype == DType::Q8) as usize);
-        for placement in placements {
+        let arch = self.arch;
+        let place = |placement: &lower::Placement, changed: &mut (usize, usize)| {
             let first = placement.block * core::BLOCK;
             let gemm = placement.steps.is_some();
             // GEMMs of 4-bit rows take the entries of the blocks of columns
             // of each step where the scales of `int8` ones go.
             let mut entries = Vec::new();
-            let bytes = match (ty.dtype, self.arch) {
+            let bytes = match (ty.dtype, arch) {
                 (DType::Q4, _) => {
                     let mut bytes = vec![0; core::block_bytes(DType::Q4, columns)];
                     q4_block(values, rows, columns, first, &mut bytes);
@@ -826,7 +837,7 @@ impl Backend {
                 Some(steps) => {
                     let chunks = bytes.chunks(core::CHUNK_BYTES).skip(steps.first);
                     for (step, chunk) in chunks.take(steps.count).enumerate() {
-                        write(placement.offset + step * steps.stride, chunk);
+                        write(changed, placement.offset + step * steps.stride, chunk);
                         let scales = match ty.dtype {
                             DType::Q4 => {
                                 let at = (steps.first + step) * core::Q4_STEP_ENTRIES;
@@ -834,15 +845,40 @@ impl Backend {
                             }
                             _ => scales,
                         };
-                        write(placement.scales + step * steps.stride, scales);
+                        write(changed, placement.scales + step * steps.stride, scales);
                     }
                 }
                 None => {
-                    write(placement.offset, &bytes);
-                    write(placement.scales, scales);
+                    write(changed, placement.offset, &bytes);
+                    write(changed, placement.scales, scales);
                 }
             }
+        };
+        // Blocks go to places of their own, so the CPU's threads share the
+        // blocks of a large parameter.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mut changed = self.changed.get();
+        if data.len() < 1 << 20 || threads == 1 {
+            placements.iter().for_each(|p| place(p, &mut changed));
+        } else {
+            let (place, share) = (&place, placements.len().div_ceil(threads));
+            std::thread::scope(|scope| {
+                let parts: Vec<_> = (placements.chunks(share))
+                    .map(|part| {
+                        scope.spawn(move || {
+                            let mut changed = (usize::MAX, 0);
+                            part.iter().for_each(|p| place(p, &mut changed));
+                            changed
+                        })
+                    })
+                    .collect();
+                for part in parts {
+                    let (first, end) = part.join().unwrap();
+                    changed = (changed.0.min(first), changed.1.max(end));
+                }
+            });
         }
+        self.changed.set(changed);
     }
 
     fn start(&mut self, instructions: Buffer, words: u32) -> SyncPoint {
