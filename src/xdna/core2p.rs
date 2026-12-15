@@ -86,7 +86,7 @@ struct Coder {
     reciprocal: Label,
     int8: Int8,
     parts: i32,
-    partner: Option<u32>,
+    partner: bool,
 }
 
 impl std::ops::Deref for Coder {
@@ -147,14 +147,12 @@ const U: Reg = Dm(4);
 const XS: [Reg; 3] = [X(0), X(1), X(2)];
 const YS: [Reg; 3] = [X(3), X(4), X(5)];
 
-/// The program, for the settings of a session.
-pub fn program(desc: &SessionDesc) -> Core {
-    let (code, routines) = build(desc, None);
-    let (_, theirs) = build(desc, Some(0));
-    let delta = theirs[0].wrapping_sub(routines[0]);
-    let (partner, theirs) = build(desc, Some(delta));
-    let apart = theirs.map(|address| address.wrapping_sub(delta));
-    assert_eq!(apart, routines, "Routines apart");
+/// The program, for the settings of a session and the kernels it takes, see
+/// [`core::program`](super::core::program).
+pub fn program(desc: &SessionDesc, kernels: u32) -> Core {
+    let (code, routines) = build(desc, false, kernels);
+    let (partner, theirs) = build(desc, true, kernels);
+    assert_eq!(theirs, routines, "Routines apart");
     Core {
         code,
         partner,
@@ -248,7 +246,7 @@ fn marks(a: &mut Assembler, marks: Marks) {
     a.emit(ret());
 }
 
-fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES]) {
+fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROUTINES]) {
     let mut assembler = Assembler::new(Arch::Aie2p);
     let routines = [(); ROUTINES].map(|_| assembler.label());
     let normalize_rows = assembler.label();
@@ -259,7 +257,7 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
         chunk: assembler.label(),
         sum: assembler.label(),
     };
-    let counted = (desc.timing && partner.is_none()).then(|| Marks {
+    let counted = (desc.timing && !partner).then(|| Marks {
         open: assembler.label(),
         acquire: assembler.label(),
     });
@@ -274,6 +272,26 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
         parts: if desc.bf16_activations { 1 } else { 2 },
         partner,
     };
+    // Routines first, as on AIE2.
+    let start = a.label();
+    a.emit(jump(start));
+    let label = |r: Routine| routines[r as usize];
+    a.bind(label(Routine::Identity));
+    a.emit(vmov_dm(D, B));
+    a.emit(ret());
+    a.bind(label(Routine::Add));
+    a.emit(vadd(D, A, B, MODE));
+    a.emit(ret());
+    // Silu of `B` is that of `A` by 1.
+    a.bind(label(Routine::Silu));
+    a.emit(vmov_dm(A, B));
+    math2p::load_acc(&mut a, ENV, B, math2p::ONE);
+    a.bind(label(Routine::SiluMul));
+    silu(&mut a);
+    a.bind(label(Routine::Mul));
+    math2p::multiply(&mut a, ENV, D, A, B, T);
+    a.emit(ret());
+    a.bind(start);
     a.emit(mova(R(6), ROUND_TO_EVEN));
     a.emit(mov_rounding(R(6)));
     a.emit(mov_sign(false, false));
@@ -326,8 +344,8 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     // Cores take attention to their partners, which take GEMMs with no
     // chunks to drop. Both drop the chunks of the rest, as on AIE2.
     type Kernel = fn(&mut Coder);
-    let kernels: &[(u32, Kernel)] = match partner {
-        None => &[
+    let all: &[(u32, Kernel)] = match partner {
+        false => &[
             (command::MATRIX, matrix),
             (command::GEMM, gemm),
             (command::MAP, map),
@@ -336,15 +354,17 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
             (command::LOAD, load_values),
             (command::TIMES, times),
         ],
-        Some(_) => &[(command::ATTENTION, attention), (command::GEMM, gemm)],
+        true => &[(command::ATTENTION, attention), (command::GEMM, gemm)],
     };
+    let taken = |&(id, _): &(u32, Kernel)| kernels >> id & 1 != 0;
+    let kernels: Vec<_> = all.iter().copied().filter(taken).collect();
     let (labels, finish, drops) = (
         kernels.iter().map(|_| a.label()).collect::<Vec<_>>(),
         a.label(),
         a.label(),
     );
     for (&(id, _), &label) in kernels.iter().zip(&labels) {
-        if partner.is_some() && id == command::GEMM {
+        if partner && id == command::GEMM {
             chunks_to_drop(&mut a);
             a.emit(jnz(low_half, drops));
         }
@@ -367,23 +387,6 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     }
     open(&mut a, timing::IDLE);
     a.emit(jump(top));
-
-    let label = |r: Routine| routines[r as usize];
-    a.bind(label(Routine::Identity));
-    a.emit(vmov_dm(D, B));
-    a.emit(ret());
-    a.bind(label(Routine::Add));
-    a.emit(vadd(D, A, B, MODE));
-    a.emit(ret());
-    // Silu of `B` is that of `A` by 1.
-    a.bind(label(Routine::Silu));
-    a.emit(vmov_dm(A, B));
-    math2p::load_acc(&mut a, ENV, B, math2p::ONE);
-    a.bind(label(Routine::SiluMul));
-    silu(&mut a);
-    a.bind(label(Routine::Mul));
-    math2p::multiply(&mut a, ENV, D, A, B, T);
-    a.emit(ret());
     a.bind(normalize_rows);
     normalize(&mut a);
     a.emit(ret());
@@ -454,8 +457,8 @@ fn each_own_chunk(a: &mut Coder, chunks: Reg, p: Reg, body: impl FnOnce(&mut Cod
         let other = a.label();
         a.emit(lt(first, chunks, count));
         let skip = match a.partner {
-            None => jz(first, other),
-            Some(_) => jnz(first, other),
+            false => jz(first, other),
+            true => jnz(first, other),
         };
         a.emit(skip);
         body(a);
@@ -1584,10 +1587,6 @@ fn gemm_rows(a: &mut Coder) {
     param(a, residual, 10);
     param(a, int8, 9);
     param(a, routine, 8);
-    if let Some(delta) = a.partner {
-        a.emit(movxm(scalar, delta));
-        a.emit(add(routine, routine, scalar));
-    }
     // The products of a block take 256 bytes for each 4 tokens.
     param(a, a_step, 2);
     a.emit(mova(scalar, 8));

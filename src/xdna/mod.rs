@@ -447,10 +447,9 @@ impl Backend {
                 .unwrap()
         };
 
-        let core = core::program(desc, arch);
         // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
         // tells which nodes depend on it.
-        let mut lowerer = Lowerer::new(graph, pool_size, &core.routines, arch);
+        let mut lowerer = Lowerer::new(graph, pool_size, &core::routines(desc, arch), arch);
         if desc.bf16_activations {
             lowerer.take_full_attention(graph);
             let host = |id| matches!(lowerer.lower(graph, offsets, id, &|_| 0), Lowered::Cpu);
@@ -537,7 +536,16 @@ impl Backend {
         let operations: Vec<&Operation> = (segments.iter().flatten())
             .flat_map(|(_, _, operations)| operations)
             .collect();
-        let mut planned = transport::plan(&operations, &host_read, &states).into_iter();
+        let planned = transport::plan(&operations, &host_read, &states);
+        let loads = planned
+            .iter()
+            .flat_map(|p| p.loads.iter().map(|(load, _)| load));
+        let core = core::program(
+            desc,
+            arch,
+            lower::kernels(operations.iter().copied().chain(loads)),
+        );
+        let mut planned = planned.into_iter();
 
         let hw = context
             .create_hw_context(HwContextDesc {
