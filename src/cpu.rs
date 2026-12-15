@@ -538,7 +538,7 @@ fn work_in(pool: &Pool) {
 
 /// Runs `f` on `threads` threads at once, each with its seat, this one with
 /// seat 0.
-fn on_threads(threads: usize, f: &(dyn Fn(usize) + Sync)) {
+pub(crate) fn on_threads(threads: usize, f: &(dyn Fn(usize) + Sync)) {
     let pool = pool();
     let caller = match threads > 1 {
         true => pool.caller.try_lock().ok(),
@@ -583,7 +583,8 @@ fn on_threads(threads: usize, f: &(dyn Fn(usize) + Sync)) {
     assert!(ok && !round.panicked, "A thread of the pool panicked");
 }
 
-fn threads_for(count: usize, work: usize) -> usize {
+/// Threads for `count` pieces of `work` in all.
+pub(crate) fn threads_for(count: usize, work: usize) -> usize {
     threads().min(count).min(work / MIN_WORK_PER_THREAD).max(1)
 }
 

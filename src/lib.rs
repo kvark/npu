@@ -2,9 +2,9 @@
 //!
 //! Models are expressed in an operation-based [IR](ir) and run by a
 //! [`Session`]. Neural processing units are driven without a vendor runtime:
-//! AMD XDNA through the `amdxdna` kernel driver on Linux, and the Apple
-//! Neural Engine through its system framework on macOS and iOS. The host CPU
-//! runs whatever a device cannot.
+//! AMD XDNA through the `amdxdna` kernel driver and Intel's NPU 4 through
+//! `intel_vpu` on Linux, and the Apple Neural Engine through its system
+//! framework on macOS and iOS. The host CPU runs whatever a device cannot.
 //!
 //! Resources of the XDNA driver follow the
 //! [blade](https://github.com/kvark/blade) conventions: they are plain `Copy`
@@ -20,6 +20,10 @@ mod cpu;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod hexagon;
 pub mod ir;
+#[cfg(target_os = "linux")]
+mod ivpu;
+#[cfg(target_os = "linux")]
+mod linux;
 mod session;
 #[cfg(target_os = "linux")]
 mod xdna;
@@ -30,7 +34,7 @@ use ane as device;
 #[cfg(target_os = "android")]
 use hexagon as device;
 #[cfg(target_os = "linux")]
-use xdna as device;
+use linux as device;
 
 use std::fmt;
 
