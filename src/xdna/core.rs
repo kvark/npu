@@ -202,13 +202,12 @@ pub mod command {
     /// per unit, units, the routine, the kind of weights, see
     /// [`weight_kind`](super::weight_kind), chunks of the residual, which
     /// is then `A`, the address of the output, the settings of an RMS norm
-    /// of `x` or zeros, as for `RMS_NORM` (on AIE2 alone), and for programs
-    /// that round `x` to
-    /// `bf16`, [`gemm`](super::gemm) flags. See
+    /// of `x` or zeros, as for `RMS_NORM` (on AIE2 alone), and
+    /// [`gemm`](super::gemm) flags. See
     /// [`gemm_output`](super::gemm_output).
     ///
-    /// The weights of the norm stream first, then the residual, into the
-    /// output. Then every step: the step's columns of `x`, a row of each
+    /// The weights of the norm or the bias stream first, then the residual,
+    /// into the output. Then every step: the step's columns of `x`, a row of each
     /// token after the other, the scales, and a chunk of each block, as for
     /// `MATRIX`; for 4-bit rows, a chunk of entries before each
     /// [`Q4_GROUP`](super::Q4_GROUP) blocks. Products of the norm's tokens
@@ -233,12 +232,21 @@ pub mod command {
     pub const LAYER_NORM: u32 = 10;
 }
 
-/// Flags of a [GEMM](command::GEMM) in programs that round `x` to `bf16`.
+/// Flags of a [GEMM](command::GEMM): in programs that round `x` to `bf16`,
+/// the first two; and in the high half, chunks of a bias of the columns
+/// that the task makes, in `f32`, which streams after the weights of the
+/// norm, if none, to `memory::X`, and adds to the products of each token.
 pub mod gemm {
+    /// The word of the flags.
+    pub const FLAGS: i32 = 15;
     /// `x` streams in `bf16`, rounded to the nearest, ties to even.
     pub const X_BF16: u32 = 1;
     /// The output is in `bf16`: rows of tokens of 16 values a unit.
     pub const OUTPUT_BF16: u32 = 2;
+    /// Where the chunks of the bias are.
+    pub const BIAS_SHIFT: i32 = 16;
+    /// Columns of a bias, at most: it takes the place of a norm's weights.
+    pub const BIAS_COLUMNS: usize = (super::memory::TILES - super::memory::X) as usize / 4;
 }
 
 /// Blocks of `int8` rows whose scales fill a chunk.
@@ -344,7 +352,8 @@ pub fn input_bytes(command: &[u32]) -> usize {
                 0
             };
             let scales = gemm_scales(word(9) as u32, word(4));
-            norm + 2 * word(10) + word(1) * (2 * word(3) + scales + word(4))
+            let bias = word(gemm::FLAGS as usize) >> gemm::BIAS_SHIFT;
+            norm + bias + 2 * word(10) + word(1) * (2 * word(3) + scales + word(4))
         }
         other => panic!("No command {other}"),
     };
@@ -628,7 +637,8 @@ pub fn input_address(index: usize, offset: usize) -> u32 {
 /// The program, for the settings of a session, the cores' architecture and
 /// the kernels it takes: bit `id` for each command that the session sends,
 /// that of [`command::ROPE`] for ropes in products too, and [`Q4_KERNEL`]
-/// for products of 4-bit rows.
+/// for products of 4-bit rows. Not all kernels fit together: those of a
+/// model do.
 pub fn program(desc: &SessionDesc, arch: Arch, kernels: u32) -> Core {
     if arch == Arch::Aie2p {
         return super::core2p::program(desc, kernels);
@@ -1322,6 +1332,11 @@ fn gemm(a: &mut Coder) {
     a.emit(lshl(chunks, chunks, R(7)));
     copy_input(a, chunks, memory::X);
     a.bind(plain);
+    let unbiased = a.label();
+    gemm_bias(a, chunks, R(7));
+    a.emit(jz(chunks, unbiased));
+    copy_input(a, chunks, memory::X);
+    a.bind(unbiased);
     param(a, chunks, 10);
     a.emit(jz(chunks, residual));
     a.emit(lda(P(3), COMMAND_POINTER, 4 * 11));
@@ -1381,6 +1396,13 @@ fn gemm(a: &mut Coder) {
 
 /// The first of the words of the settings of a GEMM's norm.
 const NORM: i32 = 12;
+
+/// `chunks` of a GEMM's bias, through `scalar`.
+fn gemm_bias(a: &mut Coder, chunks: Reg, scalar: Reg) {
+    param(a, chunks, gemm::FLAGS);
+    a.emit(mova(scalar, -gemm::BIAS_SHIFT));
+    a.emit(lshl(chunks, chunks, scalar));
+}
 
 /// `count` = blocks of a GEMM times its tokens / 4, through `scalar`.
 fn gemm_tiles(a: &mut Coder, count: Reg, scalar: Reg) {
@@ -1565,7 +1587,7 @@ fn gemm_parts(a: &mut Coder) {
     let done = a.label();
     if a.parts == 1 {
         let (flags, split) = (R(14), a.label());
-        param(a, flags, 15);
+        param(a, flags, gemm::FLAGS);
         a.emit(mova(R(15), 31));
         a.emit(lshl(flags, flags, R(15)));
         a.emit(jz(flags, split));
@@ -1826,9 +1848,11 @@ fn gemm_rows(a: &mut Coder) {
     // Whether the output is in `bf16`.
     let narrow = R(8);
     if a.parts == 1 {
-        param(a, narrow, 15);
-        a.emit(mova(scalar, -1));
-        a.emit(lshl(narrow, narrow, scalar));
+        param(a, narrow, gemm::FLAGS);
+        for shift in [30, -31] {
+            a.emit(mova(scalar, shift));
+            a.emit(lshl(narrow, narrow, scalar));
+        }
     }
     param(a, stride, 5);
     param(a, blocks, 6);
@@ -1868,6 +1892,13 @@ fn gemm_rows(a: &mut Coder) {
     a.emit(mov(a_token, stride));
     a.emit(mov(y_step, row));
     a.bind(paired);
+    // The bias of each unit, or zero.
+    let (bias, unbiased) = (P(1), a.label());
+    gemm_bias(a, scalar, R(17));
+    a.emit(mov(bias, scalar));
+    a.emit(jz(scalar, unbiased));
+    a.emit(movxm(bias, local(memory::X)));
+    a.bind(unbiased);
     param(a, units, 7);
     repeat(a, units, |a| {
         a.emit(mov(b, b_unit));
@@ -1893,6 +1924,13 @@ fn gemm_rows(a: &mut Coder) {
         a.emit(mova(scalar, 1));
         a.emit(lshl(tokens, tokens, scalar));
         let outputs = |a: &mut Coder| {
+            let unbiased = a.label();
+            a.emit(mov(scalar, bias));
+            a.emit(jz(scalar, unbiased));
+            load_at(a, Bm(8), bias, 0);
+            a.emit(vadd(B, B, Bm(8), MODE_ACC));
+            a.emit(vadd(B2, B2, Bm(8), MODE_ACC));
+            a.bind(unbiased);
             a.emit(mov(P(4), routine));
             a.emit(call(P(4)));
             for d in [D2, D] {
@@ -1949,6 +1987,11 @@ fn gemm_rows(a: &mut Coder) {
             outputs(a);
         });
         a.bind(unit_done);
+        let unbiased = a.label();
+        a.emit(mov(scalar, bias));
+        a.emit(jz(scalar, unbiased));
+        a.emit(padda(bias, 64));
+        a.bind(unbiased);
         a.emit(add(b_unit, b_unit, b_step));
         a.emit(add(a_unit, a_unit, a_step));
         a.emit(add(y_unit, y_unit, y_step));
@@ -3257,26 +3300,34 @@ const fn chunks_of_block() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    /// Assembling checks registers, and that the code fits.
+    use super::command::*;
+
+    /// Assembling checks registers, and that the code fits: of the kernels
+    /// of a language model, and of an encoder and a decoder, as Whisper's.
     #[test]
     fn assembles() {
-        use super::command::{GEMM, MATRIX};
+        let language = [MATRIX, GEMM, MAP, RMS_NORM, ROPE, ATTENTION];
+        let whisper = [MATRIX, GEMM, MAP, LAYER_NORM, ATTENTION, FULL_ATTENTION];
         let q4 = 1 << super::Q4_KERNEL;
-        for (timing, bf16_activations) in [(false, false), (true, false), (true, true)] {
-            for arch in [super::Arch::Aie2, super::Arch::Aie2p] {
-                let desc = crate::SessionDesc {
-                    timing,
-                    bf16_activations,
-                    ..Default::default()
-                };
-                // Products of 4-bit rows take MATRIX or GEMM, not both, in
-                // programs of every kernel that count their time with `x`
-                // in `bf16`: 32 bytes short.
-                let kernels = match timing && bf16_activations {
-                    true => vec![!q4, !(1 << MATRIX), !(1 << GEMM)],
-                    false => vec![!q4, u32::MAX],
-                };
-                for kernels in kernels {
+        let kernels =
+            |ids: &[u32]| (ids.iter().chain(&[LOAD, TIMES])).fold(0, |k, &id| k | 1 << id);
+        for kernels in [
+            kernels(&language),
+            kernels(&language) | q4,
+            kernels(&whisper),
+        ] {
+            for (timing, bf16_activations) in [(false, false), (true, false), (true, true)] {
+                // Products of 4-bit rows that count their time with `x` in
+                // `bf16` take MATRIX or GEMM, not both: 32 bytes short.
+                if kernels & q4 != 0 && timing && bf16_activations {
+                    continue;
+                }
+                for arch in [super::Arch::Aie2, super::Arch::Aie2p] {
+                    let desc = crate::SessionDesc {
+                        timing,
+                        bf16_activations,
+                        ..Default::default()
+                    };
                     super::program(&desc, arch, kernels);
                 }
             }

@@ -417,11 +417,20 @@ So the CPU takes SmolLM2's short prompts (19 ms rather than 32) and
 Whisper's decoder (5 ms a token rather than 9.9), and the NPU the rest.
 The search takes 1 ms for SmolLM2 and 20 to 40 for Whisper's encoder.
 
+Done: biases of GEMMs on AIE2 in their products, which stream to the cores'
+memory once and add to the products of each token. A task streams three
+inputs at most, so a product with a bias takes neither a norm nor a
+residual, and goes alone. Whisper base's encoder takes 364 ms rather than
+380, 246 rather than 260 in `bf16`. Each session's programs take only its
+kernels, so the test of their size takes those of a language model, and of
+Whisper, not all.
+
 1. Fusion as data: GEMMs with a norm before them and steps after them
-   (biases by column, residuals, a function, `bf16` out), and a streaming
+   (residuals after biases, a function, `bf16` out), and a streaming
    kernel of lane-wise operations, generated for each session. They take
    the place of `End`, the routines of maps and the limits of operations
-   on lane-wise nodes.
+   on lane-wise nodes. A residual after a bias needs a fourth input of a
+   task, or the bias in the stream of another.
 2. Graphs at random against the CPU, for lowering as it generalizes.
 3. Estimates of products of few tokens on the CPU, which take twice as long
    as the stream of their weights.

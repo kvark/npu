@@ -161,11 +161,16 @@ pub(super) struct Table {
     pub pos: NodeId,
 }
 
+/// An add of a vector of a product's columns, and the vector.
+type Bias = (NodeId, NodeId);
+
 /// Matrix products of one input.
 struct Linear {
     products: Vec<NodeId>,
     /// An RMS norm that the input comes from.
     norm: Option<NodeId>,
+    /// For a GEMM of one product and no norm, see [`Bias`].
+    bias: Option<Bias>,
     end: End,
     /// Tokens of a group at most.
     tokens: usize,
@@ -582,17 +587,28 @@ fn linears(
         let operands = node.inputs[..] == [silu, up] || node.inputs[..] == [up, silu];
         (matches!(node.op, Op::Mul) && operands && only_user(up) == Some(mul)).then_some(mul)
     };
-    let residual = |product: NodeId| {
-        let add = only_user(product)?;
+    // The other input of the only user of `value`, an add.
+    let added = |value: NodeId| {
+        let add = only_user(value)?;
         let node = graph.node(add);
         let &[a, b] = &node.inputs[..] else {
             return None;
         };
-        let residual = if a == product { b } else { a };
+        let other = if a == value { b } else { a };
+        matches!(node.op, Op::Add).then_some((add, other))
+    };
+    let residual = |product: NodeId| {
+        let (add, residual) = added(product)?;
         let fits = graph.node(product).ty.shape.last().copied()? <= core::MAX_INPUT;
         let same = graph.node(residual).ty == graph.node(product).ty;
-        (matches!(node.op, Op::Add) && same && fits && residual < product)
-            .then_some(End::Residual { add, residual })
+        (same && fits && residual < product).then_some(End::Residual { add, residual })
+    };
+    let bias = |product: NodeId| {
+        let (add, vector) = added(product)?;
+        let columns = *graph.node(product).ty.shape.last()?;
+        let ty = &graph.node(vector).ty;
+        let fits = columns <= CORES / 2 * core::gemm::BIAS_COLUMNS;
+        (ty.shape == [columns] && ty.dtype == DType::F32 && fits).then_some((add, vector))
     };
     groups
         .into_iter()
@@ -634,17 +650,34 @@ fn linears(
             {
                 refusals.insert(norm, "GEMMs on AIE2P take no norm".into());
             }
-            let ends = match end {
-                Some(end) => vec![(products, end)],
-                None => (products.chunks(together))
-                    .map(|chunk| (chunk.to_vec(), End::Plain))
-                    .collect(),
+            // Products of GEMMs on AIE2 with a bias, and no norm, go alone:
+            // a task streams three inputs at most, so with no residual
+            // either.
+            let takes_bias = gemm && !wide && norm.is_none() && arch == Arch::Aie2;
+            let biased = |p: NodeId| takes_bias.then(|| bias(p)).flatten();
+            if gemm && arch == Arch::Aie2p {
+                for (add, _) in products.iter().filter_map(|&p| bias(p)) {
+                    refusals.insert(add, "GEMMs on AIE2P take no bias".into());
+                }
+            }
+            let ends: Vec<(Vec<NodeId>, Option<Bias>, End)> = match end {
+                Some(end) => vec![(products, None, end)],
+                None => {
+                    let (alone, rest): (Vec<NodeId>, Vec<NodeId>) =
+                        products.iter().partition(|&&p| biased(p).is_some());
+                    let alone = alone.into_iter().map(|p| (vec![p], biased(p), End::Plain));
+                    let rest = rest
+                        .chunks(together)
+                        .map(|c| (c.to_vec(), None, End::Plain));
+                    alone.chain(rest).collect()
+                }
             };
-            ends.into_iter().map(move |(products, end)| {
+            ends.into_iter().map(move |(products, bias, end)| {
                 let first = *products.iter().min().unwrap();
                 let linear = Linear {
                     products,
                     norm,
+                    bias,
                     end,
                     tokens: 1,
                     passes: Vec::new(),
@@ -1017,6 +1050,7 @@ impl Lowerer {
             let absorbed = &mut lowerer.absorbed;
             absorbed.extend(&linear.products[1..]);
             absorbed.extend(linear.norm);
+            absorbed.extend(linear.bias.map(|(add, _)| add));
             match linear.end {
                 End::Plain => {}
                 End::Residual { add, .. } => {
@@ -1030,7 +1064,10 @@ impl Lowerer {
         }
         let plain: HashSet<NodeId> = (linears.values())
             .filter(|l| matches!(l.end, End::Plain))
-            .flat_map(|l| l.products.iter().copied())
+            .flat_map(|l| match l.bias {
+                Some((add, _)) => vec![add],
+                None => l.products.clone(),
+            })
             .collect();
 
         // Attention, with the writes of its rows: values made on the NPU, for
@@ -1355,6 +1392,7 @@ impl Context<'_> {
         // part.
         let roped = |p: NodeId| linear.ropes.iter().find(|r| r.0 == p).map_or(p, |r| r.1);
         let results: Vec<(usize, usize, NodeId)> = match linear.end {
+            End::Plain if let Some((add, _)) = linear.bias => vec![(0, rows(0), add)],
             End::Plain => (linear.products.iter().enumerate())
                 .scan(0, |row, (i, &p)| {
                     *row += rows(i);
@@ -1518,6 +1556,13 @@ impl Context<'_> {
                 if let Some((weight, _)) = norm {
                     inputs.push(input(ARG_POOL, self.offset(weight), columns * 2));
                 }
+                // The first part of the columns takes the bias.
+                let bias = linear.bias.filter(|_| first_step == 0);
+                let bias_chunks = bias.map_or(0, |_| core::chunks(row));
+                if let Some((_, vector)) = bias {
+                    assert!(row <= core::gemm::BIAS_COLUMNS * 4, "Bias past its room");
+                    inputs.push(input(ARG_POOL, self.offset(vector) + start * 4, row));
+                }
                 if let Some(residual) = residual {
                     let offset = residual + (first_token * total + start) * 4;
                     inputs.push(Input {
@@ -1556,7 +1601,7 @@ impl Context<'_> {
                     core::local(address),
                 ];
                 command.extend(norm.map_or([0; 3], |(_, words)| words));
-                command.push(flags);
+                command.push(flags | (bias_chunks as u32) << core::gemm::BIAS_SHIFT);
                 let end = start + units * core::BLOCK;
                 let outputs = (results.iter())
                     .filter_map(|&(row, rows, node)| {

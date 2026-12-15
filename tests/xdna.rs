@@ -60,10 +60,14 @@ fn compare_with(g: Graph, desc: &SessionDesc, cpu_nodes: usize, tolerance: f32, 
     let Some(mut npu) = on_npu(g.clone(), desc) else {
         return;
     };
-    // GEMMs on AIE2P take no norm, yet, and AIE2 takes no 4-bit weights:
-    // theirs go to the CPU on top.
+    // GEMMs on AIE2P take no norm or bias, yet, and AIE2 takes no 4-bit
+    // weights: theirs go to the CPU on top.
     let operations = npu.cpu_operations();
-    let by_arch = ["GEMMs on AIE2P take no norm", "4-bit weights on AIE2"];
+    let by_arch = [
+        "GEMMs on AIE2P take no norm",
+        "GEMMs on AIE2P take no bias",
+        "4-bit weights on AIE2",
+    ];
     let refused = (operations.iter())
         .filter(|(_, why)| by_arch.contains(&why.as_str()))
         .count();
@@ -396,6 +400,37 @@ fn wide() {
         let z = g.add(r, z);
         g.set_outputs(&[y, z]);
         compare(g, 0, 1e-4);
+    }
+}
+
+/// Biases in the products of GEMMs, by a product of the same input without
+/// one. The residual after a bias stays on the CPU.
+#[test]
+fn biases() {
+    for (dtype, bf16_activations) in [
+        (DType::BF16, false),
+        (DType::Q8, false),
+        (DType::BF16, true),
+    ] {
+        let (tokens, columns) = (72, 512);
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[tokens, columns]));
+        let [wq, wk, wo] = ["q", "k", "o"]
+            .map(|name| g.parameter(name, TensorType::new(&[columns, columns], dtype)));
+        let [bq, bo] = ["bq", "bo"].map(|name| g.parameter(name, TensorType::f32(&[columns])));
+        let q = g.matmul_bt(x, wq);
+        let q = g.add_bias(q, bq);
+        let k = g.matmul_bt(x, wk);
+        let o = g.matmul_bt(q, wo);
+        let o = g.add_bias(o, bo);
+        let o = g.add(x, o);
+        g.set_outputs(&[q, k, o]);
+        let desc = SessionDesc {
+            bf16_activations,
+            ..SessionDesc::default()
+        };
+        let tolerance = if bf16_activations { 1e-2 } else { 1e-4 };
+        compare_with(g, &desc, 1, tolerance, &[0]);
     }
 }
 
