@@ -633,6 +633,65 @@ pub(crate) fn width(graph: &Graph, id: NodeId) -> usize {
     }
 }
 
+/// The CPU's costs, measured on a Ryzen 7 7840HS with its threads, for
+/// placing nodes on it or on an NPU.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod cost {
+    /// A step's own cost.
+    pub const STEP: f64 = 1e-6;
+    /// Bytes a second of weights and other values that steps stream.
+    pub const BANDWIDTH: f64 = 2.5e10;
+    /// Multiply-adds a second of products of many tokens.
+    pub const MACS: f64 = 1.55e11;
+    /// Multiply-adds a second of attention: 35 G over 187 rows, 67 G over
+    /// 1500.
+    pub const ATTENTION: f64 = 5e10;
+    /// Seconds a value of sums and products.
+    pub const LANE: f64 = 0.5e-9;
+    /// Seconds a value of other lane-wise functions, norms and ropes.
+    pub const FUNCTION: f64 = 1e-9;
+}
+
+/// About how long node `id` takes on the host, at position 0 if it has one:
+/// the stream of its weights or values, and its arithmetic.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn seconds(graph: &Graph, id: NodeId) -> f64 {
+    let node = graph.node(id);
+    let input = |i: usize| &graph.node(node.inputs[i]).ty;
+    let out = node.ty.num_elements() as f64;
+    let work = match node.op {
+        Op::MatMul { .. } | Op::Conv { .. } => {
+            // Weights of a convolution are `[O, C / groups, KH, KW]`.
+            let w = &input(1).shape;
+            let macs = match node.op {
+                Op::Conv { .. } => out * (w[1] * w[2] * w[3]) as f64,
+                _ => out * *input(0).shape.last().unwrap() as f64,
+            };
+            input(1).size() as f64 / cost::BANDWIDTH + macs / cost::MACS
+        }
+        // Rows of a causal attention see half of each other, at position 0,
+        // and those in its window at most.
+        Op::Attention { causal, window } => {
+            let rows = match causal {
+                true => node.ty.shape[0].div_ceil(2),
+                false => input(1).shape[0],
+            };
+            let rows = if window == 0 { rows } else { rows.min(window) };
+            2.0 * out * rows as f64 / cost::ATTENTION
+        }
+        Op::Add | Op::Mul | Op::Affine { .. } => out * cost::LANE,
+        Op::Unary(_)
+        | Op::RmsNorm { .. }
+        | Op::LayerNorm { .. }
+        | Op::Rope { .. }
+        | Op::Reduce(_) => out * cost::FUNCTION,
+        // A write takes the rows of its value alone.
+        Op::Write => 2.0 * input(1).size() as f64 / cost::BANDWIDTH,
+        _ => 2.0 * node.ty.size() as f64 / cost::BANDWIDTH,
+    };
+    cost::STEP + work
+}
+
 /// Runs `f` while `count - 1` more threads take short naps, which keeps
 /// their cores in light sleep for the work after it: from deep sleep, a
 /// core wakes slowly, and at a low clock.

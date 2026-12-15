@@ -64,6 +64,11 @@ pub struct SessionDesc {
     /// Whether matrix products on the Hexagon DSP may take its matrix unit,
     /// HMX. Otherwise its vector units run them all.
     pub hmx: bool,
+    /// What a second of the CPU's counts for against one of the NPU's when
+    /// placing operations on one or the other, by estimates of both. Above
+    /// 1, the NPU takes them even a little slower: it leaves the CPU free,
+    /// and draws less power. Infinite, it takes all that it can.
+    pub cpu_weight: f32,
 }
 
 impl Default for SessionDesc {
@@ -78,6 +83,7 @@ impl Default for SessionDesc {
             timing: false,
             bf16_activations: false,
             hmx: true,
+            cpu_weight: 1.25,
         }
     }
 }
