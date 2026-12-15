@@ -23,8 +23,12 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
 static NPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A session of `g` on the NPU, all that it takes however small, or none
-/// on CI machines.
+/// on CI machines and those of another NPU.
 fn on_npu(g: Graph, desc: &SessionDesc) -> Option<Session> {
+    if npu::device().is_ok_and(|device| device.driver == "intel_vpu") {
+        eprintln!("Skipping: an Intel NPU");
+        return None;
+    }
     let desc = SessionDesc {
         cpu_weight: f32::INFINITY,
         ..desc.clone()
