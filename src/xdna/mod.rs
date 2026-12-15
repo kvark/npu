@@ -458,20 +458,157 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
     })
 }
 
+/// The lowering of a graph whose values take `pool_size` bytes, with the
+/// nodes of `host` on the CPU.
+fn lowering(
+    graph: &Graph,
+    pool_size: usize,
+    routines: &[u32],
+    arch: Arch,
+    desc: &crate::SessionDesc,
+    host: HashSet<NodeId>,
+) -> Lowerer {
+    let mut lowerer = Lowerer::new(graph, pool_size, routines, arch, host);
+    if desc.bf16_activations {
+        lowerer.take_full_attention(graph);
+        let offsets = vec![0; graph.nodes().len()];
+        let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
+        let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
+        lowerer.place_halves(graph, &|id| host[id as usize]);
+    }
+    lowerer
+}
+
+/// About how long a run takes as `lowerer` places its nodes, with the CPU's
+/// seconds by `weight`: segments of the NPU and steps of the CPU in turn,
+/// and the values that go between them.
+fn estimate(graph: &Graph, lowerer: &Lowerer, weight: f64) -> f64 {
+    let count = graph.nodes().len();
+    let offsets = vec![0; count];
+    let (mut on_npu, mut seconds, mut open) = (vec![false; count], 0.0, false);
+    for id in 0..count as NodeId {
+        match lowerer.lower(graph, &offsets, id, &|_| 0) {
+            Lowered::Npu(operations) => {
+                if !open {
+                    seconds += lower::cost::SEGMENT;
+                    open = true;
+                }
+                let macs = lowerer.macs(graph, id) / operations.len() as f64;
+                seconds += operations.iter().map(|o| o.seconds(macs)).sum::<f64>();
+                on_npu[id as usize] = true;
+            }
+            Lowered::Absorbed => on_npu[id as usize] = true,
+            Lowered::Cpu if graph.node(id).op.computes() => {
+                seconds += weight * crate::cpu::seconds(graph, id);
+                open = false;
+            }
+            Lowered::Cpu => {}
+        }
+    }
+    // Inputs and values made on one side that the other takes, each run.
+    // States and parameters stay where they are.
+    let mut crossing = vec![false; count];
+    let takers = (0..count as NodeId).filter(|&id| graph.node(id).op.computes());
+    for id in takers {
+        for &input in &graph.node(id).inputs {
+            let value = lower::source(graph, input);
+            let kept = matches!(
+                graph.node(value).op,
+                Op::Parameter { .. } | Op::Constant { .. } | Op::State { .. }
+            );
+            if !kept && on_npu[value as usize] != on_npu[id as usize] {
+                crossing[value as usize] = true;
+            }
+        }
+    }
+    // Outputs that the host reads, but states that writes update.
+    for &output in graph.outputs() {
+        let value = lower::source(graph, output);
+        let state = matches!(graph.node(value).op, Op::Write);
+        crossing[value as usize] |= on_npu[value as usize] && !state;
+    }
+    let bytes: usize = (0..count)
+        .filter(|&id| crossing[id])
+        .map(|id| graph.node(id as NodeId).ty.size())
+        .sum();
+    seconds + bytes as f64 / lower::cost::SYNC
+}
+
+/// The nodes that run on the CPU though the NPU takes them, by the
+/// estimates of both, or `None` for the CPU to take all. Segments go to the
+/// CPU one at a time, in order, each if the estimate of the run drops.
+fn place(graph: &Graph, arch: Arch, desc: &crate::SessionDesc) -> Option<HashSet<NodeId>> {
+    let weight = desc.cpu_weight as f64;
+    if weight.is_infinite() {
+        return Some(HashSet::new());
+    }
+    // Where values are and what routines take does not change what goes
+    // to the NPU.
+    let lowering = |host| lowering(graph, 0, &[0; core::ROUTINES], arch, desc, host);
+    let first = lowering(HashSet::new());
+    let mut best = estimate(graph, &first, weight);
+    let computing = (0..graph.nodes().len() as NodeId).filter(|&id| graph.node(id).op.computes());
+    let cpu = weight
+        * computing
+            .map(|id| crate::cpu::seconds(graph, id))
+            .sum::<f64>();
+    log::info!(
+        "Estimates: {:.2} ms with the NPU, {:.2} on the CPU",
+        best * 1e3,
+        cpu * 1e3
+    );
+    if cpu <= best {
+        return None;
+    }
+    // The nodes of each segment, absorbed ones too.
+    let offsets = vec![0; graph.nodes().len()];
+    let (mut segments, mut nodes, mut npu) = (Vec::new(), Vec::new(), false);
+    for id in 0..graph.nodes().len() as NodeId {
+        match first.lower(graph, &offsets, id, &|_| 0) {
+            Lowered::Npu(_) => {
+                npu = true;
+                nodes.push(id);
+            }
+            Lowered::Absorbed => nodes.push(id),
+            Lowered::Cpu if graph.node(id).op.computes() => {
+                if std::mem::take(&mut npu) {
+                    segments.push(std::mem::take(&mut nodes));
+                }
+                nodes.clear();
+            }
+            Lowered::Cpu => {}
+        }
+    }
+    if npu {
+        segments.push(nodes);
+    }
+    let mut host = HashSet::new();
+    for segment in segments {
+        let mut more = host.clone();
+        more.extend(segment);
+        let seconds = estimate(graph, &lowering(more.clone()), weight);
+        if seconds < best {
+            (best, host) = (seconds, more);
+        }
+    }
+    Some(host)
+}
+
 impl Backend {
     /// Parameters the device keeps elsewhere, which need no space in the
     /// pool: matrices that only the NPU reads, from its copies in the
     /// weights.
-    pub(crate) fn unstored(graph: &Graph, _desc: &crate::SessionDesc) -> Vec<NodeId> {
+    pub(crate) fn unstored(graph: &Graph, desc: &crate::SessionDesc) -> Vec<NodeId> {
         // The NPU that a context takes, unopened: if it goes unused after
         // all, so does this.
         let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
             return Vec::new();
         };
-        // Where values are and what routines take does not change what goes
-        // to the NPU.
-        let lowerer = Lowerer::new(graph, 0, &[0; core::ROUTINES], arch);
+        let Some(host) = place(graph, arch, desc) else {
+            return Vec::new();
+        };
+        let lowerer = lowering(graph, 0, &[0; core::ROUTINES], arch, desc, host);
         let offsets = vec![0; graph.nodes().len()];
         let storage = |mut id: NodeId| {
             while let Some(input) = graph.node(id).op.alias() {
@@ -523,15 +660,14 @@ impl Backend {
                 .unwrap()
         };
 
+        let Some(host) = place(graph, arch, desc) else {
+            log::info!("The CPU takes it all, by the estimates");
+            return None;
+        };
         // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
         // tells which nodes depend on it.
-        let mut lowerer = Lowerer::new(graph, pool_size, &core::routines(desc, arch), arch);
-        if desc.bf16_activations {
-            lowerer.take_full_attention(graph);
-            let host = |id| matches!(lowerer.lower(graph, offsets, id, &|_| 0), Lowered::Cpu);
-            let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
-            lowerer.place_halves(graph, &|id| host[id as usize]);
-        }
+        let routines = core::routines(desc, arch);
+        let lowerer = lowering(graph, pool_size, &routines, arch, desc, host);
         let mut plan = Vec::new();
         let mut segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>> = Vec::new();
         let mut rounded: Vec<Vec<(usize, usize, usize)>> = Vec::new();

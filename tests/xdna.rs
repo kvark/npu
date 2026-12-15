@@ -22,9 +22,14 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
 /// Sessions take the whole NPU, so tests take turns.
 static NPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A session of `g` on the NPU, or none on CI machines.
+/// A session of `g` on the NPU, all that it takes however small, or none
+/// on CI machines.
 fn on_npu(g: Graph, desc: &SessionDesc) -> Option<Session> {
-    let session = Session::with_desc(g, desc);
+    let desc = SessionDesc {
+        cpu_weight: f32::INFINITY,
+        ..desc.clone()
+    };
+    let session = Session::with_desc(g, &desc);
     if !session.has_npu() && std::env::var_os("CI").is_some() {
         eprintln!("Skipping: no NPU");
         return None;
@@ -545,6 +550,26 @@ fn full_attention() {
         ..SessionDesc::default()
     };
     compare_with(g, &desc, 0, 1e-2, &[0]);
+}
+
+/// By the estimates, the CPU takes a product of one token whole, and the
+/// NPU one of many.
+#[test]
+fn placed_by_estimates() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let graph = |tokens: usize| {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[tokens, 576]));
+        let w = g.parameter("w", TensorType::new(&[1536, 576], DType::BF16));
+        let y = g.matmul_bt(x, w);
+        g.set_outputs(&[y]);
+        g
+    };
+    if on_npu(graph(1), &SessionDesc::default()).is_none() {
+        return;
+    }
+    assert!(!Session::new(graph(1)).has_npu());
+    assert!(Session::new(graph(512)).has_npu());
 }
 
 /// Values in the exported memory: written and read through a mapping of

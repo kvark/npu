@@ -279,7 +279,7 @@ fn main() {
     let graph = build(&config, tokens, chunks, matrices);
     let parameters = parameters(&graph, &weights);
     let mut prefill = session(graph, &desc, &parameters);
-    describe(&prefill);
+    describe("Prompt", &prefill);
     let start = Instant::now();
     prefill.set("tokens", prompt_ids);
     prefill.set("pos", &[0u32]);
@@ -299,6 +299,7 @@ fn main() {
         .collect();
     drop(prefill);
     let mut decode = session(build(&config, 1, 1, matrices), &desc, &parameters);
+    describe("Tokens", &decode);
     for (i, cache) in caches.iter().enumerate() {
         let name = format!("model.layers.{}.{}_cache", i / 2, ["k", "v"][i % 2]);
         decode.set_bytes_at(&name, 0, cache);
@@ -340,9 +341,9 @@ fn main() {
 
 /// Where a session runs, and alike operations it leaves to the CPU,
 /// counted.
-fn describe(session: &Session) {
+fn describe(name: &str, session: &Session) {
     if !session.has_npu() {
-        eprintln!("Running on the CPU");
+        eprintln!("{name}: on the CPU");
         return;
     }
     let mut alike = Vec::<(String, usize)>::new();
@@ -355,7 +356,7 @@ fn describe(session: &Session) {
         }
     }
     let count: usize = alike.iter().map(|&(_, count)| count).sum();
-    eprintln!("Running on the NPU, {count} operations on the CPU");
+    eprintln!("{name}: on the NPU, {count} operations on the CPU");
     for (line, count) in alike {
         eprintln!("  {count} x {line}");
     }

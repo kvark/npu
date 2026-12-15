@@ -391,3 +391,37 @@ pool.
 For SmolLM2 a value is 1 MB, so copies are not what it saves: it lets each
 device take the operations it is best at. Whether this GPU beats the CPU at
 attention of this size is not measured.
+
+## 7. Placement by estimates
+
+Done: sessions place nodes on the NPU or the CPU by estimates of both
+(measured on this machine). For the NPU: 150 us a segment, 15 us an
+operation, and the longest stream of a core at 4.1 GB/s or its products at
+350 G multiply-adds a second. For the CPU: weights at 25 GB/s and products
+at 155 G multiply-adds a second, attention at 50 G, and 0.5 to 1 ns a
+value of other operations. Values that go between the two count at 20
+GB/s. A second of the CPU counts 1.25 of the NPU (`cpu_weight`): the NPU
+leaves the CPU free. Lowering takes a set of nodes to leave to the CPU,
+which every fusion respects; segments go to the CPU one at a time, each if
+the estimate of the run drops, or the CPU takes all.
+
+| | NPU, estimated | measured | CPU, estimated | measured |
+|---|---|---|---|---|
+| SmolLM2 `int8`, a token | 6.8 ms | 6.8 | 7.0 | 6.4 |
+| SmolLM2 `int8`, 5 tokens of prompt | 26 | 32 | 16 | 19 |
+| SmolLM2 `int8`, 561 tokens of prompt | 293 | 250 | 558 | 546 |
+| Whisper base, encoder, 1500 frames, `bf16` | 226 | 260 | 527 | 462 |
+| Whisper base, decoder, a token | 8.9 | 9.9 | 5.6 | 5.3 |
+
+So the CPU takes SmolLM2's short prompts (19 ms rather than 32) and
+Whisper's decoder (5 ms a token rather than 9.9), and the NPU the rest.
+The search takes 1 ms for SmolLM2 and 20 to 40 for Whisper's encoder.
+
+1. Fusion as data: GEMMs with a norm before them and steps after them
+   (biases by column, residuals, a function, `bf16` out), and a streaming
+   kernel of lane-wise operations, generated for each session. They take
+   the place of `End`, the routines of maps and the limits of operations
+   on lane-wise nodes.
+2. Graphs at random against the CPU, for lowering as it generalizes.
+3. Estimates of products of few tokens on the CPU, which take twice as long
+   as the stream of their weights.
