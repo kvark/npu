@@ -354,7 +354,7 @@ fn require(ok: bool, why: impl FnOnce() -> String) -> Result<(), String> {
 }
 
 /// Whether the NPU takes a matrix product, or why not.
-fn takes_product(graph: &Graph, id: NodeId) -> Result<(), String> {
+fn takes_product(arch: Arch, graph: &Graph, id: NodeId) -> Result<(), String> {
     let node = graph.node(id);
     let Op::MatMul { transpose_b } = node.op else {
         return Err("not a product".into());
@@ -365,12 +365,10 @@ fn takes_product(graph: &Graph, id: NodeId) -> Result<(), String> {
     })?;
     let weights = matches!(w.op, Op::Parameter { .. });
     require(weights, || "a product of two activations".into())?;
-    let dtype = w.ty.dtype;
-    let quantized = matches!(dtype, DType::BF16 | DType::Q8 | DType::Q4);
-    require(quantized, || format!("weights in {dtype:?}"))?;
-    let q4 = dtype == DType::Q4;
-    let dtype = x.ty.dtype;
-    require(dtype == DType::F32, || format!("an input in {dtype:?}"))?;
+    let w_dtype = w.ty.dtype;
+    let quantized = matches!(w_dtype, DType::BF16 | DType::Q8 | DType::Q4);
+    require(quantized, || format!("weights in {w_dtype:?}"))?;
+    let q4 = w_dtype == DType::Q4;
     let &[rows, columns] = &w.ty.shape[..] else {
         return Err(format!("weights of shape {:?}", w.ty.shape));
     };
@@ -382,10 +380,19 @@ fn takes_product(graph: &Graph, id: NodeId) -> Result<(), String> {
     require(columns.is_multiple_of(chunk), || {
         format!("{columns} columns, not a multiple of {chunk}")
     })?;
-    // GEMMs take any, in parts.
     let tokens = x.ty.num_elements() / columns;
+    let is_gemm = gemm(tokens, w_dtype);
+    let shape = GemmShape::new(arch, w_dtype);
+    let x_dtype = x.ty.dtype;
+    let ok_dtype = match x_dtype {
+        DType::F32 => true,
+        DType::BF16 => is_gemm && !shape.slices && columns / shape.step <= MAX_RUNS,
+        _ => false,
+    };
+    require(ok_dtype, || format!("an input in {x_dtype:?}"))?;
+    // GEMMs take any, in parts.
     let most = core::MAX_COLUMNS.min(core::MAX_INPUT);
-    require(columns <= most || gemm(tokens, w.ty.dtype), || {
+    require(columns <= most || is_gemm, || {
         format!("{columns} columns, over {most}")
     })?;
     // Tokens past one go a few at a time, and rows in passes.
@@ -566,7 +573,7 @@ fn linears(
     };
     let mut groups = BTreeMap::<(NodeId, u8), Vec<NodeId>>::new();
     for id in 0..graph.nodes().len() as NodeId {
-        if takes_product(graph, id).is_ok() && !host.contains(&id) {
+        if takes_product(arch, graph, id).is_ok() && !host.contains(&id) {
             let [x, w] = graph.node(id).inputs[..] else {
                 unreachable!()
             };
@@ -597,8 +604,9 @@ fn linears(
     };
     let residual = |product: NodeId| {
         let (add, residual) = added(product)?;
-        let fits = graph.node(product).ty.shape.last().copied()? <= core::MAX_INPUT;
-        let same = graph.node(residual).ty == graph.node(product).ty;
+        let ty = &graph.node(product).ty;
+        let fits = ty.dtype == DType::F32 && ty.shape.last().copied()? <= core::MAX_INPUT;
+        let same = graph.node(residual).ty == *ty;
         (same && fits && residual < product).then_some(End::Residual { add, residual })
     };
     let bias = |product: NodeId| {
@@ -1111,6 +1119,8 @@ impl Lowerer {
                     && users[state as usize] == [write]
                     && users[write as usize] == [id];
                 require(only, || "a state with other users".into())?;
+                let q_dtype = graph.node(node.inputs[0]).ty.dtype;
+                require(q_dtype == DType::F32, || format!("queries in {q_dtype:?}"))?;
                 let dtype = w.ty.dtype;
                 require(dtype == DType::F32, || format!("a state in {dtype:?}"))?;
                 takes_attention(&graph.node(node.inputs[0]).ty.shape, &w.ty.shape)?;
@@ -1229,7 +1239,7 @@ impl Lowerer {
         let normed = gemms.iter().filter(|l| l.norm.is_none());
         let inputs: Vec<NodeId> = normed.map(|&l| input(l)).collect();
         for x in inputs {
-            if self.halves.contains_key(&x) {
+            if graph.node(x).ty.dtype == DType::BF16 || self.halves.contains_key(&x) {
                 continue;
             }
             let made = gemms
@@ -1339,7 +1349,7 @@ impl Lowerer {
             return why.clone();
         }
         let why = match graph.node(id).op {
-            Op::MatMul { .. } => takes_product(graph, id),
+            Op::MatMul { .. } => takes_product(self.arch, graph, id),
             Op::RmsNorm { .. } => takes_norm_alone(graph, id),
             Op::LayerNorm { .. } => takes_layer_norm(self.arch, graph, id),
             Op::Rope { .. } => takes_rope(graph, id),
@@ -1550,18 +1560,25 @@ impl Context<'_> {
                 _ => (Routine::Add, Some(self.destination(results[0].2))),
             };
             let kind = core::weight_kind(dtype);
-            // Copies in `bf16` that `x` comes from or the output goes to, and
-            // the bytes of their values.
+            // Native `bf16` tensors or shadow copies in `bf16` that `x` comes
+            // from or the output goes to, and the bytes of their values.
             let half = |id: NodeId| self.lowerer.halves.get(&id).map(|h| h.offset);
-            let x_half = half(x).filter(|_| !shape.slices);
-            let out_half = match linear.end {
-                End::SwiGlu(mul) => half(mul),
-                _ => None,
-            };
-            let size = |half: Option<usize>| if half.is_some() { 2 } else { 4 };
-            let (x_size, out_size) = (size(x_half), size(out_half));
-            let flags = x_half.map_or(0, |_| core::gemm::X_BF16)
-                | out_half.map_or(0, |_| core::gemm::OUTPUT_BF16);
+            let x_bf16 = graph.node(source).ty.dtype == DType::BF16;
+            let out_bf16 = graph.node(results[0].2).ty.dtype == DType::BF16;
+            let x_half = (!x_bf16)
+                .then(|| half(x))
+                .flatten()
+                .filter(|_| !shape.slices);
+            let out_half = (!out_bf16)
+                .then(|| match linear.end {
+                    End::SwiGlu(mul) => half(mul),
+                    _ => None,
+                })
+                .flatten();
+            let x_size = if x_bf16 || x_half.is_some() { 2 } else { 4 };
+            let out_size = if out_bf16 || out_half.is_some() { 2 } else { 4 };
+            let flags = ((x_bf16 || x_half.is_some()) as u32 * core::gemm::X_BF16)
+                | ((out_bf16 || out_half.is_some()) as u32 * core::gemm::OUTPUT_BF16);
             let task = |share: &Share| {
                 let units = share.units;
                 let address =

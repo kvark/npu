@@ -2,7 +2,7 @@
 
 mod common;
 
-use npu::{Bf16, DType, Graph, Reduce, Session, TensorType, Unary};
+use npu::{Bf16, DType, F16, Graph, Reduce, Session, TensorType, Unary};
 
 #[test]
 fn matmul_bf16_weights() {
@@ -386,4 +386,86 @@ fn values_aligned() {
     let s = Session::new_cpu(g);
     assert_eq!(s.output::<Bf16>(0).as_ptr() as usize % 64, 0);
     assert_eq!(s.output::<f32>(1).as_ptr() as usize % 64, 0);
+}
+
+/// Native `BF16` and `F16` activations, KV-cache states, and `Op::Cast` match
+/// the equivalent `f32` graph within half-float rounding.
+#[test]
+fn half_float_ops() {
+    let build = |dtype: DType| {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::new(&[2, 4], dtype));
+        let w = g.parameter("w", TensorType::new(&[4, 4], dtype));
+        let nw = g.parameter("nw", TensorType::new(&[4], dtype));
+        let nb = g.parameter("nb", TensorType::new(&[4], dtype));
+        let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+        let n = g.rms_norm(x, nw, 1e-5);
+        let ln = g.layer_norm(x, nw, nb, 1e-5);
+        let y = g.matmul_bt(n, w);
+        let y = g.add(y, ln);
+        let y = g.silu(y);
+        let heads = g.reshape(y, &[2, 1, 4]);
+        let r = g.rope(heads, pos, 10000.0);
+        let k_cache = g.state("k", TensorType::new(&[4, 1, 4], dtype));
+        let v_cache = g.state("v", TensorType::new(&[4, 1, 4], dtype));
+        let k = g.write(k_cache, r, pos);
+        let v = g.write(v_cache, heads, pos);
+        let a = g.attention(r, k, v, pos);
+        let joined = g.concat(&[a, heads], 1);
+        let sliced = g.slice(joined, 1, 0, 1);
+        let out = g.cast(sliced, DType::F32);
+        g.set_outputs(&[out, a]);
+        g
+    };
+
+    let x_f32 = [0.5f32, -1.0, 0.25, 0.75, -0.5, 0.25, 1.0, -0.75];
+    let w_f32 = [
+        0.5f32, -0.25, 0.75, 0.25, -0.5, 0.5, 0.25, -0.75, 0.25, 0.75, -0.5, 0.5, 0.75, 0.25,
+        -0.25, -0.5,
+    ];
+    let nw_f32 = [1.0f32, 0.5, 1.5, 0.75];
+    let nb_f32 = [0.1f32, -0.2, 0.3, -0.1];
+
+    let mut ref_s = Session::new_cpu(build(DType::F32));
+    ref_s.set("x", &x_f32);
+    ref_s.set("w", &w_f32);
+    ref_s.set("nw", &nw_f32);
+    ref_s.set("nb", &nb_f32);
+    ref_s.set("pos", &[0u32]);
+    ref_s.run();
+    let expected = ref_s.output::<f32>(0).to_vec();
+
+    for (dtype, tol) in [(DType::BF16, 2e-2), (DType::F16, 5e-3)] {
+        let mut s = Session::new_cpu(build(dtype));
+        match dtype {
+            DType::BF16 => {
+                s.set("x", &x_f32.map(Bf16::from_f32));
+                s.set("w", &w_f32.map(Bf16::from_f32));
+                s.set("nw", &nw_f32.map(Bf16::from_f32));
+                s.set("nb", &nb_f32.map(Bf16::from_f32));
+            }
+            DType::F16 => {
+                s.set("x", &x_f32.map(F16::from_f32));
+                s.set("w", &w_f32.map(F16::from_f32));
+                s.set("nw", &nw_f32.map(F16::from_f32));
+                s.set("nb", &nb_f32.map(F16::from_f32));
+            }
+            _ => unreachable!(),
+        }
+        s.set("pos", &[0u32]);
+        s.run();
+        let got = s.output::<f32>(0);
+        let (_, worst) = common::worst(got, &expected);
+        assert!(
+            worst <= tol,
+            "{dtype:?} off by {worst}: {got:?} vs {expected:?}"
+        );
+        // Native half-float output matches the cast output.
+        let native: Vec<f32> = match dtype {
+            DType::BF16 => s.output::<Bf16>(1).iter().map(|v| v.to_f32()).collect(),
+            DType::F16 => s.output::<F16>(1).iter().map(|v| v.to_f32()).collect(),
+            _ => unreachable!(),
+        };
+        assert_eq!(got, &native[..]);
+    }
 }

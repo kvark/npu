@@ -111,20 +111,46 @@ fn compare_with(g: Graph, desc: &SessionDesc, cpu_nodes: usize, tolerance: f32, 
                 continue;
             };
             let count = node.ty.num_elements();
-            if node.ty.dtype == DType::U32 {
-                npu.set(name, &vec![position; count]);
-                cpu.set(name, &vec![position; count]);
-            } else {
-                let values = noise(count, (seed + 1000 * run) as u32 + 1);
-                npu.set(name, &values);
-                cpu.set(name, &values);
+            match node.ty.dtype {
+                DType::U32 => {
+                    npu.set(name, &vec![position; count]);
+                    cpu.set(name, &vec![position; count]);
+                }
+                DType::BF16 => {
+                    let values: Vec<Bf16> = noise(count, (seed + 1000 * run) as u32 + 1)
+                        .into_iter()
+                        .map(Bf16::from_f32)
+                        .collect();
+                    npu.set(name, &values);
+                    cpu.set(name, &values);
+                }
+                _ => {
+                    let values = noise(count, (seed + 1000 * run) as u32 + 1);
+                    npu.set(name, &values);
+                    cpu.set(name, &values);
+                }
             }
         }
         npu.run();
         cpu.run();
-        for index in 0..cpu.graph().outputs().len() {
-            let (a, b) = (npu.output::<f32>(index), cpu.output::<f32>(index));
-            let (at, worst) = common::worst(a, b);
+        for (index, &out_id) in cpu.graph().outputs().iter().enumerate() {
+            let (a, b): (Vec<f32>, Vec<f32>) = match cpu.graph().node(out_id).ty.dtype {
+                DType::BF16 => (
+                    npu.output::<Bf16>(index)
+                        .iter()
+                        .map(|v| v.to_f32())
+                        .collect(),
+                    cpu.output::<Bf16>(index)
+                        .iter()
+                        .map(|v| v.to_f32())
+                        .collect(),
+                ),
+                _ => (
+                    npu.output::<f32>(index).to_vec(),
+                    cpu.output::<f32>(index).to_vec(),
+                ),
+            };
+            let (at, worst) = common::worst(&a, &b);
             assert!(
                 worst <= tolerance,
                 "Output {index} at position {position} is off by {worst} at {at}: {} instead of {}",
@@ -665,4 +691,78 @@ fn exported() {
     let (_, worst) = common::worst(y, cpu.output::<f32>(0));
     assert!(worst <= 1e-2, "Off by {worst}");
     unsafe { libc::munmap(map, size) };
+}
+
+/// Native `DType::BF16` GEMMs on the NPU: `bf16` inputs and outputs directly
+/// with zero shadow buffers, including chained products, SwiGLU, and `f32` bias.
+#[test]
+fn bf16_gemm() {
+    for (tokens, dtype) in [(16, DType::BF16), (37, DType::BF16), (20, DType::Q8)] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::bf16(&[tokens, 576]));
+        let wq = g.parameter("wq", TensorType::new(&[576, 576], dtype));
+        let bq = g.parameter("bq", TensorType::f32(&[576]));
+        let wg = g.parameter("wg", TensorType::new(&[1536, 576], dtype));
+        let wu = g.parameter("wu", TensorType::new(&[1536, 576], dtype));
+        let wd = g.parameter("wd", TensorType::new(&[576, 1536], dtype));
+        let q = g.matmul_bt(x, wq);
+        let q = g.add_bias(q, bq);
+        let gate = g.matmul_bt(q, wg);
+        let up = g.matmul_bt(q, wu);
+        let gate = g.unary(Unary::Silu, gate);
+        let m = g.mul(gate, up);
+        let y = g.matmul_bt(m, wd);
+        g.set_outputs(&[q, y]);
+        // On AIE2P, `Q8` uses `f32` slicing so `BF16` `Q8` GEMMs fall back to CPU;
+        // check `BF16` weights run 100% on NPU everywhere.
+        if dtype == DType::BF16 {
+            compare(g, 0, 2e-2);
+        } else {
+            let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(mut npu) = on_npu(g.clone(), &SessionDesc::default()) else {
+                return;
+            };
+            let mut cpu = Session::new_cpu(g);
+            for (seed, node) in cpu.graph().nodes().to_vec().iter().enumerate() {
+                match &node.op {
+                    npu::Op::Parameter { name } => {
+                        let v = noise(node.ty.num_elements(), seed as u32 + 1);
+                        if node.ty.dtype == DType::Q8 {
+                            let bytes = npu::quantize_q8(&v, *node.ty.shape.last().unwrap());
+                            npu.set_bytes(name, &bytes);
+                            cpu.set_bytes(name, &bytes);
+                        } else {
+                            npu.set(name, &v);
+                            cpu.set(name, &v);
+                        }
+                    }
+                    npu::Op::Input { name } => {
+                        let v: Vec<Bf16> = noise(node.ty.num_elements(), seed as u32 + 1)
+                            .into_iter()
+                            .map(Bf16::from_f32)
+                            .collect();
+                        npu.set(name, &v);
+                        cpu.set(name, &v);
+                    }
+                    _ => {}
+                }
+            }
+            npu.run();
+            cpu.run();
+            for index in 0..2 {
+                let a: Vec<f32> = npu
+                    .output::<Bf16>(index)
+                    .iter()
+                    .map(|v| v.to_f32())
+                    .collect();
+                let b: Vec<f32> = cpu
+                    .output::<Bf16>(index)
+                    .iter()
+                    .map(|v| v.to_f32())
+                    .collect();
+                let (_, worst) = common::worst(&a, &b);
+                assert!(worst <= 2e-2, "Output {index} off by {worst}");
+            }
+        }
+    }
 }

@@ -100,14 +100,17 @@ impl Layout {
 }
 
 /// A product of `x [m, k]` by `weights [n, k]` into `output [m, n]`, at
-/// places in DDR. `x` is in `f32`, which its transfers round to `bf16`;
-/// weights are in `bf16`, of `n` rounded up to 16, and the weights table
+/// places in DDR. `x` is in `bf16` if `in_bf16`, else `f32` rounded on
+/// transfer; `output` is written in `bf16` if `out_bf16`, else `f32`.
+/// Weights are in `bf16`, of `n` rounded up to 16, and the weights table
 /// has rows for them as [`table`] writes.
 pub(crate) struct Product {
     pub m: u32,
     pub k: u32,
     pub n: u32,
     pub x: u64,
+    pub in_bf16: bool,
+    pub out_bf16: bool,
     pub weights: u64,
     pub table: u64,
     pub output: u64,
@@ -186,6 +189,8 @@ impl Pipeline {
         let (rows, channels) =
             (layout.blocks(p.m, p.k, p.n, self.tiles)).expect("Product does not fit");
         let chunks = p.n.div_ceil(channels);
+        let x_elem = if p.in_bf16 { 2 } else { 4 };
+        let out_elem = if p.out_bf16 { 2 } else { 4 };
         let all = (1 << self.tiles) - 1;
         for m0 in (0..p.m).step_by(rows as usize) {
             let block_rows = rows.min(p.m - m0);
@@ -193,11 +198,11 @@ impl Pipeline {
             let first: Vec<Task> = (0..self.tiles.min(chunks)).map(|t| self.task(t)).collect();
             self.builder.transfer(
                 Transfer {
-                    src: p.x + (m0 * p.k * 4) as u64,
+                    src: p.x + (m0 * p.k * x_elem) as u64,
                     dst: cmx(all, WORKSPACE.start),
-                    src_shape: Shape::linear(block_rows * p.k * 4),
+                    src_shape: Shape::linear(block_rows * p.k * x_elem),
                     dst_shape: Shape::linear(block_rows * p.k * 2),
-                    to_bf16: true,
+                    to_bf16: !p.in_bf16,
                 },
                 &Vec::from_iter(self.drain),
                 &Vec::from_iter(first.iter().map(|t| t.barriers[LOADED as usize])),
@@ -246,10 +251,10 @@ impl Pipeline {
                 self.builder.transfer_on(engine, table, &[], &[loaded]);
                 let results = Transfer {
                     src: to_tile(layout.results(buffer)),
-                    dst: p.output + ((m0 * p.n + n0) * 4) as u64,
+                    dst: p.output + ((m0 * p.n + n0) * out_elem) as u64,
                     src_shape: Shape::rows(real * 4, block_rows, task_channels * 4),
-                    dst_shape: Shape::rows(real * 4, block_rows, p.n * 4),
-                    to_bf16: false,
+                    dst_shape: Shape::rows(real * out_elem, block_rows, p.n * out_elem),
+                    to_bf16: p.out_bf16,
                 };
                 self.builder.transfer_on(engine, results, &[done], &[out]);
             }

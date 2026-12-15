@@ -41,8 +41,8 @@ use std::fmt;
 #[cfg(target_os = "linux")]
 pub use amdxdna::{Buffer, CommandEncoder, Context, HwContext, SyncPoint};
 pub use ir::{
-    Bf16, DType, Element, Graph, NodeId, Op, Q4_BLOCK, Reduce, TensorType, Unary, dequantize_q4,
-    quantize_q4, quantize_q8,
+    Bf16, DType, Element, F16, Graph, NodeId, Op, Q4_BLOCK, Reduce, TensorType, Unary,
+    dequantize_q4, quantize_q4, quantize_q8,
 };
 pub use session::{Session, SessionDesc};
 

@@ -3,7 +3,7 @@
 //! It defines what the operations compute, runs whatever a device cannot,
 //! and is what device results are checked against.
 
-use crate::ir::{Bf16, DType, Graph, Node, NodeId, Op, Reduce, TensorType, Unary};
+use crate::ir::{Bf16, DType, F16, Graph, Node, NodeId, Op, Reduce, TensorType, Unary};
 
 /// A value as stored in memory, readable as `f32`.
 pub trait Scalar: Copy + Send + Sync {
@@ -19,6 +19,12 @@ impl Scalar for f32 {
 impl Scalar for Bf16 {
     fn to_f32(self) -> f32 {
         f32::from_bits((self.0 as u32) << 16)
+    }
+}
+
+impl Scalar for F16 {
+    fn to_f32(self) -> f32 {
+        F16::to_f32(self)
     }
 }
 
@@ -66,25 +72,14 @@ impl Tensor<'_> {
     }
 }
 
-/// Computes `node` from its `inputs` into `output`. Nodes whose result
-/// aliases an input are updated in place, with `output` pointing there.
-///
-/// # Safety
-/// Tensors must match the node's types, and `output` must not overlap the
-/// inputs other than through [`Op::alias`].
-pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
-    let dtype = |i: usize| inputs[i].ty.dtype;
+/// Raw-element data movement for `F32` (`u32`) and `BF16`/`F16` (`u16`).
+unsafe fn execute_copy<T: Copy + Default>(node: &Node, inputs: &[Tensor], output: Tensor) {
     let shape = |i: usize| &inputs[i].ty.shape[..];
     unsafe {
-        let out = output.slice_mut::<f32>();
+        let out = output.slice_mut::<T>();
         match node.op {
-            Op::Input { .. }
-            | Op::Parameter { .. }
-            | Op::State { .. }
-            | Op::Constant { .. }
-            | Op::Reshape => unreachable!(),
             Op::Broadcast => {
-                let (x, from, to) = (inputs[0].slice::<f32>(), shape(0), &node.ty.shape);
+                let (x, from, to) = (inputs[0].slice::<T>(), shape(0), &node.ty.shape);
                 for (i, out) in out.iter_mut().enumerate() {
                     // Coordinates from the last axis; repeated axes read 0.
                     let (mut rest, mut source, mut stride) = (i, 0, 1);
@@ -99,7 +94,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 }
             }
             Op::Permute { ref perm } => {
-                let (x, from) = (inputs[0].slice::<f32>(), shape(0));
+                let (x, from) = (inputs[0].slice::<T>(), shape(0));
                 let mut strides = vec![1; from.len()];
                 for axis in (1..from.len()).rev() {
                     strides[axis - 1] = strides[axis] * from[axis];
@@ -123,7 +118,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     for input in inputs {
                         let block = input.ty.shape[axis] * inner;
                         let index = at / (node.ty.shape[axis] * inner);
-                        let source = &input.slice::<f32>()[index * block..][..block];
+                        let source = &input.slice::<T>()[index * block..][..block];
                         out[at..at + block].copy_from_slice(source);
                         at += block;
                     }
@@ -132,16 +127,126 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
             Op::Slice { axis, start } => {
                 let inner: usize = shape(0)[axis + 1..].iter().product();
                 let (whole, part) = (shape(0)[axis] * inner, node.ty.shape[axis] * inner);
-                let blocks = inputs[0].slice::<f32>().chunks_exact(whole);
+                let blocks = inputs[0].slice::<T>().chunks_exact(whole);
                 for (o, block) in out.chunks_exact_mut(part).zip(blocks) {
                     o.copy_from_slice(&block[start * inner..][..part]);
                 }
             }
+            Op::Im2col { kernel, stride } => {
+                let &[l, c] = shape(0) else { unreachable!() };
+                let x = inputs[0].slice::<T>();
+                let pad = kernel / 2;
+                for (t, row) in out.chunks_exact_mut(kernel * c).enumerate() {
+                    for (k, window) in row.chunks_exact_mut(c).enumerate() {
+                        match (stride * t + k).checked_sub(pad).filter(|&i| i < l) {
+                            Some(i) => window.copy_from_slice(&x[i * c..][..c]),
+                            None => window.fill(T::default()),
+                        }
+                    }
+                }
+            }
+            Op::Write => {
+                let value = inputs[1].slice::<T>();
+                let start = inputs[2].slice::<u32>()[0] as usize * (value.len() / shape(1)[0]);
+                out[start..start + value.len()].copy_from_slice(value);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Reads a float tensor as `&[f32]`, widening `BF16`/`F16` into `scratch`.
+unsafe fn as_f32<'a>(t: Tensor<'a>, scratch: &'a mut Option<Vec<f32>>) -> &'a [f32] {
+    unsafe {
+        match t.ty.dtype {
+            DType::F32 => std::slice::from_raw_parts(t.data as *const f32, t.ty.num_elements()),
+            DType::BF16 => {
+                let buf = scratch.insert(t.slice::<Bf16>().iter().map(|v| v.to_f32()).collect());
+                buf.as_slice()
+            }
+            DType::F16 => {
+                let buf = scratch.insert(t.slice::<F16>().iter().map(|v| v.to_f32()).collect());
+                buf.as_slice()
+            }
+            other => unreachable!("expected float tensor, got {other:?}"),
+        }
+    }
+}
+
+/// Writes `f32` values into a `BF16` or `F16` output tensor.
+unsafe fn store_float(src: &[f32], dst: Tensor) {
+    unsafe {
+        match dst.ty.dtype {
+            DType::BF16 => {
+                for (o, &v) in dst.slice_mut::<Bf16>().iter_mut().zip(src) {
+                    *o = Bf16::from_f32(v);
+                }
+            }
+            DType::F16 => {
+                for (o, &v) in dst.slice_mut::<F16>().iter_mut().zip(src) {
+                    *o = F16::from_f32(v);
+                }
+            }
+            other => unreachable!("expected half-float output, got {other:?}"),
+        }
+    }
+}
+
+/// Computes `node` from its `inputs` into `output`. Nodes whose result
+/// aliases an input are updated in place, with `output` pointing there.
+///
+/// # Safety
+/// Tensors must match the node's types, and `output` must not overlap the
+/// inputs other than through [`Op::alias`].
+pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
+    let dtype = |i: usize| inputs[i].ty.dtype;
+    let shape = |i: usize| &inputs[i].ty.shape[..];
+    unsafe {
+        match node.op {
+            Op::Input { .. }
+            | Op::Parameter { .. }
+            | Op::State { .. }
+            | Op::Constant { .. }
+            | Op::Reshape => unreachable!(),
+            Op::Broadcast
+            | Op::Permute { .. }
+            | Op::Concat { .. }
+            | Op::Slice { .. }
+            | Op::Im2col { .. }
+            | Op::Write => {
+                match node.ty.dtype.size() {
+                    4 => execute_copy::<u32>(node, inputs, output),
+                    2 => execute_copy::<u16>(node, inputs, output),
+                    s => unreachable!("copy of {s}-byte elements"),
+                }
+                return;
+            }
+            Op::Cast => {
+                let mut scratch = None;
+                let src = as_f32(inputs[0], &mut scratch);
+                match output.ty.dtype {
+                    DType::F32 => output.slice_mut::<f32>().copy_from_slice(src),
+                    DType::BF16 | DType::F16 => store_float(src, output),
+                    other => unreachable!("cast to {other:?}"),
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mut out_buf =
+            (output.ty.dtype != DType::F32).then(|| vec![0.0f32; output.ty.num_elements()]);
+        let out: &mut [f32] = match out_buf {
+            Some(ref mut buf) => buf,
+            None => output.slice_mut::<f32>(),
+        };
+        let (mut s0, mut s1, mut s2) = (None, None, None);
+        match node.op {
             Op::Gather => {
                 let ids = inputs[1].slice::<u32>();
                 match dtype(0) {
                     DType::F32 => gather(inputs[0].slice::<f32>(), ids, out),
                     DType::BF16 => gather(inputs[0].slice::<Bf16>(), ids, out),
+                    DType::F16 => gather(inputs[0].slice::<F16>(), ids, out),
                     DType::Q8 => {
                         let (scales, values) = inputs[0].q8();
                         gather(values, ids, out);
@@ -162,12 +267,13 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 }
             }
             Op::MatMul { transpose_b } => {
-                let (rank, a) = (shape(0).len(), inputs[0].slice::<f32>());
+                let (rank, a) = (shape(0).len(), as_f32(inputs[0], &mut s0));
                 let (m, k) = (shape(0)[rank - 2], shape(0)[rank - 1]);
                 let dims = [m, k, node.ty.shape[rank - 1]];
                 match dtype(1) {
                     DType::F32 => batched(a, inputs[1].slice::<f32>(), out, dims, transpose_b),
                     DType::BF16 => batched(a, inputs[1].slice::<Bf16>(), out, dims, transpose_b),
+                    DType::F16 => batched(a, inputs[1].slice::<F16>(), out, dims, transpose_b),
                     // Scales of the rows of `b`: of the columns of the result.
                     DType::Q8 => {
                         assert!(transpose_b, "Q8 is for the rows of a transposed matrix");
@@ -197,7 +303,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 }
             }
             Op::Add | Op::Mul => {
-                let (a, b) = (inputs[0].slice::<f32>(), inputs[1].slice::<f32>());
+                let (a, b) = (as_f32(inputs[0], &mut s0), as_f32(inputs[1], &mut s1));
                 let f = if node.op == Op::Add {
                     |x: f32, y: f32| x + y
                 } else {
@@ -220,13 +326,13 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 });
             }
             Op::Unary(Unary::Gelu) => {
-                let x = inputs[0].slice::<f32>();
+                let x = as_f32(inputs[0], &mut s0);
                 parallel(out, LANES, LANE_WORK * out.len(), |i, out| {
                     gelus(&x[i * LANES..], out)
                 });
             }
             Op::Unary(f) => {
-                let x = inputs[0].slice::<f32>();
+                let x = as_f32(inputs[0], &mut s0);
                 parallel(out, LANES, LANE_WORK * out.len(), |i, out| {
                     for (o, &x) in out.iter_mut().zip(&x[i * LANES..]) {
                         *o = unary(f, x);
@@ -234,7 +340,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 });
             }
             Op::Affine { scale, offset } => {
-                let x = inputs[0].slice::<f32>();
+                let x = as_f32(inputs[0], &mut s0);
                 parallel(out, LANES, LANE_WORK * out.len(), |i, out| {
                     for (o, &x) in out.iter_mut().zip(&x[i * LANES..]) {
                         *o = x * scale + offset;
@@ -242,7 +348,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 });
             }
             Op::Reduce(f) => {
-                let x = inputs[0].slice::<f32>();
+                let x = as_f32(inputs[0], &mut s0);
                 let rows = x.chunks_exact(x.len() / out.len());
                 for (o, row) in out.iter_mut().zip(rows) {
                     *o = match f {
@@ -251,33 +357,22 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     };
                 }
             }
-            Op::Im2col { kernel, stride } => {
-                let &[l, c] = shape(0) else { unreachable!() };
-                let x = inputs[0].slice::<f32>();
-                let pad = kernel / 2;
-                for (t, row) in out.chunks_exact_mut(kernel * c).enumerate() {
-                    for (k, window) in row.chunks_exact_mut(c).enumerate() {
-                        match (stride * t + k).checked_sub(pad).filter(|&i| i < l) {
-                            Some(i) => window.copy_from_slice(&x[i * c..][..c]),
-                            None => window.fill(0.0),
-                        }
-                    }
-                }
-            }
             Op::RmsNorm { eps } => {
-                let x = inputs[0].slice::<f32>();
+                let x = as_f32(inputs[0], &mut s0);
                 match dtype(1) {
                     DType::F32 => rms_norm(x, inputs[1].slice::<f32>(), eps, out),
                     DType::BF16 => rms_norm(x, inputs[1].slice::<Bf16>(), eps, out),
+                    DType::F16 => rms_norm(x, inputs[1].slice::<F16>(), eps, out),
                     DType::Q8 | DType::Q4 | DType::U32 => unreachable!(),
                 }
             }
             Op::LayerNorm { eps } => {
-                let x = inputs[0].slice::<f32>();
+                let x = as_f32(inputs[0], &mut s0);
                 let (w, b) = (inputs[1], inputs[2]);
                 match dtype(1) {
                     DType::F32 => layer_norm(x, [w.slice::<f32>(), b.slice()], eps, out),
                     DType::BF16 => layer_norm(x, [w.slice::<Bf16>(), b.slice()], eps, out),
+                    DType::F16 => layer_norm(x, [w.slice::<F16>(), b.slice()], eps, out),
                     DType::Q8 | DType::Q4 | DType::U32 => unreachable!(),
                 }
             }
@@ -286,18 +381,15 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     unreachable!()
                 };
                 let pos = inputs[1].slice::<u32>()[0];
-                rope(inputs[0].slice::<f32>(), pos, theta, [heads, dim], out);
-            }
-            Op::Write => {
-                let value = inputs[1].slice::<f32>();
-                let start = inputs[2].slice::<u32>()[0] as usize * (value.len() / shape(1)[0]);
-                out[start..start + value.len()].copy_from_slice(value);
+                rope(as_f32(inputs[0], &mut s0), pos, theta, [heads, dim], out);
             }
             Op::Attention { causal, window } => {
                 let (&[_, hq, d], &[s, hkv, _]) = (shape(0), shape(1)) else {
                     unreachable!()
                 };
-                let (q, k, v) = (inputs[0].slice(), inputs[1].slice(), inputs[2].slice());
+                let q = as_f32(inputs[0], &mut s0);
+                let k = as_f32(inputs[1], &mut s1);
+                let v = as_f32(inputs[2], &mut s2);
                 let pos = causal.then(|| inputs[3].slice::<u32>()[0] as usize);
                 attention(q, k, v, [s, hq, hkv, d], pos, window, out);
             }
@@ -307,11 +399,12 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 groups,
             } => {
                 let windows = Windows::new(shape(0), &node.ty.shape, shape(1), stride, padding);
-                let x = inputs[0].slice::<f32>();
+                let x = as_f32(inputs[0], &mut s0);
                 let channels = [shape(0)[1], node.ty.shape[1], groups];
                 match dtype(1) {
                     DType::F32 => conv(x, inputs[1].slice::<f32>(), out, windows, channels),
                     DType::BF16 => conv(x, inputs[1].slice::<Bf16>(), out, windows, channels),
+                    DType::F16 => conv(x, inputs[1].slice::<F16>(), out, windows, channels),
                     DType::Q8 | DType::Q4 | DType::U32 => unreachable!(),
                 }
             }
@@ -323,7 +416,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 let size = [0, 0, window[0], window[1]];
                 let windows = Windows::new(shape(0), &node.ty.shape, &size, stride, padding);
                 let ([h, w], [oh, ow]) = (windows.input, windows.output);
-                let planes = inputs[0].slice::<f32>().chunks_exact(h * w);
+                let planes = as_f32(inputs[0], &mut s0).chunks_exact(h * w);
                 for (plane, out) in planes.zip(out.chunks_exact_mut(oh * ow)) {
                     for (i, o) in out.iter_mut().enumerate() {
                         *o = f32::NEG_INFINITY;
@@ -335,6 +428,10 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     }
                 }
             }
+            _ => unreachable!(),
+        }
+        if let Some(ref buf) = out_buf {
+            store_float(buf, output);
         }
     }
 }

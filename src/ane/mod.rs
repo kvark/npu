@@ -28,7 +28,7 @@ use std::{
 };
 
 use crate::{
-    Bf16, Device, NotSupportedError,
+    Bf16, Device, F16, NotSupportedError,
     ir::{DType, Graph, NodeId, Op, Unary},
     session::{Line, Step},
 };
@@ -48,8 +48,9 @@ const ALIGNMENT: usize = 64;
 /// A copy of a state for the Neural Engine to read.
 struct State {
     id: NodeId,
-    /// Where the state is in the pool, and its number of elements.
+    /// Where the state is in the pool, its element type, and element count.
     offset: usize,
+    dtype: DType,
     count: usize,
     surface: Surface,
     layout: Layout,
@@ -112,7 +113,7 @@ fn fits(graph: &Graph, id: NodeId) -> bool {
 fn activation(graph: &Graph, id: NodeId) -> bool {
     let source = root(graph, id);
     let node = graph.node(source);
-    node.ty.dtype == DType::F32
+    node.ty.dtype.is_float()
         && !matches!(node.op, Op::Parameter { .. })
         && fits(graph, source)
         && fits(graph, id)
@@ -131,6 +132,7 @@ fn supported(graph: &Graph, id: NodeId, absorbed: &[bool]) -> bool {
     let node = graph.node(id);
     let i = &node.inputs;
     match node.op {
+        Op::Cast => value(i[0]) && node.ty.dtype.is_float(),
         Op::MatMul { .. } => {
             let plain = shape(id).len() == 2;
             plain && value(i[0]) && (parameter(i[1]) || value(i[1]) && fits(graph, id))
@@ -304,27 +306,68 @@ fn plan(graph: &Graph) -> (Vec<Step>, Vec<Segment>) {
     }
 }
 
-/// Copies rows of `f32` values to a surface as `fp16`, from row `first`.
-fn upload(surface: &Surface, layout: &Layout, data: &[f32], first: usize) {
+/// Copies rows of float values (`f32`, `bf16`, or `f16`) to an `fp16`
+/// surface, from row `first`. `f16` rows copy directly without conversion.
+fn upload(surface: &Surface, layout: &Layout, data: &[u8], dtype: DType, first: usize) {
+    let row_bytes = layout.width * dtype.size();
     surface.access(|bytes| {
         let rows = layout.rows().skip(first);
-        for (offset, row) in rows.zip(data.chunks_exact(layout.width)) {
+        for (offset, row) in rows.zip(data.chunks_exact(row_bytes)) {
             let target = &mut bytes[offset..offset + 2 * layout.width];
-            for (target, &value) in target.as_chunks_mut().0.iter_mut().zip(row) {
-                *target = mil::f16_bits(value).to_le_bytes();
+            match dtype {
+                DType::F16 => target.copy_from_slice(row),
+                DType::BF16 => {
+                    for (t, &s) in target.as_chunks_mut().0.iter_mut().zip(row.as_chunks().0) {
+                        let v = Bf16(u16::from_le_bytes(s)).to_f32();
+                        *t = mil::f16_bits(v).to_le_bytes();
+                    }
+                }
+                DType::F32 => {
+                    for (t, &s) in target.as_chunks_mut().0.iter_mut().zip(row.as_chunks().0) {
+                        *t = mil::f16_bits(f32::from_le_bytes(s)).to_le_bytes();
+                    }
+                }
+                other => unreachable!("upload of {other:?}"),
             }
         }
     });
 }
 
-/// Copies a surface to `columns` of the rows of `data`, as `f32`.
-fn download(surface: &Surface, layout: &Layout, data: &mut [f32], columns: &Range<usize>) {
-    let width = data.len() / (layout.channels * layout.height);
+/// Copies rows of `f32` values to an `fp16` surface.
+fn upload_f32(surface: &Surface, layout: &Layout, data: &[f32]) {
+    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+    upload(surface, layout, bytes, DType::F32, 0);
+}
+
+/// Copies an `fp16` surface to `columns` of the rows of `data` (`f32`,
+/// `bf16`, or `f16`). `f16` columns copy directly without conversion.
+fn download(
+    surface: &Surface,
+    layout: &Layout,
+    data: &mut [u8],
+    dtype: DType,
+    columns: &Range<usize>,
+) {
+    let elem = dtype.size();
+    let width = data.len() / elem / (layout.channels * layout.height);
     surface.access(|bytes| {
-        for (offset, row) in layout.rows().zip(data.chunks_exact_mut(width)) {
+        for (offset, row) in layout.rows().zip(data.chunks_exact_mut(width * elem)) {
             let source = &bytes[offset..offset + 2 * layout.width];
-            for (target, &value) in row[columns.clone()].iter_mut().zip(source.as_chunks().0) {
-                *target = mil::f16_to_f32(u16::from_le_bytes(value));
+            let slice = &mut row[columns.start * elem..columns.end * elem];
+            match dtype {
+                DType::F16 => slice.copy_from_slice(source),
+                DType::BF16 => {
+                    for (t, &s) in slice.as_chunks_mut().0.iter_mut().zip(source.as_chunks().0) {
+                        let v = mil::f16_to_f32(u16::from_le_bytes(s));
+                        *t = Bf16::from_f32(v).0.to_le_bytes();
+                    }
+                }
+                DType::F32 => {
+                    for (t, &s) in slice.as_chunks_mut().0.iter_mut().zip(source.as_chunks().0) {
+                        *t = mil::f16_to_f32(u16::from_le_bytes(s)).to_le_bytes();
+                    }
+                }
+                other => unreachable!("download of {other:?}"),
             }
         }
     });
@@ -467,6 +510,7 @@ impl Backend {
                 states.push(State {
                     id,
                     offset: offsets[id as usize],
+                    dtype: graph.node(id).ty.dtype,
                     count: graph.node(id).ty.num_elements(),
                     surface,
                     layout,
@@ -500,10 +544,11 @@ impl Backend {
     /// Engine keeps a copy of are copied again.
     pub(crate) fn flush(&self, offset: usize, size: usize) {
         for state in &self.states {
-            if state.offset < offset + size && offset < state.offset + state.count * 4 {
-                let data = unsafe { self.pool().add(state.offset) } as *const f32;
-                let data = unsafe { std::slice::from_raw_parts(data, state.count) };
-                upload(&state.surface, &state.layout, data, 0);
+            let bytes = state.count * state.dtype.size();
+            if state.offset < offset + size && offset < state.offset + bytes {
+                let data =
+                    unsafe { std::slice::from_raw_parts(self.pool().add(state.offset), bytes) };
+                upload(&state.surface, &state.layout, data, state.dtype, 0);
             }
         }
     }
@@ -519,7 +564,8 @@ impl Backend {
     /// Why the Neural Engine does not take a node.
     pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
         let why = match graph.node(id).op {
-            Op::MatMul { .. }
+            Op::Cast
+            | Op::MatMul { .. }
             | Op::Add
             | Op::Mul
             | Op::Unary(Unary::Silu)
@@ -548,9 +594,8 @@ impl Backend {
         unsafe { *(self.pool().add(offsets[id as usize]) as *const u32) as usize }
     }
 
-    fn values(&self, offsets: &[usize], id: NodeId, count: usize) -> &[f32] {
-        let data = unsafe { self.pool().add(offsets[id as usize]) } as *const f32;
-        unsafe { std::slice::from_raw_parts(data, count) }
+    fn bytes(&self, offsets: &[usize], id: NodeId, size: usize) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.pool().add(offsets[id as usize]), size) }
     }
 
     /// The elements of a parameter in `range`, of any type: no more, as
@@ -585,6 +630,9 @@ impl Backend {
             DType::F32 => range.map(word).collect(),
             DType::BF16 => range
                 .map(|i| Bf16(u16::from_le_bytes([data[i * 2], data[i * 2 + 1]])).to_f32())
+                .collect(),
+            DType::F16 => range
+                .map(|i| F16(u16::from_le_bytes([data[i * 2], data[i * 2 + 1]])).to_f32())
                 .collect(),
             DType::Q8 => {
                 // The scales of the rows, then their integers.
@@ -713,10 +761,11 @@ impl Backend {
         let position = |id| self.position(offsets, id);
         let compiled = &self.compiled[index];
         for (source, surface, layout) in &compiled.inputs {
-            let data = match *source {
+            match *source {
                 Source::Value(id) => {
-                    let count = graph.node(id).ty.num_elements();
-                    self.values(offsets, id, count).to_vec()
+                    let ty = &graph.node(id).ty;
+                    let data = self.bytes(offsets, id, ty.size());
+                    upload(surface, layout, data, ty.dtype, 0);
                 }
                 Source::State(_) => unreachable!(),
                 Source::Rotation {
@@ -728,14 +777,15 @@ impl Backend {
                 } => {
                     let start = position(pos);
                     let half = dim / 2;
-                    (0..tokens * half)
+                    let data: Vec<f32> = (0..tokens * half)
                         .map(|i| {
                             let at = (start + i / half) as f32;
                             let frequency = crate::cpu::frequency(i % half, theta, dim);
                             let (cos, sin) = crate::cpu::rotation(at, frequency);
                             if sine { sin } else { cos }
                         })
-                        .collect()
+                        .collect();
+                    upload_f32(surface, layout, &data);
                 }
                 Source::Mask {
                     pos,
@@ -749,7 +799,7 @@ impl Backend {
                         "attention past the end of the cache"
                     );
                     let length = rows + if fresh { tokens } else { 0 };
-                    (0..tokens * length)
+                    let data: Vec<f32> = (0..tokens * length)
                         .map(|i| {
                             let (t, j) = (i / length, i % length);
                             let visible = match fresh {
@@ -759,10 +809,10 @@ impl Backend {
                             };
                             if visible { 0.0 } else { MASKED }
                         })
-                        .collect()
+                        .collect();
+                    upload_f32(surface, layout, &data);
                 }
-            };
-            upload(surface, layout, &data, 0);
+            }
         }
 
         if let Err(e) = compiled.model.evaluate(&compiled.request) {
@@ -771,11 +821,11 @@ impl Backend {
 
         let pool = self.pool();
         for (id, columns, surface, layout) in &compiled.outputs {
-            let count = graph.node(*id).ty.num_elements();
+            let ty = &graph.node(*id).ty;
             let data = unsafe {
-                std::slice::from_raw_parts_mut(pool.add(offsets[*id as usize]) as *mut f32, count)
+                std::slice::from_raw_parts_mut(pool.add(offsets[*id as usize]), ty.size())
             };
-            download(surface, layout, data, columns);
+            download(surface, layout, data, ty.dtype, columns);
         }
         for &write in &self.segments[index].writes {
             let [state, value, pos] = graph.node(write).inputs[..] else {
@@ -786,24 +836,26 @@ impl Backend {
             let rows = value_ty.shape[0];
             let row = value_ty.num_elements() / rows;
             let state_ty = &graph.node(state).ty;
+            let elem = state_ty.dtype.size();
             assert!(
                 start + rows <= state_ty.shape[0],
                 "write past the end of the state"
             );
-            let data = self
-                .values(offsets, value, value_ty.num_elements())
-                .to_vec();
+            let data = self.bytes(offsets, value, value_ty.size()).to_vec();
             let target = unsafe {
-                std::slice::from_raw_parts_mut(
-                    pool.add(offsets[state as usize]) as *mut f32,
-                    state_ty.num_elements(),
-                )
+                std::slice::from_raw_parts_mut(pool.add(offsets[state as usize]), state_ty.size())
             };
-            target[start * row..][..data.len()].copy_from_slice(&data);
+            target[start * row * elem..][..data.len()].copy_from_slice(&data);
             let copy = self.states.iter().find(|s| s.id == state).unwrap();
             // Rows of the surface per row of the state.
             let per_row = row / copy.layout.width;
-            upload(&copy.surface, &copy.layout, &data, start * per_row);
+            upload(
+                &copy.surface,
+                &copy.layout,
+                &data,
+                copy.dtype,
+                start * per_row,
+            );
         }
     }
 }

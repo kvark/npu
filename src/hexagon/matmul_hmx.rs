@@ -69,35 +69,7 @@ pub(super) fn pack<T: Copy>(n: usize, k: usize, value: impl Fn(usize, usize) -> 
 
 /// The `f16` nearest `x`, ties to even, subnormal or infinite as it falls.
 pub(super) fn f16(x: f32) -> u16 {
-    let bits = x.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let abs = bits & 0x7fff_ffff;
-    if abs >= 0x7f80_0000 {
-        return sign | 0x7c00 | if abs > 0x7f80_0000 { 0x200 } else { 0 };
-    }
-    let exponent = (abs >> 23) as i32 - 127 + 15;
-    if exponent >= 31 {
-        return sign | 0x7c00;
-    }
-    if exponent <= 0 {
-        // Subnormal: the mantissa, with its leading 1, shifted to steps of
-        // 2^-24, rounded.
-        if exponent < -10 {
-            return sign;
-        }
-        let m = (abs & 0x7f_ffff) | 0x80_0000;
-        let shift = (14 - exponent) as u32;
-        let half = 1 << (shift - 1);
-        let rest = m & ((1 << shift) - 1);
-        let mut h = m >> shift;
-        if rest > half || (rest == half && h & 1 == 1) {
-            h += 1;
-        }
-        return sign | h as u16;
-    }
-    let rounded = abs + 0xfff + ((abs >> 13) & 1);
-    let h = (rounded >> 13) as i32 - (112 << 10);
-    sign | h.min(0x7c00) as u16
+    crate::F16::from_f32(x).0
 }
 
 fn r(n: u8) -> R {

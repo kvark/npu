@@ -165,6 +165,9 @@ fn supported(graph: &Graph, id: NodeId) -> bool {
     let i = &node.inputs;
     let shape = |id: NodeId| &graph.node(id).ty.shape[..];
     let dtype = |id: NodeId| graph.node(id).ty.dtype;
+    if node.ty.dtype != DType::F32 || i.is_empty() || dtype(i[0]) != DType::F32 {
+        return false;
+    }
     match node.op {
         Op::MatMul { transpose_b } => {
             let (&[_, k], n) = (shape(i[0]), shape(id)[1]) else {
@@ -180,7 +183,7 @@ fn supported(graph: &Graph, id: NodeId) -> bool {
                 _ => false,
             }
         }
-        Op::Add | Op::Mul if shape(i[0]) == shape(i[1]) => true,
+        Op::Add | Op::Mul if shape(i[0]) == shape(i[1]) => dtype(i[1]) == DType::F32,
         // A bias, added to every row.
         Op::Add => {
             let n = *shape(id).last().unwrap();
@@ -202,12 +205,12 @@ fn supported(graph: &Graph, id: NodeId) -> bool {
                 }
         }
         Op::Rope { .. } => shape(id)[2] % 64 == 0,
-        Op::Write => dtype(i[0]) == DType::F32,
+        Op::Write => dtype(i[1]) == DType::F32,
         Op::Attention { window: 0, .. } => {
             let (&[_, _, d], &[s, _, _]) = (shape(i[0]), shape(i[1])) else {
                 return false;
             };
-            d % 32 == 0 && s % 32 == 0
+            dtype(i[1]) == DType::F32 && dtype(i[2]) == DType::F32 && d % 32 == 0 && s % 32 == 0
         }
         _ => false,
     }
