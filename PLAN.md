@@ -425,12 +425,41 @@ residual, and goes alone. Whisper base's encoder takes 364 ms rather than
 kernels, so the test of their size takes those of a language model, and of
 Whisper, not all.
 
-1. Fusion as data: GEMMs with a norm before them and steps after them
-   (residuals after biases, a function, `bf16` out), and a streaming
-   kernel of lane-wise operations, generated for each session. They take
-   the place of `End`, the routines of maps and the limits of operations
-   on lane-wise nodes. A residual after a bias needs a fourth input of a
-   task, or the bias in the stream of another.
+## 8. Where Whisper's time goes
+
+Whisper base on the 7840HS, by steps of sessions and the cores' counts of
+cycles (ms):
+
+| | `f32`, 1500 frames | `bf16`, 1500 | `f32`, 256 |
+|---|---|---|---|
+| NPU | 102 | 191 | 25, in 26 segments |
+| attention on the CPU | 208 | | 7.6 |
+| layer norms, adds, GELU on the CPU | 46 | 41 | 5.4 |
+| the encoder | 345 | 227 | 42 |
+
+Of the NPU's 191 ms in `bf16`, GEMMs took 70 and full attention about
+110, on partners while their cores waited. A core and its partner now
+take 128 queries of a head together, the core half of their tiles, from
+one stream of keys and values: the encoder takes 172 ms. Cores have room
+for the kernel only in programs of few others: `core::fits` checks, and
+partners take it alone otherwise.
+
+GELU went through `erf` in `f64` on the CPU, 24 ms: in `f32` steps that
+vectorize, 8.
+
+A lane-wise kernel of its own cannot beat the CPU on adds and norms of
+1500 rows: outputs gather in memory tiles, a dozen operations for 3 MB,
+and the CPU adds them in 0.4 ms. They pay only within GEMMs, before
+(norms) and after (biases, residuals, functions), which takes a fourth
+input, or vectors of a linear placed together in one: at most 20 ms of the
+encoder.
+
+The app transcribes questions of up to 5 s by an encoder of 256 frames,
+in `f32`: 42 ms of 91. In `bf16`, its transcripts of the test clips are
+the same, the encoder takes 32 ms, and 11.4 s of audio 539 ms, not 710.
+
+1. Vectors of a linear placed together, as an input: norms before GEMMs,
+   and residuals after their biases.
 2. Graphs at random against the CPU, for lowering as it generalizes.
 3. Estimates of products of few tokens on the CPU, which take twice as long
    as the stream of their weights.
