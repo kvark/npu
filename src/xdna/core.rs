@@ -68,7 +68,8 @@ const _: () = assert!(RING.is_power_of_two() && memory::W[0].is_multiple_of(RING
 /// How a GEMM goes: columns a step, and its products of a token and block
 /// until the last step, by the bytes of their sums. On AIE2P, `int8` rows
 /// take steps of 64 columns, a chunk of bytes each, and their products by
-/// slice of `x`, see `core2p::gemm_products_int8`.
+/// slice of `x`, see `core2p::gemm_products_int8`; 4-bit rows likewise, by
+/// steps of 128 columns, see `core2p::gemm_products_q4`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GemmShape {
     pub step: usize,
@@ -82,10 +83,14 @@ impl GemmShape {
         spread: 1,
     };
 
-    pub fn new(arch: Arch, int8: bool) -> Self {
-        match (arch, int8) {
-            (Arch::Aie2p, true) => Self {
+    pub fn new(arch: Arch, dtype: crate::DType) -> Self {
+        match (arch, dtype) {
+            (Arch::Aie2p, crate::DType::Q8) => Self {
                 step: 2 * CHUNK,
+                spread: 4,
+            },
+            (Arch::Aie2p, crate::DType::Q4) => Self {
+                step: Q4_CHUNK,
                 spread: 4,
             },
             _ => Self::PLAIN,
@@ -158,13 +163,16 @@ pub mod command {
     /// 0, units, blocks per unit, flags, chunks of `x` streamed or 0 for a
     /// token in `IN[0]`, chunks of the residual streamed to the rows of `A`,
     /// the address of the output. Rows of `A` and of the output are units
-    /// of 16 values apart. Flags: whether the weights are `int8`, and
-    /// [`matrix::ROPE`](super::matrix::ROPE).
+    /// of 16 values apart. Flags: whether the weights are `int8`,
+    /// [`matrix::ROPE`](super::matrix::ROPE), and
+    /// [`matrix::Q4`](super::matrix::Q4).
     ///
     /// The input streams in that order, the weights last, by blocks of 4
     /// tiles of 8 columns by 4 rows, row by row, for every 8 columns. `int8`
     /// ones come as nibbles on AIE2 and bytes on AIE2P, a chunk of their
     /// scales before every [`SCALED_BLOCKS`](super::SCALED_BLOCKS) blocks.
+    /// 4-bit ones, on AIE2P, of one token, come as
+    /// [`q4_chunks`](super::q4_chunks) says.
     pub const MATRIX: u32 = 1;
     /// `y = f(b)` or `f(a, b)` for a routine: its address, the address of
     /// `a`, vectors of 16 lanes, the address of `b`.
@@ -191,17 +199,20 @@ pub mod command {
     /// a routine as for [`MATRIX`]. Words: steps of columns, as
     /// [`GemmShape`](super::GemmShape) says, tokens / 4, chunks of `x` a
     /// step, blocks, bytes from a token of the output to the next, blocks
-    /// per unit, units, the routine, chunks of scales a step for `int8` rows
-    /// or 0, chunks of the residual, which is then `A`, the address of the
-    /// output, the settings of an RMS norm of `x` or zeros, as for
-    /// `RMS_NORM` (on AIE2 alone), and for programs that round `x` to
+    /// per unit, units, the routine, the kind of weights, see
+    /// [`weight_kind`](super::weight_kind), chunks of the residual, which
+    /// is then `A`, the address of the output, the settings of an RMS norm
+    /// of `x` or zeros, as for `RMS_NORM` (on AIE2 alone), and for programs
+    /// that round `x` to
     /// `bf16`, [`gemm`](super::gemm) flags. See
     /// [`gemm_output`](super::gemm_output).
     ///
     /// The weights of the norm stream first, then the residual, into the
     /// output. Then every step: the step's columns of `x`, a row of each
     /// token after the other, the scales, and a chunk of each block, as for
-    /// `MATRIX`. Products of the norm's tokens go by `1 / rms` of each.
+    /// `MATRIX`; for 4-bit rows, a chunk of entries before each
+    /// [`Q4_GROUP`](super::Q4_GROUP) blocks. Products of the norm's tokens
+    /// go by `1 / rms` of each.
     ///
     /// A core and its partner take the same command, and as many tokens
     /// each: the core the first, the partner the next. The residual and
@@ -232,6 +243,61 @@ pub mod gemm {
 
 /// Blocks of `int8` rows whose scales fill a chunk.
 pub const SCALED_BLOCKS: usize = CHUNK_BYTES / (4 * BLOCK);
+
+/// Columns of a chunk of a block of 4-bit rows, see `core2p::products_q4`.
+pub const Q4_CHUNK: usize = 2 * CHUNK_BYTES / BLOCK;
+/// The bit of the kernels of a program, past those of the commands, for
+/// products of 4-bit rows in `MATRIX` and `GEMM`, see [`program`].
+pub const Q4_KERNEL: u32 = 31;
+/// Bytes of the scales and zero points of a block of 4-bit rows, for a
+/// block of [`Q4_BLOCK`](crate::Q4_BLOCK) columns: the scales in `bf16`, the
+/// zero points negated, a byte each, then nothing.
+pub const Q4_ENTRY: usize = 64;
+/// Blocks of columns whose scales fill a chunk.
+pub const Q4_ENTRIES: usize = CHUNK_BYTES / Q4_ENTRY;
+
+/// Chunks of a block of 4-bit rows of `columns`: of each [`Q4_ENTRIES`]
+/// blocks of columns, a chunk of their scales, then of their integers.
+pub fn q4_chunks(columns: usize) -> usize {
+    let blocks = columns / crate::Q4_BLOCK;
+    columns / Q4_CHUNK + blocks.div_ceil(Q4_ENTRIES)
+}
+
+/// Bytes of the entries of a step of a GEMM of 4-bit rows, for each block:
+/// those of its blocks of columns.
+pub const Q4_STEP_ENTRIES: usize = Q4_CHUNK / crate::Q4_BLOCK * Q4_ENTRY;
+/// Blocks of 4-bit rows whose entries of a step of a GEMM fill a chunk.
+pub const Q4_GROUP: usize = CHUNK_BYTES / Q4_STEP_ENTRIES;
+
+/// What weights a GEMM takes, as its word 9 says: 0 for `bf16`, 1 for
+/// `int8`, which take a chunk of scales a step, or 2 for 4 bits, which take
+/// a chunk of entries before each [`Q4_GROUP`] blocks of a step.
+pub fn weight_kind(dtype: crate::DType) -> u32 {
+    match dtype {
+        crate::DType::Q8 => 1,
+        crate::DType::Q4 => 2,
+        _ => 0,
+    }
+}
+
+/// Chunks of scales of a step of a GEMM by the kind of its weights, see
+/// [`weight_kind`], for `blocks` of them.
+pub fn gemm_scales(kind: u32, blocks: usize) -> usize {
+    match kind {
+        0 => 0,
+        1 => 1,
+        _ => blocks.div_ceil(Q4_GROUP),
+    }
+}
+
+/// Bytes of a block of rows of `columns` in `dtype`, as cores take them.
+pub fn block_bytes(dtype: crate::DType, columns: usize) -> usize {
+    match dtype {
+        crate::DType::Q4 => q4_chunks(columns) * CHUNK_BYTES,
+        _ => BLOCK * columns * dtype.size(),
+    }
+}
+
 /// What an `int8` weight `q` adds up to from its nibbles made `bf16`: `q`
 /// is stored as `q + 128`, and the high bytes add `128 + 16 * 128`.
 pub(super) const INT8_OFFSET: f32 = 2304.0;
@@ -277,7 +343,8 @@ pub fn input_bytes(command: &[u32]) -> usize {
             } else {
                 0
             };
-            norm + 2 * word(10) + word(1) * (2 * word(3) + word(9) + word(4))
+            let scales = gemm_scales(word(9) as u32, word(4));
+            norm + 2 * word(10) + word(1) * (2 * word(3) + scales + word(4))
         }
         other => panic!("No command {other}"),
     };
@@ -560,7 +627,8 @@ pub fn input_address(index: usize, offset: usize) -> u32 {
 
 /// The program, for the settings of a session, the cores' architecture and
 /// the kernels it takes: bit `id` for each command that the session sends,
-/// and that of [`command::ROPE`] for ropes in products too.
+/// that of [`command::ROPE`] for ropes in products too, and [`Q4_KERNEL`]
+/// for products of 4-bit rows.
 pub fn program(desc: &SessionDesc, arch: Arch, kernels: u32) -> Core {
     if arch == Arch::Aie2p {
         return super::core2p::program(desc, kernels);
@@ -1230,6 +1298,9 @@ pub mod matrix {
     /// that streams as the residual, angles of 32 values then their sines,
     /// to [`TABLE`].
     pub const ROPE: u32 = 2;
+    /// Flags: the weights are 4-bit, on AIE2P. The highest flag, so that
+    /// shifting the flags past the others tests it.
+    pub const Q4: u32 = 4;
     /// Where the table of a rope goes: past the weights of a norm.
     pub const TABLE: u32 = super::memory::TILES - super::CHUNK_BYTES as u32;
 }
@@ -3189,6 +3260,8 @@ mod tests {
     /// Assembling checks registers, and that the code fits.
     #[test]
     fn assembles() {
+        use super::command::{GEMM, MATRIX};
+        let q4 = 1 << super::Q4_KERNEL;
         for (timing, bf16_activations) in [(false, false), (true, false), (true, true)] {
             for arch in [super::Arch::Aie2, super::Arch::Aie2p] {
                 let desc = crate::SessionDesc {
@@ -3196,7 +3269,16 @@ mod tests {
                     bf16_activations,
                     ..Default::default()
                 };
-                super::program(&desc, arch, u32::MAX);
+                // Products of 4-bit rows take MATRIX or GEMM, not both, in
+                // programs of every kernel that count their time with `x`
+                // in `bf16`: 32 bytes short.
+                let kernels = match timing && bf16_activations {
+                    true => vec![!q4, !(1 << MATRIX), !(1 << GEMM)],
+                    false => vec![!q4, u32::MAX],
+                };
+                for kernels in kernels {
+                    super::program(&desc, arch, kernels);
+                }
             }
         }
     }

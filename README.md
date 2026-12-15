@@ -107,6 +107,13 @@ products absorb the RMS norm before them and a residual addition or
 `silu(gate) * up` after them; values headed for a KV cache are written
 straight to their row.
 
+On AIE2P (Strix), weights can also come in 4 bits (`DType::Q4`): blocks of
+32 columns, each with a `bf16` scale and a zero point, as AMD's Ryzen AI
+models keep them. The cores multiply them, as `int8` ones, as 8 × 8
+matrices of bytes by slices of the activations, and only then by their
+scales. A token's products with 52M of them take 0.77 ms on a Ryzen AI 9
+HX 370, `int8` ones 1.14 ms.
+
 Needs read and write access to `/dev/accel/accel0`, usually through the
 `render` group. Tests compare the NPU with the CPU: `cargo test --release`.
 

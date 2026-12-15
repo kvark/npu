@@ -304,6 +304,74 @@ fn int8_tiles(values: &[u8], first: usize, columns: usize, block: &mut [u8]) {
     }
 }
 
+/// The entries of each block of columns of a block of 4-bit rows in turn,
+/// then its chunks of integers, from the stream of [`q4_block`].
+fn q4_split(block: &[u8], columns: usize) -> (Vec<u8>, Vec<u8>) {
+    let (mut entries, mut integers) = (Vec::new(), Vec::new());
+    let mut chunks = block.chunks(core::CHUNK_BYTES);
+    let blocks = columns / crate::Q4_BLOCK;
+    for span in (0..blocks).step_by(core::Q4_ENTRIES) {
+        let count = core::Q4_ENTRIES.min(blocks - span);
+        entries.extend_from_slice(&chunks.next().unwrap()[..count * core::Q4_ENTRY]);
+        for _ in 0..count / 4 {
+            integers.extend_from_slice(chunks.next().unwrap());
+        }
+    }
+    (entries, integers)
+}
+
+/// A block of 4-bit rows from row `first` of `rows`, as AIE2P takes them,
+/// see `core2p::products_q4`: for each [`core::Q4_ENTRIES`] blocks of
+/// columns, a chunk of their [entries](core::Q4_ENTRY), then their integers
+/// in chunks of [`core::Q4_CHUNK`] columns, of 4 blocks of 4 groups of 8
+/// columns, each as two matrices of 8 columns by 8 rows, a row of 8 columns
+/// at a time, two integers to a byte, the low nibble first.
+fn q4_block(data: &[u8], rows: usize, columns: usize, first: usize, block: &mut [u8]) {
+    let blocks = columns / crate::Q4_BLOCK;
+    let (scales, rest) = data.split_at(rows * blocks * 2);
+    let (zeros, integers) = rest.split_at(rows * blocks);
+    let nibble = |row: usize, column: usize| {
+        integers[(row * columns + column) / 2] >> (4 * (column % 2)) & 15
+    };
+    block.fill(0);
+    let mut chunks = block.as_chunks_mut::<{ core::CHUNK_BYTES }>().0.iter_mut();
+    for span in (0..blocks).step_by(core::Q4_ENTRIES) {
+        let count = core::Q4_ENTRIES.min(blocks - span);
+        let entries = chunks.next().unwrap();
+        let entries = entries.as_chunks_mut::<{ core::Q4_ENTRY }>().0;
+        for (j, entry) in entries.iter_mut().take(count).enumerate() {
+            for r in 0..core::BLOCK {
+                let at = (first + r) * blocks + span + j;
+                entry[2 * r..2 * r + 2].copy_from_slice(&scales[2 * at..2 * at + 2]);
+                entry[32 + r] = (zeros[at] as i8).wrapping_neg() as u8;
+            }
+        }
+        for c in 0..count / 4 {
+            let chunk = chunks.next().unwrap();
+            // Value `v`: of block `v / 512` of the chunk, group
+            // `v / 128 % 4`, row `8 (v / 64 % 2) + v % 8`, and column
+            // `v % 64 / 8` of the group: pairs of rows in bytes.
+            let mut bytes = chunk.iter_mut();
+            for b in 0..4 {
+                let start = (span + 4 * c + b) * crate::Q4_BLOCK;
+                for g in 0..4 {
+                    for half in 0..2 {
+                        let rows = first + 8 * half;
+                        for column in start + 8 * g..start + 8 * g + 8 {
+                            for pair in 0..4 {
+                                let row = rows + 2 * pair;
+                                let low = nibble(row, column);
+                                let high = nibble(row + 1, column);
+                                *bytes.next().unwrap() = low | high << 4;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A block of rows of the weights, `columns` long, in the order the cores
 /// take them: tiles of 8 columns by 4 rows on AIE2, a column at a time, and
 /// of 2 columns by 16 rows on AIE2P, a row at a time, 4 tiles for each 8
@@ -706,7 +774,22 @@ impl Backend {
         for placement in placements {
             let first = placement.block * core::BLOCK;
             let gemm = placement.steps.is_some();
+            // GEMMs of 4-bit rows take the entries of the blocks of columns
+            // of each step where the scales of `int8` ones go.
+            let mut entries = Vec::new();
             let bytes = match (ty.dtype, self.arch) {
+                (DType::Q4, _) => {
+                    let mut bytes = vec![0; core::block_bytes(DType::Q4, columns)];
+                    q4_block(values, rows, columns, first, &mut bytes);
+                    match gemm {
+                        true => {
+                            let integers;
+                            (entries, integers) = q4_split(&bytes, columns);
+                            integers
+                        }
+                        false => bytes,
+                    }
+                }
                 (DType::BF16, arch) => {
                     let block = &values.as_chunks::<2>().0[first * columns..][..block];
                     tiles(arch, block, columns).into_flattened()
@@ -744,6 +827,13 @@ impl Backend {
                     let chunks = bytes.chunks(core::CHUNK_BYTES).skip(steps.first);
                     for (step, chunk) in chunks.take(steps.count).enumerate() {
                         write(placement.offset + step * steps.stride, chunk);
+                        let scales = match ty.dtype {
+                            DType::Q4 => {
+                                let at = (steps.first + step) * core::Q4_STEP_ENTRIES;
+                                &entries[at..][..core::Q4_STEP_ENTRIES]
+                            }
+                            _ => scales,
+                        };
                         write(placement.scales + step * steps.stride, scales);
                     }
                 }

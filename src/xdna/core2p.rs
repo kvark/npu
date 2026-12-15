@@ -75,6 +75,18 @@ struct Int8 {
     sum: Label,
 }
 
+/// Routines of products of 4-bit rows, for programs that take them, see
+/// [`Q4_KERNEL`](super::core::Q4_KERNEL).
+#[derive(Clone, Copy)]
+struct Q4 {
+    /// See [`q4_vectors`].
+    vectors: Label,
+    /// See [`q4_entries`].
+    entries: Label,
+    /// See [`q4_chunk`].
+    chunk: Label,
+}
+
 struct Coder {
     assembler: Assembler,
     marks: Option<Marks>,
@@ -87,6 +99,7 @@ struct Coder {
     int8: Int8,
     parts: i32,
     partner: bool,
+    q4: Option<Q4>,
 }
 
 impl std::ops::Deref for Coder {
@@ -257,6 +270,11 @@ fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROU
         chunk: assembler.label(),
         sum: assembler.label(),
     };
+    let q4 = (kernels >> super::core::Q4_KERNEL & 1 != 0).then(|| Q4 {
+        vectors: assembler.label(),
+        entries: assembler.label(),
+        chunk: assembler.label(),
+    });
     let counted = (desc.timing && !partner).then(|| Marks {
         open: assembler.label(),
         acquire: assembler.label(),
@@ -271,6 +289,7 @@ fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROU
         int8,
         parts: if desc.bf16_activations { 1 } else { 2 },
         partner,
+        q4,
     };
     // Routines first, as on AIE2.
     let start = a.label();
@@ -408,6 +427,17 @@ fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROU
     a.bind(int8.sum);
     sum_slices(&mut a);
     a.emit(ret());
+    if let Some(q4) = q4 {
+        a.bind(q4.vectors);
+        q4_vectors(&mut a);
+        a.emit(ret());
+        a.bind(q4.entries);
+        q4_entries(&mut a);
+        a.emit(ret());
+        a.bind(q4.chunk);
+        q4_chunk(&mut a);
+        a.emit(ret());
+    }
 
     if let Some(routines) = a.marks {
         marks(&mut a, routines);
@@ -1012,8 +1042,18 @@ fn matrix(a: &mut Coder) {
             let (int8, bf16, done) = (R(12), a.label(), a.label());
             param(a, int8, 12);
             a.emit(jz(int8, bf16));
+            let q4 = a.q4.map(|q4| (q4, a.label()));
+            if let Some((_, label)) = q4 {
+                q4_flag(a, int8);
+                a.emit(jnz(int8, label));
+            }
             products_int8(a);
             a.emit(jump(done));
+            if let Some((q4, label)) = q4 {
+                a.bind(label);
+                products_q4(a, q4);
+                a.emit(jump(done));
+            }
             a.bind(bf16);
             products(a);
             a.bind(done);
@@ -1162,6 +1202,226 @@ fn products_int8(a: &mut Coder) {
     });
 }
 
+/// Whether the weights of a `MATRIX` are 4-bit, into `r`: its flags past
+/// the others than [`matrix::Q4`](super::core::matrix::Q4).
+fn q4_flag(a: &mut Coder, r: Reg) {
+    use super::core::matrix;
+    const _: () = assert!(matrix::Q4 == 4 && matrix::INT8 < 4 && matrix::ROPE < 4);
+    param(a, r, matrix::FLAGS);
+    a.emit(lshl(r, r, MINUS_ONE));
+    a.emit(lshl(r, r, MINUS_ONE));
+}
+
+/// Products of a block of 4-bit rows with the slices of a token, see
+/// [`split_int8`], into `B` for rows 0 to 7 and `D` for rows 8 to 15, as
+/// [`int8_chunk`] leaves them, each block of 32 columns by its scales.
+///
+/// The weights come as [`q4_chunks`](super::core::q4_chunks) says: a chunk
+/// of entries for up to 16 blocks of columns, see `xdna::q4_block`, copied
+/// to [`memory::SCALES`], then a chunk for each 4 of them. Each block of
+/// columns takes its vectors, as [`q4_vectors`] makes them, and its
+/// products, see [`q4_products`], with zeros for a second token: those of
+/// the token in the low halves of `T` and `U` go by the scales, see
+/// [`q4_scaled`].
+fn products_q4(a: &mut Coder, q4: Q4) {
+    let (first, second, walk, w, entry) = (P(0), P(1), P(2), P(3), P(5));
+    let (left, count, scalar, columns) = (R(10), R(17), R(6), R(16));
+    let (int8, zip32, zip64) = (R(18), R(11), R(12));
+    a.emit(movxm(entry, local(slices::MAGIC)));
+    for q in 0..4 {
+        a.emit(vlda_x(quarter(A, q), entry, 64 * q as i32));
+    }
+    zero_accs(a, &[B, D]);
+    a.emit(movxm(scalar, local(memory::IN[0])));
+    a.emit(mov(first, scalar));
+    a.emit(movxm(scalar, local(slices::ZEROS)));
+    a.emit(mov(second, scalar));
+    a.emit(movxm(int8, MODE_INT8 as u32));
+    a.emit(mova(zip32, shuffle::ZIP_32_LOW));
+    a.emit(mova(zip64, modes::ZIP_64_LOW));
+    a.emit(mova(M(4), 64));
+    // Blocks of columns: columns / 32.
+    param(a, left, 2);
+    a.emit(lshl(left, left, MINUS_ONE));
+    let span = a.label();
+    a.bind(span);
+    a.emit(call_label(q4.entries));
+    // Scalar loads reach 32 bytes back.
+    a.emit(movxm(scalar, local(memory::SCALES) + 32));
+    a.emit(mov(entry, scalar));
+    // Up to 16 blocks of columns, 4 a chunk.
+    let all = a.label();
+    a.emit(mova(count, super::core::Q4_ENTRIES as i32));
+    a.emit(lt(scalar, left, count));
+    a.emit(jz(scalar, all));
+    a.emit(mov(count, left));
+    a.bind(all);
+    a.emit(sub(left, left, count));
+    a.emit(mova(scalar, -2));
+    a.emit(lshl(count, count, scalar));
+    each_chunk(a, count, w, |a| {
+        a.emit(mov(walk, w));
+        a.emit(mova(columns, 4));
+        repeat(a, columns, |a| {
+            // The zero points first, while the scales' registers are free,
+            // then the scales once the weights' registers are, so the
+            // products need not wait for either.
+            q4_zero_points(a);
+            q4_products(a, int8);
+            q4_scales(a);
+            for (acc, total, scales) in [(T, B, X(8)), (U, D, X(9))] {
+                a.emit(vsub(acc, acc, A, MODE));
+                q4_scaled(a, acc, [X(0), X(1)], scales, total);
+            }
+        });
+    });
+    a.emit(jnz(left, span));
+}
+
+/// A chunk of 4-bit rows, 4 blocks of 32 columns, with two tokens: from
+/// their vectors at `P(4)`, see [`q4_vectors`], and the integers at `P(2)`,
+/// which move past them, the slices of the first token at `P(0)`, which
+/// moves past the columns, and of the second, or zeros, at `P(1)`, which
+/// moves by `M(3)` a block of columns, and their magic numbers at `P(5)`.
+/// Each block of columns takes its products, see [`q4_products`], those of
+/// the first token in the low halves of `T` and `U`, of the second in the
+/// high ones, each half by the scales, see [`q4_scale`], into `B` and `D`.
+/// Takes `R(24)`, `MODE_INT8` in `R(18)`, `X(0)` to `X(9)` and `A`.
+fn q4_chunk(a: &mut Coder) {
+    let (second, vectors, magics, int8, columns) = (P(1), P(4), P(5), R(18), R(24));
+    a.emit(mova(columns, 4));
+    repeat(a, columns, |a| {
+        for q in 0..4 {
+            a.emit(vlda_x(quarter(A, q), magics, 64 * q as i32));
+        }
+        for (j, &v) in [X(6), X(7), X(8), X(9)].iter().enumerate() {
+            a.emit(vlda_x(v, vectors, 64 * j as i32));
+        }
+        a.emit(padda(vectors, 256));
+        q4_products(a, int8);
+        a.emit(padda_by(second, M(3)));
+        a.emit(vsub(T, T, A, MODE));
+        a.emit(vsub(U, U, A, MODE));
+        // The second token's half through the accumulator free then: `A`,
+        // then `T`.
+        for (acc, total, scales, free) in [(T, B, X(8), A), (U, D, X(9), T)] {
+            a.emit(vmov_cm(value(free), upper(acc)));
+            q4_scale(a, acc, [X(0), X(1)], scales);
+            q4_scale(a, free, [X(2), X(3)], scales);
+            a.emit(vmov_cm(upper(acc), value(free)));
+            a.emit(vadd(total, total, acc, MODE));
+        }
+    });
+}
+
+/// A chunk of entries of 4-bit rows from the stream into
+/// [`memory::SCALES`], by calls: [`Lr`] waits in memory meanwhile. Takes
+/// `P(2)`, `P(3)` and `R(7)`.
+fn q4_entries(a: &mut Coder) {
+    a.emit(st(Lr, CONSTANTS, KEPT_LINK));
+    a.emit(movxm(P(3), local(memory::SCALES)));
+    copy_chunks(a, ONE, [P(2), P(3)], R(7));
+    a.emit(lda(Lr, CONSTANTS, KEPT_LINK));
+}
+
+/// From the entry 32 bytes before `P(5)`, which moves past it: the negated
+/// zero points of each half of the rows as the columns of a matrix, in
+/// `X(6)` and `X(7)`, and their scales, 4 times over, in `X(8)` and `X(9)`,
+/// with the shuffle modes `ZIP_32_LOW` in `R(11)` and `ZIP_64_LOW` in
+/// `R(12)`. Takes `X(0)`, `X(2)` to `X(5)`, `R(5)`, `R(7)`, `R(9)` and
+/// `R(20)`.
+fn q4_vectors(a: &mut Coder) {
+    let zip64 = R(12);
+    let [w0, w1, w2, w3] = [R(5), R(7), R(9), R(20)];
+    q4_eights(a, X(6), [X(2), X(3)], 32, [w0, w1]);
+    q4_eights(a, X(7), [X(4), X(5)], 40, [w2, w3]);
+    // The first 4 scales of a half then the last 4, zipped by pairs.
+    q4_eights(a, X(8), [X(2), X(3)], 0, [w0, w1]);
+    q4_eights(a, X(9), [X(4), X(5)], 8, [w2, w3]);
+    a.emit(vshuffle(X(8), X(8), X(9), zip64));
+    q4_eights(a, X(9), [X(2), X(3)], 16, [w0, w1]);
+    q4_eights(a, X(0), [X(4), X(5)], 24, [w2, w3]);
+    a.emit(vshuffle(X(9), X(9), X(0), zip64));
+    a.emit(padda(P(5), super::core::Q4_ENTRY as i32));
+}
+
+/// 64 bytes of the 8 bytes at `offset` into the entry 32 bytes before
+/// `P(5)`, into `d`, by way of `t` and `u`, which `d` may be, with
+/// `ZIP_32_LOW` in `R(11)`.
+fn q4_eights(a: &mut Coder, d: Reg, [t, u]: [Reg; 2], offset: i32, [r, s]: [Reg; 2]) {
+    let (entry, zip32) = (P(5), R(11));
+    a.emit(lda(r, entry, offset - 32));
+    a.emit(lda(s, entry, offset - 28));
+    a.emit(vbcst32(t, r));
+    a.emit(vbcst32(u, s));
+    a.emit(vshuffle(d, t, u, zip32));
+}
+
+/// The negated zero points of the entry 32 bytes before `P(5)`, as
+/// [`q4_vectors`] makes them, by way of `X(8)` and `X(9)`. Takes `R(5)`,
+/// `R(7)`, `R(9)` and `R(20)`.
+fn q4_zero_points(a: &mut Coder) {
+    q4_eights(a, X(6), [X(6), X(8)], 32, [R(5), R(7)]);
+    q4_eights(a, X(7), [X(7), X(9)], 40, [R(9), R(20)]);
+}
+
+/// The scales of the entry 32 bytes before `P(5)`, which moves past it, as
+/// [`q4_vectors`] makes them, by way of `X(2)` and `X(3)`, with
+/// `ZIP_64_LOW` in `R(12)`. Takes `R(5)`, `R(7)`, `R(9)` and `R(20)`.
+fn q4_scales(a: &mut Coder) {
+    let zip64 = R(12);
+    q4_eights(a, X(8), [X(8), X(2)], 0, [R(5), R(7)]);
+    q4_eights(a, X(9), [X(9), X(3)], 8, [R(9), R(20)]);
+    a.emit(vshuffle(X(8), X(8), X(9), zip64));
+    q4_eights(a, X(9), [X(9), X(2)], 16, [R(5), R(7)]);
+    q4_eights(a, X(3), [X(3), X(2)], 24, [R(9), R(20)]);
+    a.emit(vshuffle(X(9), X(9), X(3), zip64));
+    a.emit(padda(P(5), super::core::Q4_ENTRY as i32));
+}
+
+/// The products of 4 groups of 8 columns of a block of 4-bit rows, at
+/// `P(2)`, which moves past them, by `M(4)`, with the slices of a token at
+/// `P(0)`, which moves past the columns, and of another or zeros at
+/// `P(1)`, which stays, and with the negated zero points in `X(6)` and
+/// `X(7)`: rows 0 to 7 into `T` and 8 to 15 into `U`, from the magic
+/// numbers in `A`, see [`int8_chunk`].
+fn q4_products(a: &mut Coder, int8: Reg) {
+    let (first, second, walk) = (P(0), P(1), P(2));
+    for g in 0..4 {
+        let x = [X(0), X(1)][g % 2];
+        let (y, weights) = [(Y(1), [X(2), X(3)]), (Y(2), [X(4), X(5)])][g % 2];
+        a.emit(vlda(low(x), first, 32 * g as i32));
+        a.emit(vlda(high(x), second, 32 * g as i32));
+        a.emit(vldb_unpack(y, walk, M(4)));
+        for (half, &acc) in [T, U].iter().enumerate() {
+            let from = if g == 0 { A } else { acc };
+            a.emit(vmac_int(acc, from, x, weights[half], int8));
+            a.emit(vmac_int(acc, acc, x, X(6 + half as u8), int8));
+        }
+    }
+    a.emit(padda(first, 128));
+}
+
+/// `total += t * scales` for the low half of `t`, 32 lanes of exact
+/// products in `f32`, which `t` loses: in two `bf16` parts `[h, m]` that
+/// hold them exactly.
+fn q4_scaled(a: &mut Coder, t: Reg, [h, m]: [Reg; 2], scales: Reg, total: Reg) {
+    a.emit(vconv_bf16_x(h, value(t)));
+    a.emit(vmsc(t, t, h, ONES, MODE));
+    a.emit(vconv_bf16_x(m, value(t)));
+    a.emit(vmac(total, total, h, scales, MODE));
+    a.emit(vmac(total, total, m, scales, MODE));
+}
+
+/// The low half of `t` by `scales`, in place, as [`q4_scaled`].
+fn q4_scale(a: &mut Coder, t: Reg, [h, m]: [Reg; 2], scales: Reg) {
+    a.emit(vconv_bf16_x(h, value(t)));
+    a.emit(vmsc(t, t, h, ONES, MODE));
+    a.emit(vconv_bf16_x(m, value(t)));
+    a.emit(vmul(t, h, scales, MODE));
+    a.emit(vmac(t, t, m, scales, MODE));
+}
+
 /// The rows of the block for the tokens, from `B`: into the output if
 /// another block of the unit follows, else through the routine.
 fn rows(a: &mut Coder) {
@@ -1181,6 +1441,11 @@ fn rows(a: &mut Coder) {
     }
     let sum = a.int8.sum;
     a.emit(call_label(sum));
+    // 4-bit rows took their scales by block.
+    if a.q4.is_some() {
+        q4_flag(a, int8);
+        a.emit(jnz(int8, plain));
+    }
     let scales = R(29);
     a.emit(mov(P(4), scales));
     a.emit(vlda_x(quarter(A, 0), P(4), 0));
@@ -1288,8 +1553,10 @@ fn gemm(a: &mut Coder) {
         a.bind(parted);
         open(a, timing::SCALES);
         let (scaled, again) = (a.label(), a.label());
+        // A chunk of scales for `int8` rows, kind 1.
         param(a, chunks, 9);
-        a.emit(jz(chunks, scaled));
+        a.emit(add_imm(R(7), chunks, -1));
+        a.emit(jnz(R(7), scaled));
         a.emit(sub(R(7), steps, total));
         a.emit(jnz(R(7), again));
         a.emit(movxm(P(3), local(memory::SCALES)));
@@ -1302,8 +1569,18 @@ fn gemm(a: &mut Coder) {
         let (int8, bf16, multiplied) = (R(12), a.label(), a.label());
         param(a, int8, 9);
         a.emit(jz(int8, bf16));
+        let q4 = a.q4.map(|q4| (q4, a.label()));
+        if let Some((_, label)) = q4 {
+            a.emit(add_imm(int8, int8, -2));
+            a.emit(jz(int8, label));
+        }
         gemm_products_int8(a);
         a.emit(jump(multiplied));
+        if let Some((q4, label)) = q4 {
+            a.bind(label);
+            gemm_products_q4(a, q4);
+            a.emit(jump(multiplied));
+        }
         a.bind(bf16);
         gemm_products(a);
         a.bind(multiplied);
@@ -1389,17 +1666,23 @@ fn gemm_parts(a: &mut Coder) {
 /// [`slice_row`], 256 bytes each into [`memory::PARTS`], and the magic
 /// numbers of each two, see [`magic_pair`], into [`slices::MAGICS`].
 fn gemm_slices(a: &mut Coder) {
-    let (chunks, blocks, pairs) = (R(6), R(10), R(19));
+    let (chunks, blocks, pairs, each) = (R(6), R(10), R(19), R(14));
     let (x, out, magics) = (P(2), P(1), P(4));
     let [e, e0, e1] = [R(5), R(30), R(31)];
     a.emit(movxm(out, local(memory::PARTS)));
     a.emit(movxm(magics, local(slices::MAGICS)));
-    let step = GemmShape::new(Arch::Aie2p, true).step;
-    a.emit(mova(blocks, (step / 64) as i32));
+    // Steps of 64 columns for `int8` rows, kind 1, and two tokens a half
+    // chunk; of 128 for 4-bit rows, kind 2, and two a chunk.
+    debug_assert_eq!(GemmShape::new(Arch::Aie2p, crate::DType::Q8).step, 64);
+    debug_assert_eq!(GemmShape::new(Arch::Aie2p, crate::DType::Q4).step, 128);
+    const _: () = assert!(CHUNK_BYTES == 1024);
+    param(a, blocks, 9);
+    a.emit(mova(each, 3));
+    a.emit(sub(each, each, blocks));
     param(a, chunks, 3);
     let (slice, magic) = (a.int8.slice, a.int8.magic);
     each_own_chunk(a, chunks, x, |a| {
-        a.emit(mova(pairs, (CHUNK_BYTES / 512) as i32));
+        a.emit(mov(pairs, each));
         repeat(a, pairs, |a| {
             a.emit(call_label(slice));
             a.emit(mov(e0, e));
@@ -1448,6 +1731,88 @@ fn gemm_products_int8(a: &mut Coder) {
             a.emit(padda_by(accs, step));
         });
     });
+}
+
+/// Products of a step with 4-bit weights: for each
+/// [`Q4_GROUP`](super::core::Q4_GROUP) blocks, their entries into
+/// [`memory::SCALES`], then for each block, the vectors of its 4 blocks of
+/// columns into [`memory::TILES`], see [`q4_vectors`], and for each two
+/// tokens their products by slice from [`memory::ACCS`], as
+/// [`gemm_products_int8`] has them, all of the block's columns, see
+/// [`q4_chunk`], and back.
+fn gemm_products_q4(a: &mut Coder, q4: Q4) {
+    let (first, second, walk, w, tiles, magics) = (P(0), P(1), P(2), P(3), P(4), P(5));
+    let (left, count, pairs, columns) = (R(10), R(17), R(19), R(24));
+    let (accs, entry, parts, scalar) = (R(14), R(15), R(16), R(6));
+    let (int8, zip32, zip64) = (R(18), R(11), R(12));
+    a.emit(movxm(int8, MODE_INT8 as u32));
+    a.emit(mova(zip32, shuffle::ZIP_32_LOW));
+    a.emit(mova(zip64, modes::ZIP_64_LOW));
+    a.emit(mova(M(4), 64));
+    a.emit(mova(M(3), 128));
+    a.emit(movxm(accs, local(memory::ACCS)));
+    param(a, left, 4);
+    let group = a.label();
+    a.bind(group);
+    a.emit(call_label(q4.entries));
+    // Scalar loads reach 32 bytes back.
+    a.emit(movxm(entry, local(memory::SCALES) + 32));
+    let all = a.label();
+    a.emit(mova(count, super::core::Q4_GROUP as i32));
+    a.emit(lt(scalar, left, count));
+    a.emit(jz(scalar, all));
+    a.emit(mov(count, left));
+    a.bind(all);
+    a.emit(sub(left, left, count));
+    each_chunk(a, count, w, |a| {
+        a.emit(mov(P(5), entry));
+        a.emit(movxm(tiles, local(memory::TILES)));
+        a.emit(mova(columns, 4));
+        repeat(a, columns, |a| {
+            a.emit(call_label(q4.vectors));
+            for (j, &v) in [X(6), X(7), X(8), X(9)].iter().enumerate() {
+                a.emit(vst_x(v, tiles, 64 * j as i32));
+            }
+            a.emit(padds(tiles, 256));
+        });
+        a.emit(mov(entry, P(5)));
+        a.emit(movxm(magics, local(slices::MAGICS)));
+        a.emit(movxm(parts, local(memory::PARTS)));
+        param(a, pairs, 2);
+        a.emit(lshl(pairs, pairs, ONE));
+        repeat(a, pairs, |a| {
+            a.emit(mov(tiles, accs));
+            for q in 0..4 {
+                a.emit(vlda_x(quarter(B, q), tiles, 64 * q as i32));
+                a.emit(vlda_x(quarter(D, q), tiles, 256 + 64 * q as i32));
+            }
+            // Each token's slices of the step: 512 bytes.
+            a.emit(mov(first, parts));
+            a.emit(movxm(scalar, 512));
+            a.emit(add(parts, parts, scalar));
+            a.emit(mov(second, parts));
+            a.emit(add(parts, parts, scalar));
+            a.emit(mov(walk, w));
+            a.emit(movxm(tiles, local(memory::TILES)));
+            a.emit(call_label(q4.chunk));
+            a.emit(mov(tiles, accs));
+            for q in 0..4 {
+                a.emit(vst_x(quarter(B, q), tiles, 64 * q as i32));
+                a.emit(vst_x(quarter(D, q), tiles, 256 + 64 * q as i32));
+            }
+            a.emit(add(accs, accs, scalar));
+            a.emit(padda(magics, 256));
+        });
+    });
+    a.emit(jnz(left, group));
+}
+
+/// The high half of the accumulator `d`, 32 lanes of `f32`.
+fn upper(d: Reg) -> Reg {
+    match d {
+        Dm(k) => Cm(2 * k + 1),
+        _ => unreachable!("{d:?}"),
+    }
 }
 
 /// Products of a step: for each block, its weights flipped into
@@ -1585,7 +1950,11 @@ fn gemm_rows(a: &mut Coder) {
     param(a, stride, 5);
     param(a, blocks, 6);
     param(a, residual, 10);
+    // Rows of `int8`, kind 1, alone take scales: kinds shift to the top
+    // bit, where that of 4 bits, 2, leaves 0.
     param(a, int8, 9);
+    a.emit(mova(R(11), 31));
+    a.emit(lshl(int8, int8, R(11)));
     param(a, routine, 8);
     // The products of a block take 256 bytes for each 4 tokens.
     param(a, a_step, 2);
