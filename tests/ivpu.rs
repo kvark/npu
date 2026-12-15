@@ -74,15 +74,36 @@ fn compare(g: Graph, cpu_nodes: usize, tolerance: f32) {
                 continue;
             };
             let values = noise(node.ty.num_elements(), (seed + 1000 * run) as u32 + 1);
-            npu.set(name, &values);
-            cpu.set(name, &values);
+            if node.ty.dtype == DType::BF16 {
+                let values: Vec<Bf16> = values.into_iter().map(Bf16::from_f32).collect();
+                npu.set(name, &values);
+                cpu.set(name, &values);
+            } else {
+                npu.set(name, &values);
+                cpu.set(name, &values);
+            }
         }
         npu.run();
         cpu.run();
-        for index in 0..cpu.graph().outputs().len() {
-            let (a, b) = (npu.output::<f32>(index), cpu.output::<f32>(index));
+        for (index, &out_id) in cpu.graph().outputs().iter().enumerate() {
+            let (a, b): (Vec<f32>, Vec<f32>) = match cpu.graph().node(out_id).ty.dtype {
+                DType::BF16 => (
+                    npu.output::<Bf16>(index)
+                        .iter()
+                        .map(|v| v.to_f32())
+                        .collect(),
+                    cpu.output::<Bf16>(index)
+                        .iter()
+                        .map(|v| v.to_f32())
+                        .collect(),
+                ),
+                _ => (
+                    npu.output::<f32>(index).to_vec(),
+                    cpu.output::<f32>(index).to_vec(),
+                ),
+            };
             let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let errors = a.iter().zip(b).map(|(a, b)| (a - b).abs() / scale);
+            let errors = a.iter().zip(&b).map(|(a, b)| (a - b).abs() / scale);
             let (at, worst) =
                 errors.enumerate().fold(
                     (0, 0.0),
@@ -110,18 +131,21 @@ fn products() {
         [1, 2048, 8200],
     ];
     for [m, k, n] in shapes {
-        for (dtype, transposed) in [(DType::BF16, true), (DType::F32, false), (DType::Q8, true)] {
-            let mut g = Graph::new();
-            let x = g.input("x", TensorType::f32(&[m, k]));
-            let shape = if transposed { [n, k] } else { [k, n] };
-            let w = g.parameter("w", TensorType::new(&shape, dtype));
-            let y = if transposed {
-                g.matmul_bt(x, w)
-            } else {
-                g.matmul(x, w)
-            };
-            g.set_outputs(&[y]);
-            compare(g, 0, 1e-2);
+        for x_dtype in [DType::F32, DType::BF16] {
+            for (dtype, transposed) in [(DType::BF16, true), (DType::F32, false), (DType::Q8, true)]
+            {
+                let mut g = Graph::new();
+                let x = g.input("x", TensorType::new(&[m, k], x_dtype));
+                let shape = if transposed { [n, k] } else { [k, n] };
+                let w = g.parameter("w", TensorType::new(&shape, dtype));
+                let y = if transposed {
+                    g.matmul_bt(x, w)
+                } else {
+                    g.matmul(x, w)
+                };
+                g.set_outputs(&[y]);
+                compare(g, 0, 1e-2);
+            }
         }
     }
 }

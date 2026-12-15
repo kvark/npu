@@ -1,8 +1,8 @@
 //! Operation-based IR: a model is a graph of tensor operations.
 //!
-//! Shapes are static. Activations are `f32`; parameters keep the type they
-//! are stored in, so that a backend can consume `bf16` or quantized weights
-//! directly.
+//! Shapes are static. Activations and states are floating-point (`f32`,
+//! `bf16`, or `f16`); parameters keep the type they are stored in, so that a
+//! backend can consume `bf16`, `f16`, or quantized weights directly.
 //! Values that outlive a run, like a KV cache, are [`Op::State`] nodes,
 //! updated through [`Op::Write`].
 
@@ -14,6 +14,7 @@ pub type NodeId = u32;
 pub enum DType {
     F32,
     BF16,
+    F16,
     /// 8-bit integers, times an `f32` scale per row: the scales, then the
     /// integers row by row. See [`quantize_q8`].
     Q8,
@@ -34,9 +35,15 @@ impl DType {
     pub fn size(self) -> usize {
         match self {
             Self::F32 | Self::U32 => 4,
-            Self::BF16 => 2,
+            Self::BF16 | Self::F16 => 2,
             Self::Q8 | Self::Q4 => 1,
         }
+    }
+
+    /// Whether values of this type are floating-point activations (`f32`,
+    /// `bf16`, or `f16`).
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::BF16 | Self::F16)
     }
 }
 
@@ -134,10 +141,61 @@ impl Bf16 {
     }
 }
 
+/// An IEEE 754 binary16 (`float16`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(transparent)]
+pub struct F16(pub u16);
+
+impl F16 {
+    /// Rounds to nearest even, producing subnormals or infinities as needed.
+    pub fn from_f32(value: f32) -> Self {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let abs = bits & 0x7fff_ffff;
+        if abs >= 0x7f80_0000 {
+            return Self(sign | 0x7c00 | if abs > 0x7f80_0000 { 0x200 } else { 0 });
+        }
+        let exponent = (abs >> 23) as i32 - 127 + 15;
+        if exponent >= 31 {
+            return Self(sign | 0x7c00);
+        }
+        if exponent <= 0 {
+            if exponent < -10 {
+                return Self(sign);
+            }
+            let m = (abs & 0x7f_ffff) | 0x80_0000;
+            let shift = (14 - exponent) as u32;
+            let half = 1 << (shift - 1);
+            let rest = m & ((1 << shift) - 1);
+            let mut h = m >> shift;
+            if rest > half || (rest == half && h & 1 == 1) {
+                h += 1;
+            }
+            return Self(sign | h as u16);
+        }
+        let rounded = abs + 0xfff + ((abs >> 13) & 1);
+        let h = (rounded >> 13) as i32 - (112 << 10);
+        Self(sign | h.min(0x7c00) as u16)
+    }
+
+    pub fn to_f32(self) -> f32 {
+        let sign = ((self.0 & 0x8000) as u32) << 16;
+        let exponent = ((self.0 >> 10) & 0x1F) as u32;
+        let mantissa = (self.0 & 0x3FF) as u32;
+        let magnitude = match exponent {
+            0 => (mantissa as f32 * 5.9604645e-8).to_bits(),
+            0x1F => 0x7F80_0000 | (mantissa << 13),
+            _ => ((exponent + 112) << 23) | (mantissa << 13),
+        };
+        f32::from_bits(sign | magnitude)
+    }
+}
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for f32 {}
     impl Sealed for super::Bf16 {}
+    impl Sealed for super::F16 {}
     impl Sealed for u32 {}
 }
 
@@ -160,6 +218,9 @@ impl Element for f32 {
 }
 impl Element for Bf16 {
     const DTYPE: DType = DType::BF16;
+}
+impl Element for F16 {
+    const DTYPE: DType = DType::F16;
 }
 impl Element for u32 {
     const DTYPE: DType = DType::U32;
@@ -217,6 +278,14 @@ impl TensorType {
         Self::new(shape, DType::F32)
     }
 
+    pub fn bf16(shape: &[usize]) -> Self {
+        Self::new(shape, DType::BF16)
+    }
+
+    pub fn f16(shape: &[usize]) -> Self {
+        Self::new(shape, DType::F16)
+    }
+
     pub fn num_elements(&self) -> usize {
         self.shape.iter().product()
     }
@@ -258,6 +327,8 @@ pub enum Op {
     },
     /// Same data, different shape.
     Reshape,
+    /// Converts floating-point elements to the node's [`DType`].
+    Cast,
     /// `x` repeated along its axes of 1 to a shape of the same rank.
     Broadcast,
     /// The axes of `x` in another order: axis `i` of the result is axis
@@ -463,13 +534,28 @@ impl Graph {
     }
 
     #[track_caller]
+    pub fn cast(&mut self, x: NodeId, dtype: DType) -> NodeId {
+        assert!(
+            self.ty(x).dtype.is_float() && dtype.is_float(),
+            "cannot cast {:?} to {dtype:?}",
+            self.ty(x).dtype
+        );
+        if self.ty(x).dtype == dtype {
+            return x;
+        }
+        let ty = TensorType::new(self.shape(x), dtype);
+        self.add_node(Op::Cast, &[x], ty)
+    }
+
+    #[track_caller]
     pub fn broadcast(&mut self, x: NodeId, shape: &[usize]) -> NodeId {
         let from = self.shape(x);
         let fits =
             from.len() == shape.len() && from.iter().zip(shape).all(|(&a, &b)| a == b || a == 1);
         assert!(fits, "cannot broadcast {from:?} to {shape:?}");
-        assert_eq!(self.ty(x).dtype, DType::F32, "broadcast of f32 only");
-        self.add_node(Op::Broadcast, &[x], TensorType::f32(shape))
+        let dtype = self.ty(x).dtype;
+        assert!(dtype.is_float(), "broadcast of float only, got {dtype:?}");
+        self.add_node(Op::Broadcast, &[x], TensorType::new(shape, dtype))
     }
 
     #[track_caller]
@@ -481,12 +567,13 @@ impl Graph {
             sorted.iter().copied().eq(0..from.len()),
             "{perm:?} permutes no {from:?}"
         );
-        assert_eq!(self.ty(x).dtype, DType::F32, "permute of f32 only");
+        let dtype = self.ty(x).dtype;
+        assert!(dtype.is_float(), "permute of float only, got {dtype:?}");
         let shape: Vec<usize> = perm.iter().map(|&axis| from[axis]).collect();
         let op = Op::Permute {
             perm: perm.to_vec(),
         };
-        self.add_node(op, &[x], TensorType::f32(&shape))
+        self.add_node(op, &[x], TensorType::new(&shape, dtype))
     }
 
     #[track_caller]
@@ -503,6 +590,11 @@ impl Graph {
 
     #[track_caller]
     fn matmul_impl(&mut self, a: NodeId, b: NodeId, transpose_b: bool) -> NodeId {
+        let dtype = self.ty(a).dtype;
+        assert!(
+            dtype.is_float(),
+            "matmul input must be float, got {dtype:?}"
+        );
         let (sa, sb) = (self.shape(a), self.shape(b));
         let rank = sa.len();
         assert!(rank >= 2 && sb.len() == rank, "matmul of {sa:?} by {sb:?}");
@@ -515,7 +607,7 @@ impl Graph {
         let mut shape = sa.to_vec();
         shape[rank - 1] = n;
         let op = Op::MatMul { transpose_b };
-        self.add_node(op, &[a, b], TensorType::f32(&shape))
+        self.add_node(op, &[a, b], TensorType::new(&shape, dtype))
     }
 
     /// `a [M, K] x b [K, N]`, batched over leading axes.
@@ -534,7 +626,10 @@ impl Graph {
     #[track_caller]
     fn binary(&mut self, op: Op, a: NodeId, b: NodeId) -> NodeId {
         assert_eq!(self.shape(a), self.shape(b), "{op:?} shapes differ");
-        let ty = TensorType::f32(self.shape(a));
+        let dtype = self.ty(a).dtype;
+        assert!(dtype.is_float(), "{op:?} of float only, got {dtype:?}");
+        assert_eq!(self.ty(b).dtype, dtype, "{op:?} dtypes differ");
+        let ty = TensorType::new(self.shape(a), dtype);
         self.add_node(op, &[a, b], ty)
     }
 
@@ -544,7 +639,12 @@ impl Graph {
     pub fn add_bias(&mut self, a: NodeId, b: NodeId) -> NodeId {
         let (sa, sb) = (self.shape(a), self.shape(b));
         assert!(sa.ends_with(sb), "bias {sb:?} of {sa:?}");
-        let ty = TensorType::f32(sa);
+        let dtype = self.ty(a).dtype;
+        assert!(
+            dtype.is_float() && self.ty(b).dtype.is_float(),
+            "bias add of float only"
+        );
+        let ty = TensorType::new(sa, dtype);
         self.add_node(Op::Add, &[a, b], ty)
     }
 
@@ -564,8 +664,10 @@ impl Graph {
         let &[l, c] = self.shape(x) else {
             panic!("im2col input must be [L, C]")
         };
+        let dtype = self.ty(x).dtype;
+        assert!(dtype.is_float(), "im2col of float only, got {dtype:?}");
         let rows = (l + 2 * (kernel / 2) - kernel) / stride + 1;
-        let ty = TensorType::f32(&[rows, kernel * c]);
+        let ty = TensorType::new(&[rows, kernel * c], dtype);
         self.add_node(Op::Im2col { kernel, stride }, &[x], ty)
     }
 
@@ -579,8 +681,9 @@ impl Graph {
 
     #[track_caller]
     fn elementwise(&mut self, op: Op, x: NodeId) -> NodeId {
-        assert_eq!(self.ty(x).dtype, DType::F32, "{op:?} of f32 only");
-        let ty = TensorType::f32(self.shape(x));
+        let dtype = self.ty(x).dtype;
+        assert!(dtype.is_float(), "{op:?} of float only, got {dtype:?}");
+        let ty = TensorType::new(self.shape(x), dtype);
         self.add_node(op, &[x], ty)
     }
 
@@ -596,31 +699,44 @@ impl Graph {
     /// The last axis of `x` reduced to one value.
     #[track_caller]
     pub fn reduce(&mut self, f: Reduce, x: NodeId) -> NodeId {
-        assert_eq!(self.ty(x).dtype, DType::F32, "reduction of f32 only");
+        let dtype = self.ty(x).dtype;
+        assert!(dtype.is_float(), "reduction of float only, got {dtype:?}");
         let mut shape = self.shape(x).to_vec();
         *shape.last_mut().expect("reduction of a scalar") = 1;
-        self.add_node(Op::Reduce(f), &[x], TensorType::f32(&shape))
+        self.add_node(Op::Reduce(f), &[x], TensorType::new(&shape, dtype))
     }
 
     #[track_caller]
     pub fn rms_norm(&mut self, x: NodeId, weight: NodeId, eps: f32) -> NodeId {
+        let dtype = self.ty(x).dtype;
+        assert!(
+            dtype.is_float() && self.ty(weight).dtype.is_float(),
+            "rms_norm of float only"
+        );
         assert_eq!(self.shape(x).last(), self.shape(weight).last());
-        let ty = TensorType::f32(self.shape(x));
+        let ty = TensorType::new(self.shape(x), dtype);
         self.add_node(Op::RmsNorm { eps }, &[x, weight], ty)
     }
 
     #[track_caller]
     pub fn layer_norm(&mut self, x: NodeId, weight: NodeId, bias: NodeId, eps: f32) -> NodeId {
+        let dtype = self.ty(x).dtype;
+        assert!(
+            dtype.is_float() && self.ty(weight).dtype.is_float(),
+            "layer_norm of float only"
+        );
         assert_eq!(self.shape(x).last(), self.shape(weight).last());
         assert_eq!(self.ty(weight), self.ty(bias));
-        let ty = TensorType::f32(self.shape(x));
+        let ty = TensorType::new(self.shape(x), dtype);
         self.add_node(Op::LayerNorm { eps }, &[x, weight, bias], ty)
     }
 
     #[track_caller]
     pub fn rope(&mut self, x: NodeId, pos: NodeId, theta: f32) -> NodeId {
+        let dtype = self.ty(x).dtype;
+        assert!(dtype.is_float(), "rope of float only, got {dtype:?}");
         assert_eq!(self.shape(x).len(), 3, "rope input must be [T, H, D]");
-        let ty = TensorType::f32(self.shape(x));
+        let ty = TensorType::new(self.shape(x), dtype);
         self.add_node(Op::Rope { theta }, &[x, pos], ty)
     }
 
@@ -628,6 +744,9 @@ impl Graph {
     pub fn write(&mut self, state: NodeId, value: NodeId, pos: NodeId) -> NodeId {
         assert!(matches!(self.node(state).op, Op::State { .. } | Op::Write));
         assert_eq!(self.shape(state)[1..], self.shape(value)[1..]);
+        let dtype = self.ty(state).dtype;
+        assert!(dtype.is_float(), "write state must be float, got {dtype:?}");
+        assert_eq!(self.ty(value).dtype, dtype, "write dtypes differ");
         let ty = self.ty(state).clone();
         self.add_node(Op::Write, &[state, value, pos], ty)
     }
@@ -669,12 +788,18 @@ impl Graph {
         pos: Option<NodeId>,
         window: usize,
     ) -> NodeId {
+        let dtype = self.ty(q).dtype;
+        let kv_dtype = self.ty(k).dtype;
+        assert!(
+            dtype.is_float() && kv_dtype.is_float() && self.ty(v).dtype == kv_dtype,
+            "attention inputs must be float"
+        );
         let (&[_, hq, d], &[_, hkv, dk]) = (self.shape(q), self.shape(k)) else {
             panic!("attention q must be [T, Hq, D] and k [S, Hkv, D]")
         };
         assert_eq!(self.shape(k), self.shape(v));
         assert!(d == dk && hq % hkv == 0, "attention head shapes mismatch");
-        let ty = TensorType::f32(self.shape(q));
+        let ty = TensorType::new(self.shape(q), dtype);
         let op = Op::Attention {
             causal: pos.is_some(),
             window,
@@ -686,6 +811,8 @@ impl Graph {
     #[track_caller]
     pub fn concat(&mut self, inputs: &[NodeId], axis: usize) -> NodeId {
         let mut shape = self.shape(inputs[0]).to_vec();
+        let dtype = self.ty(inputs[0]).dtype;
+        assert!(dtype.is_float(), "concat of float only, got {dtype:?}");
         assert!(axis < shape.len(), "concat along axis {axis} of {shape:?}");
         shape[axis] = 0;
         for &input in inputs {
@@ -693,11 +820,11 @@ impl Graph {
             let fits = other.len() == shape.len()
                 && (other.iter().zip(&shape).enumerate()).all(|(i, (a, b))| i == axis || a == b);
             assert!(fits, "cannot concat {other:?} to {shape:?}");
-            assert_eq!(self.ty(input).dtype, DType::F32, "concat of f32 only");
+            assert_eq!(self.ty(input).dtype, dtype, "concat dtypes differ");
             shape[axis] += other[axis];
         }
         let op = Op::Concat { axis };
-        self.add_node(op, inputs, TensorType::f32(&shape))
+        self.add_node(op, inputs, TensorType::new(&shape, dtype))
     }
 
     /// `len` entries of `x` along `axis`, from `start`: `x` itself if
@@ -709,13 +836,14 @@ impl Graph {
             start + len <= shape[axis],
             "slice past the end of {shape:?}"
         );
-        assert_eq!(self.ty(x).dtype, DType::F32, "slice of f32 only");
+        let dtype = self.ty(x).dtype;
+        assert!(dtype.is_float(), "slice of float only, got {dtype:?}");
         if len == shape[axis] {
             return x;
         }
         shape[axis] = len;
         let op = Op::Slice { axis, start };
-        self.add_node(op, &[x], TensorType::f32(&shape))
+        self.add_node(op, &[x], TensorType::new(&shape, dtype))
     }
 
     /// The output side of windows of `size` over `length` values.
@@ -742,7 +870,8 @@ impl Graph {
         };
         assert!(c % groups == 0 && o % groups == 0, "{groups} groups");
         assert_eq!(c / groups, per_group, "conv channels mismatch");
-        assert_eq!(self.ty(x).dtype, DType::F32, "conv of f32 only");
+        let dtype = self.ty(x).dtype;
+        assert!(dtype.is_float(), "conv of float only, got {dtype:?}");
         let shape = [
             n,
             o,
@@ -754,7 +883,7 @@ impl Graph {
             padding,
             groups,
         };
-        self.add_node(op, &[x, w], TensorType::f32(&shape))
+        self.add_node(op, &[x, w], TensorType::new(&shape, dtype))
     }
 
     #[track_caller]
@@ -768,7 +897,8 @@ impl Graph {
         let &[n, c, h, w] = self.shape(x) else {
             panic!("max pool of {:?}", self.shape(x))
         };
-        assert_eq!(self.ty(x).dtype, DType::F32, "max pool of f32 only");
+        let dtype = self.ty(x).dtype;
+        assert!(dtype.is_float(), "max pool of float only, got {dtype:?}");
         let shape = [
             n,
             c,
@@ -780,7 +910,7 @@ impl Graph {
             stride,
             padding,
         };
-        self.add_node(op, &[x], TensorType::f32(&shape))
+        self.add_node(op, &[x], TensorType::new(&shape, dtype))
     }
 }
 
@@ -833,5 +963,30 @@ mod tests {
         }
         // Zero stays zero.
         assert_eq!(out[40], 0.0);
+    }
+
+    #[test]
+    fn f16_round_trip() {
+        for (value, bits) in [
+            (0.0f32, 0x0000u16),
+            (-0.0, 0x8000),
+            (1.0, 0x3C00),
+            (-2.0, 0xC000),
+            (65504.0, 0x7BFF),
+            (1e6, 0x7C00),
+            (-1e6, 0xFC00),
+            (5.9604645e-8, 0x0001),
+            (-5.9604645e-8, 0x8001),
+            (1.0 + 0.5 / 1024.0, 0x3C00),
+            (1.0 + 1.5 / 1024.0, 0x3C02),
+        ] {
+            let h = super::F16::from_f32(value);
+            assert_eq!(h.0, bits, "from_f32({value})");
+            if value.abs() <= 65504.0 && value != 1.0 + 0.5 / 1024.0 && value != 1.0 + 1.5 / 1024.0
+            {
+                assert_eq!(h.to_f32().to_bits(), value.to_bits(), "to_f32({bits:#x})");
+            }
+        }
+        assert!(super::F16::from_f32(f32::NAN).to_f32().is_nan());
     }
 }

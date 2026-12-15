@@ -183,6 +183,7 @@ impl<W: io::Write> Lowerer<'_, W> {
         let inputs = node.inputs.clone();
         let shape = node.ty.shape.clone();
         let var = match node.op {
+            Op::Cast => self.value(node.inputs[0]),
             Op::MatMul { transpose_b } => {
                 let x = self.value(inputs[0]);
                 let b = root(self.graph, inputs[1]);

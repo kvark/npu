@@ -8,47 +8,20 @@ use std::{fmt::Write as _, io};
 /// Bits of the `fp16` nearest to `value`, ties to even. Out of range values
 /// saturate to the largest finite one.
 pub(super) fn f16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xFF) as i32;
-    let mantissa = bits & 0x7F_FFFF;
-    if exponent == 0xFF {
-        return match mantissa {
-            0 => sign | 0x7BFF,
-            _ => 0x7E00,
-        };
+    let h = crate::F16::from_f32(value).0;
+    let sign = h & 0x8000;
+    let mag = h & 0x7FFF;
+    if mag == 0x7C00 {
+        sign | 0x7BFF
+    } else if mag > 0x7C00 {
+        0x7E00
+    } else {
+        h
     }
-    // The exponent of the result, and the mantissa with its implicit bit.
-    let e = exponent - 127 + 15;
-    let m = mantissa | 0x80_0000;
-    let shift = if e > 0 { 13 } else { 14 - e };
-    if shift > 24 {
-        return sign;
-    }
-    let half = 1 << (shift - 1);
-    let rest = m & ((1 << shift) - 1);
-    let mut rounded = m >> shift;
-    if rest > half || (rest == half && rounded & 1 == 1) {
-        rounded += 1;
-    }
-    // Normal results carry the implicit bit into the exponent field.
-    let magnitude = match e > 0 {
-        true => ((e as u32) << 10) + rounded - 0x400,
-        false => rounded,
-    };
-    sign | magnitude.min(0x7BFF) as u16
 }
 
 pub(super) fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exponent = ((bits >> 10) & 0x1F) as u32;
-    let mantissa = (bits & 0x3FF) as u32;
-    let magnitude = match exponent {
-        0 => (mantissa as f32 * 5.9604645e-8).to_bits(),
-        0x1F => 0x7F80_0000 | (mantissa << 13),
-        _ => ((exponent + 112) << 23) | (mantissa << 13),
-    };
-    f32::from_bits(sign | magnitude)
+    crate::F16(bits).to_f32()
 }
 
 /// A literal the MIL parser reads back exactly.

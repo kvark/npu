@@ -27,7 +27,7 @@ use std::{
 };
 
 use crate::{
-    Bf16, DType, Device, NotSupportedError, PlatformError,
+    Bf16, DType, Device, F16, NotSupportedError, PlatformError,
     ir::{Graph, NodeId, Op},
     session::Step,
 };
@@ -293,8 +293,8 @@ fn owner(graph: &Graph, mut id: NodeId) -> NodeId {
     id
 }
 
-/// Whether the NPU takes node `id`: a product of `f32` activations by
-/// weights, or why not.
+/// Whether the NPU takes node `id`: a product of `f32` or `bf16`
+/// activations by weights, or why not.
 fn takes(graph: &Graph, id: NodeId) -> Result<(), String> {
     let node = graph.node(id);
     let Op::MatMul { transpose_b } = node.op else {
@@ -304,8 +304,11 @@ fn takes(graph: &Graph, id: NodeId) -> Result<(), String> {
     if !matches!(b.op, Op::Parameter { .. }) || b.ty.shape.len() != 2 {
         return Err("weights are not a parameter matrix".into());
     }
-    if x.ty.dtype != DType::F32 {
-        return Err("activations are not f32".into());
+    if !matches!(x.ty.dtype, DType::F32 | DType::BF16) {
+        return Err(format!("activations in {:?}", x.ty.dtype));
+    }
+    if !matches!(node.ty.dtype, DType::F32 | DType::BF16) {
+        return Err(format!("output in {:?}", node.ty.dtype));
     }
     if !transpose_b && b.ty.dtype == DType::Q8 {
         return Err("int8 weights not transposed".into());
@@ -599,6 +602,8 @@ impl Backend {
                     k: product.k as u32,
                     n: product.n as u32,
                     x: pool.address + offsets[product.x as usize] as u64,
+                    in_bf16: graph.node(product.x).ty.dtype == DType::BF16,
+                    out_bf16: graph.node(product.node).ty.dtype == DType::BF16,
                     weights: weights.address + product.weights_offset as u64,
                     table: weights.address + product.table_offset as u64,
                     output: pool.address + offsets[product.node as usize] as u64,
@@ -685,6 +690,9 @@ impl Backend {
                 DType::BF16 => {
                     Box::new(|i| Bf16(u16::from_le_bytes([data[2 * i], data[2 * i + 1]])))
                 }
+                DType::F16 => Box::new(|i| {
+                    Bf16::from_f32(F16(u16::from_le_bytes([data[2 * i], data[2 * i + 1]])).to_f32())
+                }),
                 DType::Q8 => {
                     let scale =
                         |o: usize| f32::from_le_bytes(data[4 * o..][..4].try_into().unwrap());

@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-use npu::{Bf16, DType, Op, Session, TensorType};
+use npu::{Bf16, DType, F16, Op, Session, TensorType};
 use serde_json::Value;
 
 struct Tensor {
@@ -185,6 +185,13 @@ impl Weights {
                         })?;
                         session.set(&name, &values);
                     }
+                    DType::F16 => {
+                        let mut values = Vec::with_capacity(ty.num_elements());
+                        self.read_rows(&tensor, |rows| {
+                            values.extend(rows.iter().map(|&v| F16::from_f32(v)))
+                        })?;
+                        session.set(&name, &values);
+                    }
                     DType::Q8 => {
                         // The scales of all rows, then their integers.
                         let columns = *ty.shape.last().unwrap();
@@ -233,6 +240,10 @@ impl Weights {
                 DType::F32 => session.set(&name, &values),
                 DType::BF16 => {
                     let values: Vec<Bf16> = values.iter().map(|&v| Bf16::from_f32(v)).collect();
+                    session.set(&name, &values);
+                }
+                DType::F16 => {
+                    let values: Vec<F16> = values.iter().map(|&v| F16::from_f32(v)).collect();
                     session.set(&name, &values);
                 }
                 DType::Q8 => {
@@ -293,6 +304,13 @@ impl Weights {
                     count * 2,
                     Some(DType::BF16),
                 )),
+                Some(DType::F16) => entries.push((
+                    name.clone(),
+                    "F16".into(),
+                    shape,
+                    count * 2,
+                    Some(DType::F16),
+                )),
                 Some(DType::F32) => entries.push((
                     name.clone(),
                     "F32".into(),
@@ -352,6 +370,14 @@ impl Weights {
                     self.read_rows(&name, |values| {
                         let values: Vec<u8> = (values.iter())
                             .flat_map(|&v| Bf16::from_f32(v).0.to_le_bytes())
+                            .collect();
+                        write(&values);
+                    })?;
+                }
+                Some(DType::F16) => {
+                    self.read_rows(&name, |values| {
+                        let values: Vec<u8> = (values.iter())
+                            .flat_map(|&v| F16::from_f32(v).0.to_le_bytes())
                             .collect();
                         write(&values);
                     })?;
