@@ -17,8 +17,17 @@ pub enum DType {
     /// 8-bit integers, times an `f32` scale per row: the scales, then the
     /// integers row by row. See [`quantize_q8`].
     Q8,
+    /// 4-bit unsigned integers in blocks of [`Q4_BLOCK`] columns, each block
+    /// with a `bf16` scale and a zero point: `w = scale * (q - zero)`. The
+    /// scales row by row, then the zero points, a byte each, then the
+    /// integers row by row, two to a byte, the low nibble first. See
+    /// [`quantize_q4`].
+    Q4,
     U32,
 }
+
+/// Columns of a block of [`DType::Q4`].
+pub const Q4_BLOCK: usize = 32;
 
 impl DType {
     /// Bytes of an element, scales aside.
@@ -26,7 +35,7 @@ impl DType {
         match self {
             Self::F32 | Self::U32 => 4,
             Self::BF16 => 2,
-            Self::Q8 => 1,
+            Self::Q8 | Self::Q4 => 1,
         }
     }
 }
@@ -48,6 +57,63 @@ pub fn quantize_q8(values: &[f32], columns: usize) -> Vec<u8> {
         bytes.extend(row.iter().map(|v| (v * inverse).round() as i8 as u8));
     }
     bytes
+}
+
+/// Rows of `columns` values as [`DType::Q4`]: each block of [`Q4_BLOCK`]
+/// spread over the 16 integers from its least to its greatest, which zero
+/// stays in reach of.
+pub fn quantize_q4(values: &[f32], columns: usize) -> Vec<u8> {
+    assert!(columns.is_multiple_of(Q4_BLOCK), "{columns} columns");
+    assert!(
+        columns > 0 && values.len().is_multiple_of(columns),
+        "{} values are not rows of {columns}",
+        values.len()
+    );
+    let mut scales = Vec::new();
+    let mut zeros = Vec::new();
+    let mut integers = Vec::new();
+    for block in values.as_chunks::<Q4_BLOCK>().0 {
+        let low = block.iter().fold(0f32, |m, &v| m.min(v));
+        let high = block.iter().fold(0f32, |m, &v| m.max(v));
+        let scale = Bf16::from_f32((high - low) / 15.0);
+        let s = scale.to_f32();
+        let zero = if s > 0.0 {
+            (-low / s).round().clamp(0.0, 15.0)
+        } else {
+            0.0
+        };
+        scales.extend(scale.0.to_le_bytes());
+        zeros.push(zero as u8);
+        let quantize = |v: f32| match s > 0.0 {
+            true => (v / s + zero).round().clamp(0.0, 15.0) as u8,
+            false => zero as u8,
+        };
+        let pairs = block.as_chunks::<2>().0.iter();
+        integers.extend(pairs.map(|p| quantize(p[0]) | quantize(p[1]) << 4));
+    }
+    scales.extend(zeros);
+    scales.extend(integers);
+    scales
+}
+
+/// The values of rows `rows` of a [`DType::Q4`] tensor of `columns`, into
+/// `out`.
+pub fn dequantize_q4(data: &[u8], columns: usize, rows: std::ops::Range<usize>, out: &mut [f32]) {
+    let blocks = columns / Q4_BLOCK;
+    let total = data.len() / (blocks * 3 + columns / 2);
+    let (scales, rest) = data.split_at(total * blocks * 2);
+    let (zeros, integers) = rest.split_at(total * blocks);
+    let count = rows.len() * columns;
+    for (i, v) in out[..count].iter_mut().enumerate() {
+        let at = rows.start * columns + i;
+        let block = at / Q4_BLOCK;
+        let scale = Bf16(u16::from_le_bytes([
+            scales[2 * block],
+            scales[2 * block + 1],
+        ]));
+        let q = integers[at / 2] >> (4 * (at % 2)) & 15;
+        *v = scale.to_f32() * (q as f32 - zeros[block] as f32);
+    }
 }
 
 /// A `bfloat16`: the upper half of an `f32`.
@@ -159,6 +225,7 @@ impl TensorType {
     pub fn size(&self) -> usize {
         let scales = match self.dtype {
             DType::Q8 => self.num_elements() / self.shape.last().unwrap_or(&1) * 4,
+            DType::Q4 => return self.num_elements() / Q4_BLOCK * 3 + self.num_elements() / 2,
             _ => 0,
         };
         self.num_elements() * self.dtype.size() + scales
@@ -747,5 +814,24 @@ mod tests {
     #[should_panic(expected = "7 values are not rows of 3")]
     fn quantizes_whole_rows() {
         super::quantize_q8(&[0.0; 7], 3);
+    }
+
+    #[test]
+    fn quantizes_blocks_of_nibbles() {
+        let mut values: Vec<f32> = (0..64).map(|i| i as f32 / 4.0 - 2.0).collect();
+        values[40] = 0.0;
+        let bytes = super::quantize_q4(&values, 64);
+        let ty = super::TensorType::new(&[1, 64], super::DType::Q4);
+        assert_eq!(bytes.len(), ty.size());
+        let mut out = vec![0.0; 64];
+        super::dequantize_q4(&bytes, 64, 0..1, &mut out);
+        for (block, (o, v)) in out.chunks(32).zip(values.chunks(32)).enumerate() {
+            let scale = super::Bf16(u16::from_le_bytes([bytes[2 * block], bytes[2 * block + 1]]));
+            for (o, v) in o.iter().zip(v) {
+                assert!((o - v).abs() <= scale.to_f32() / 2.0 + 1e-6, "{o} for {v}");
+            }
+        }
+        // Zero stays zero.
+        assert_eq!(out[40], 0.0);
     }
 }

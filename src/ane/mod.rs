@@ -587,6 +587,14 @@ impl Backend {
                     .map(|i| data[rows * 4 + i] as i8 as f32 * word(i / columns))
                     .collect()
             }
+            DType::Q4 => {
+                let columns = *ty.shape.last().unwrap();
+                let rows = (range.start / columns)..range.end.div_ceil(columns);
+                let mut values = vec![0.0; rows.len() * columns];
+                let first = rows.start * columns;
+                crate::ir::dequantize_q4(data, columns, rows, &mut values);
+                values[range.start - first..range.end - first].to_vec()
+            }
             DType::U32 => unreachable!(),
         }
     }
