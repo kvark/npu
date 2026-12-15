@@ -3,7 +3,9 @@
 //! It defines what the operations compute, runs whatever a device cannot,
 //! and is what device results are checked against.
 
-use crate::ir::{Bf16, DType, F16, Graph, Node, NodeId, Op, Reduce, TensorType, Unary};
+use crate::ir::{
+    Bf16, DType, F16, Graph, Node, NodeId, Op, Q4_BLOCK, Q4Blocks, Reduce, TensorType, Unary,
+};
 
 /// A value as stored in memory, readable as `f32`.
 pub trait Scalar: Copy + Send + Sync {
@@ -285,19 +287,16 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                             out_row.iter_mut().zip(scales).for_each(|(v, s)| *v *= s);
                         }
                     }
+                    // The rows of `b` of each product follow those of the one
+                    // before.
                     DType::Q4 => {
                         assert!(transpose_b, "Q4 is for the rows of a transposed matrix");
-                        let ty = &inputs[1].ty;
-                        let columns = ty.shape[ty.shape.len() - 1];
-                        let rows = ty.num_elements() / columns;
-                        let mut values = vec![0.0; rows * columns];
-                        crate::ir::dequantize_q4(
-                            inputs[1].slice::<u8>(),
-                            columns,
-                            0..rows,
-                            &mut values,
-                        );
-                        batched(a, &values, out, dims, true);
+                        let n = dims[2];
+                        let products = inputs[1].ty.num_elements() / (k * n);
+                        let pairs = a.chunks_exact(m * k).zip(out.chunks_exact_mut(m * n));
+                        for (i, (a, out)) in pairs.take(products).enumerate() {
+                            matmul_q4(a, inputs[1].slice::<u8>(), i * n, out, dims);
+                        }
                     }
                     DType::U32 => unreachable!(),
                 }
@@ -568,20 +567,26 @@ fn dot_any<T: Scalar>(a: &[f32], b: &[T]) -> f32 {
         .zip(b_tail)
         .map(|(&x, &y)| x * y.to_f32())
         .sum();
+    sum(acc) + tail
+}
+
+/// The sum of the lanes of a product.
+#[inline(always)]
+fn sum<const N: usize>(mut acc: [f32; N]) -> f32 {
     // Halves at a time, for a few adds in a row rather than a lane each. On
     // ARM, that has LLVM keep the lanes in pairs, half its registers, and
     // products take three times as long: there, the lanes one after another.
     if !cfg!(target_arch = "x86_64") {
-        return acc.iter().sum::<f32>() + tail;
+        return acc.iter().sum();
     }
-    let mut width = LANES;
+    let mut width = N;
     while width > 1 {
         width /= 2;
         for i in 0..width {
             acc[i] += acc[i + width];
         }
     }
-    acc[0] + tail
+    acc[0]
 }
 
 /// Multiply-adds per thread worth splitting a matrix product for.
@@ -788,6 +793,13 @@ mod cost {
     pub const BANDWIDTH: f64 = 2.5e10;
     /// Multiply-adds a second of products of many tokens.
     pub const MACS: f64 = 1.55e11;
+    /// Multiply-adds a second of products of 4-bit matrices, whose values
+    /// are unpacked for each row that takes them: their arithmetic bounds
+    /// them rather than memory. Measured on a Ryzen AI 9 HX 370, as is the
+    /// next.
+    pub const Q4_MACS: f64 = 8e10;
+    /// The same, of each thread of such a product, as small ones take few.
+    pub const Q4_THREAD_MACS: f64 = 1.5e10;
     /// Multiply-adds a second of attention: 35 G over 187 rows, 67 G over
     /// 1500.
     pub const ATTENTION: f64 = 5e10;
@@ -812,7 +824,11 @@ pub(crate) fn seconds(graph: &Graph, id: NodeId) -> f64 {
                 Op::Conv { .. } => out * (w[1] * w[2] * w[3]) as f64,
                 _ => out * *input(0).shape.last().unwrap() as f64,
             };
-            input(1).size() as f64 / cost::BANDWIDTH + macs / cost::MACS
+            let rate = match input(1).dtype {
+                DType::Q4 => (cost::Q4_THREAD_MACS * width(graph, id) as f64).min(cost::Q4_MACS),
+                _ => cost::MACS,
+            };
+            input(1).size() as f64 / cost::BANDWIDTH + macs / rate
         }
         // Rows of a causal attention see half of each other, at position 0,
         // and those in its window at most.
@@ -891,21 +907,92 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
         }
         return;
     }
-    // Split the columns between threads: each reads its part of `b` once,
-    // and writes its own pieces of the rows.
-    let threads = threads_for(n, m * n * k);
-    let bound = |t: usize| t * n / threads;
-    let compute = |n0: usize, rows: &mut dyn Iterator<Item = &mut [f32]>| {
-        for (a_row, out) in a.chunks_exact(k).zip(rows) {
+    on_columns(out, n, m * n * k, &|n0, rows| {
+        for (a_row, out) in a.chunks_exact(k).zip(rows.iter_mut()) {
             for (j, o) in out.iter_mut().enumerate() {
                 *o = dot(a_row, &b[(n0 + j) * k..][..k]);
             }
         }
-    };
-    if threads == 1 {
-        return compute(0, &mut out.chunks_exact_mut(n));
+    });
+}
+
+/// The product of `[m, k]` rows and rows `first..first + n` of a
+/// [`DType::Q4`] matrix of `k` columns, transposed. Its values are taken as
+/// they are, a block at a time.
+fn matmul_q4(a: &[f32], b: &[u8], first: usize, out: &mut [f32], [m, k, n]: [usize; 3]) {
+    // The values of each block of `a` in the order of the nibbles of `b`:
+    // those of the low ones, then those of the high ones.
+    let mut ordered = vec![0.0; m * k];
+    let blocks = ordered.as_chunks_mut::<Q4_BLOCK>().0.iter_mut();
+    for (ordered, a) in blocks.zip(a.as_chunks::<Q4_BLOCK>().0) {
+        for (i, pair) in a.as_chunks::<2>().0.iter().enumerate() {
+            (ordered[i], ordered[Q4_BLOCK / 2 + i]) = (pair[0], pair[1]);
+        }
     }
-    let mut pieces: Vec<Vec<&mut [f32]>> = (0..threads).map(|_| Vec::with_capacity(m)).collect();
+    let (scales, zeros, integers) = crate::ir::q4_parts(b, k);
+    let blocks = k / Q4_BLOCK;
+    on_columns(out, n, m * n * k, &|n0, rows| {
+        let count = rows.first().map_or(0, |row| row.len());
+        for j in 0..count {
+            let at = (first + n0 + j) * blocks;
+            let row = (
+                &scales[at..][..blocks],
+                &zeros[at..][..blocks],
+                &integers[at..][..blocks],
+            );
+            for (a, out) in ordered.chunks_exact(k).zip(rows.iter_mut()) {
+                out[j] = dot_q4(a, row);
+            }
+        }
+    });
+}
+
+/// The product of `a`, its blocks in the order of the nibbles, and a row of
+/// a [`DType::Q4`] matrix: its scales, zeros and integers.
+fn dot_q4(a: &[f32], row: Q4Blocks) -> f32 {
+    // The same sums in wider registers, where the processor has them.
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { dot_q4_avx2(a, row) };
+    }
+    dot_q4_any(a, row)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn dot_q4_avx2(a: &[f32], row: Q4Blocks) -> f32 {
+    dot_q4_any(a, row)
+}
+
+#[inline(always)]
+fn dot_q4_any(a: &[f32], (scales, zeros, integers): Q4Blocks) -> f32 {
+    const HALF: usize = Q4_BLOCK / 2;
+    let mut acc = [0.0f32; HALF];
+    let blocks = a.as_chunks::<Q4_BLOCK>().0.iter().zip(scales).zip(zeros);
+    for (((a, &scale), &zero), integers) in blocks.zip(integers) {
+        let (scale, zero) = (Bf16(u16::from_le_bytes(scale)).to_f32(), zero as f32);
+        for i in 0..HALF {
+            let low = (integers[i] & 15) as f32 - zero;
+            let high = (integers[i] >> 4) as f32 - zero;
+            acc[i] += scale * (a[i] * low + a[HALF + i] * high);
+        }
+    }
+    sum(acc)
+}
+
+/// Runs `f` on threads for `work` multiply-adds in all, each on a part of
+/// the `n` columns of the rows of `out`: with the first column of its part,
+/// and its pieces of the rows. Each reads its part of a transposed matrix
+/// once.
+fn on_columns(
+    out: &mut [f32],
+    n: usize,
+    work: usize,
+    f: &(dyn Fn(usize, &mut [&mut [f32]]) + Sync),
+) {
+    let threads = threads_for(n, work);
+    let bound = |t: usize| t * n / threads;
+    let mut pieces: Vec<Vec<&mut [f32]>> = (0..threads).map(|_| Vec::new()).collect();
     for mut row in out.chunks_exact_mut(n) {
         for (t, piece) in pieces.iter_mut().enumerate() {
             let (first, rest) = std::mem::take(&mut row).split_at_mut(bound(t + 1) - bound(t));
@@ -914,12 +1001,7 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
         }
     }
     let pieces: Vec<_> = pieces.into_iter().map(std::sync::Mutex::new).collect();
-    on_threads(threads, &|t| {
-        compute(
-            bound(t),
-            &mut pieces[t].lock().unwrap().iter_mut().map(|p| &mut **p),
-        )
-    });
+    on_threads(threads, &|t| f(bound(t), &mut pieces[t].lock().unwrap()));
 }
 
 /// Coefficients of Numerical Recipes' approximation of `erfc`, from `t^0`.
@@ -1238,6 +1320,31 @@ mod tests {
         });
         let timeout = std::time::Duration::from_secs(10);
         assert_eq!(receive.recv_timeout(timeout), Ok(true));
+    }
+
+    #[test]
+    fn products_of_nibbles() {
+        // Two products of three rows, of matrices of enough rows for threads.
+        let [m, k, n] = [3, 512, 2051];
+        let values: Vec<f32> = (0..2 * n * k)
+            .map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 512.0)
+            .collect();
+        let b = crate::quantize_q4(&values, k);
+        let mut unpacked = vec![0.0; values.len()];
+        crate::dequantize_q4(&b, k, 0..2 * n, &mut unpacked);
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 31 % 97) as f32 - 48.0) / 64.0)
+            .collect();
+        assert!(super::threads_for(n, m * n * k) > 1 || super::threads() == 1);
+        for product in 0..2 {
+            let (mut out, mut expected) = (vec![0.0; m * n], vec![0.0; m * n]);
+            super::matmul_q4(&a, &b, product * n, &mut out, [m, k, n]);
+            let rows = &unpacked[product * n * k..][..n * k];
+            super::matmul(&a, rows, &mut expected, [m, k, n], true);
+            for (o, e) in out.iter().zip(&expected) {
+                assert!((o - e).abs() <= 1e-4 * e.abs().max(1.0), "{o} for {e}");
+            }
+        }
     }
 
     #[test]

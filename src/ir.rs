@@ -106,21 +106,32 @@ pub fn quantize_q4(values: &[f32], columns: usize) -> Vec<u8> {
 /// The values of rows `rows` of a [`DType::Q4`] tensor of `columns`, into
 /// `out`.
 pub fn dequantize_q4(data: &[u8], columns: usize, rows: std::ops::Range<usize>, out: &mut [f32]) {
+    let (scales, zeros, integers) = q4_parts(data, columns);
+    // A block at a time: its scale and zero, then its pairs of values.
+    let blocks = columns / Q4_BLOCK;
+    let (first, count) = (rows.start * blocks, rows.len() * blocks);
+    let out = out[..count * Q4_BLOCK].as_chunks_mut::<Q4_BLOCK>().0;
+    let blocks = scales[first..][..count].iter().zip(&zeros[first..]);
+    for ((out, (&scale, &zero)), integers) in out.iter_mut().zip(blocks).zip(&integers[first..]) {
+        let (scale, zero) = (Bf16(u16::from_le_bytes(scale)).to_f32(), zero as f32);
+        for (pair, &byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(integers) {
+            pair[0] = scale * ((byte & 15) as f32 - zero);
+            pair[1] = scale * ((byte >> 4) as f32 - zero);
+        }
+    }
+}
+
+/// The scales, zeros and integers of blocks of a [`DType::Q4`] tensor.
+pub(crate) type Q4Blocks<'a> = (&'a [[u8; 2]], &'a [u8], &'a [[u8; Q4_BLOCK / 2]]);
+
+/// The blocks of a [`DType::Q4`] tensor of `columns`, in the order of its
+/// rows.
+pub(crate) fn q4_parts(data: &[u8], columns: usize) -> Q4Blocks<'_> {
     let blocks = columns / Q4_BLOCK;
     let total = data.len() / (blocks * 3 + columns / 2);
     let (scales, rest) = data.split_at(total * blocks * 2);
     let (zeros, integers) = rest.split_at(total * blocks);
-    let count = rows.len() * columns;
-    for (i, v) in out[..count].iter_mut().enumerate() {
-        let at = rows.start * columns + i;
-        let block = at / Q4_BLOCK;
-        let scale = Bf16(u16::from_le_bytes([
-            scales[2 * block],
-            scales[2 * block + 1],
-        ]));
-        let q = integers[at / 2] >> (4 * (at % 2)) & 15;
-        *v = scale.to_f32() * (q as f32 - zeros[block] as f32);
-    }
+    (scales.as_chunks().0, zeros, integers.as_chunks().0)
 }
 
 /// A `bfloat16`: the upper half of an `f32`.
@@ -988,5 +999,18 @@ mod tests {
             }
         }
         assert!(super::F16::from_f32(f32::NAN).to_f32().is_nan());
+    }
+
+    #[test]
+    fn dequantizes_any_rows() {
+        let values: Vec<f32> = (0..4 * 96)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 16.0)
+            .collect();
+        let bytes = super::quantize_q4(&values, 96);
+        let mut all = vec![0.0; values.len()];
+        super::dequantize_q4(&bytes, 96, 0..4, &mut all);
+        let mut some = vec![0.0; 2 * 96];
+        super::dequantize_q4(&bytes, 96, 1..3, &mut some);
+        assert_eq!(some, all[96..3 * 96]);
     }
 }
