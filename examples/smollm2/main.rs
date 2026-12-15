@@ -251,7 +251,6 @@ fn main() {
     let desc = SessionDesc {
         npu: !cpu,
         timing: flag("--timing"),
-        bf16_activations: flag("--bf16-activations"),
         ..SessionDesc::default()
     };
     let mut args = all.iter().filter(|a| !a.starts_with("--")).cloned();

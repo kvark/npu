@@ -100,15 +100,14 @@ impl Layout {
 }
 
 /// A product of `x [m, k]` by `weights [n, k]` into `output [m, n]`, at
-/// places in DDR. `x` is in `f32` if `convert`, which its transfers round to
-/// `bf16`, or else in `bf16` already; weights are in `bf16`, of `n` rounded
-/// up to 16, and the weights table has rows for them as [`table`] writes.
+/// places in DDR. `x` is in `f32`, which its transfers round to `bf16`;
+/// weights are in `bf16`, of `n` rounded up to 16, and the weights table
+/// has rows for them as [`table`] writes.
 pub(crate) struct Product {
     pub m: u32,
     pub k: u32,
     pub n: u32,
     pub x: u64,
-    pub convert: bool,
     pub weights: u64,
     pub table: u64,
     pub output: u64,
@@ -187,7 +186,6 @@ impl Pipeline {
         let (rows, channels) =
             (layout.blocks(p.m, p.k, p.n, self.tiles)).expect("Product does not fit");
         let chunks = p.n.div_ceil(channels);
-        let x_element = if p.convert { 4 } else { 2 };
         let all = (1 << self.tiles) - 1;
         for m0 in (0..p.m).step_by(rows as usize) {
             let block_rows = rows.min(p.m - m0);
@@ -195,11 +193,11 @@ impl Pipeline {
             let first: Vec<Task> = (0..self.tiles.min(chunks)).map(|t| self.task(t)).collect();
             self.builder.transfer(
                 Transfer {
-                    src: p.x + (m0 * p.k * x_element) as u64,
+                    src: p.x + (m0 * p.k * 4) as u64,
                     dst: cmx(all, WORKSPACE.start),
-                    src_shape: Shape::linear(block_rows * p.k * x_element),
+                    src_shape: Shape::linear(block_rows * p.k * 4),
                     dst_shape: Shape::linear(block_rows * p.k * 2),
-                    to_bf16: p.convert,
+                    to_bf16: true,
                 },
                 &Vec::from_iter(self.drain),
                 &Vec::from_iter(first.iter().map(|t| t.barriers[LOADED as usize])),

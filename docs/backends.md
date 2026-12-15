@@ -16,9 +16,7 @@ cargo run --release --example smollm2 -- --cpu ~/models/SmolLM2-135M "The capita
 
 `--int8` quantizes the matrices to `int8`, with a scale per row. `--timing`
 has the NPU's cores count the cycles of each phase of their work
-(`SessionDesc::timing`), and prints them. `--bf16-activations` rounds the
-inputs of the prompt's matrix products to `bf16`
-(`SessionDesc::bf16_activations`), for speed.
+(`SessionDesc::timing`), and prints them.
 
 On a Ryzen 7 7840HS, all of the model but the embedding lookup runs on the
 NPU as it generates, a submission per token. Over a prompt, the NPU runs the
@@ -37,10 +35,10 @@ inference per run of them, and the CPU the rest. The text is the same as the
 CPU's, in every mode. A prompt of 550 tokens, then tokens/s on average over
 300 tokens (from run to run, these vary by up to 10):
 
-| | NPU | NPU, `--bf16-activations` | CPU |
-|---|---|---|---|
-| `bf16` | 0.48 s, then 40 | 0.36 s, then 42 | 1.08 s, then 64 |
-| `int8` | 0.49 s, then 39 | 0.35 s, then 41 | 1.07 s, then 83 |
+| | NPU | CPU |
+|---|---|---|
+| `bf16` | 0.36 s, then 42 | 1.08 s, then 64 |
+| `int8` | 0.35 s, then 41 | 1.07 s, then 83 |
 
 So the NPU takes prompts, and the CPU generates faster.
 
@@ -76,9 +74,7 @@ four heads, and outputs four heads by four columns.
 [`firmware`](../examples/firmware.rs) measures what the firmware takes per
 command.
 
-The cores multiply only `bf16`. Activations stay `f32`: a factor splits into
-`bf16` parts that sum to it, three of them against another activation and two
-against a weight, so results follow the CPU's closely. Weights stay `bf16`,
+The cores multiply native `bf16` into `f32` accumulators. Weights stay `bf16`,
 read straight from the checkpoint, or come as `int8` with a scale per row:
 their nibbles become `bf16` numbers next to constant high bytes. Matrix
 products absorb the RMS norm before them and a residual addition or
@@ -87,10 +83,11 @@ straight to their row.
 
 On AIE2P (Strix), weights can also come in 4 bits (`DType::Q4`): blocks of
 32 columns, each with a `bf16` scale and a zero point, as AMD's Ryzen AI
-models keep them. The cores multiply them, as `int8` ones, as 8 × 8
-matrices of bytes by slices of the activations, and only then by their
-scales. A token's products with 52M of them take 0.77 ms on a Ryzen AI 9
-HX 370, `int8` ones 1.14 ms.
+models keep them. The cores quantize each token's activations to signed `int8`
+with a power-of-2 scale and multiply `int8` and `Q4` weights natively as 8 × 8
+matrices of bytes into `int32` accumulators, unscaling and applying weight
+scales afterward. A token's products with 52M of them take 0.77 ms on a Ryzen
+AI 9 HX 370, `int8` ones 1.14 ms.
 
 Needs read and write access to `/dev/accel/accel0`, usually through the
 `render` group. Tests compare the NPU with the CPU: `cargo test --release`.
@@ -110,14 +107,10 @@ through three buffers per tile, so loads overlap products: about 2 TFLOPS
 on a product of 2048³, and 39 GB/s of weights for a single row.
 
 The DPUs multiply `bf16` into `f32` sums. Weights become `bf16` as they are
-set, `int8` ones exactly, with their scales in the weights tables.
-Activations are rounded to `bf16` by the DMA engine with
-`--bf16-activations`. Otherwise they go in two `bf16` parts that sum to them,
-which the host splits before an inference, so results follow the CPU's to
-about 1e-5. For a few rows the parts are stacked and the host adds their
-results, so weights are read once.
+set, `int8` ones exactly, with their scales in the weights tables, and
+activations are rounded to `bf16` on the fly by the DMA engine.
 
-Sums and products of values between products of `bf16` activations run on
+Sums and products of values between products run on
 the first SHAVE core of each tile, in `f32`, so that the products stay in
 one inference. The core runs our own runtime and kernels, generated in Rust
 ([`shave`](../src/ivpu/shave.rs)) from an encoding of its instructions found
@@ -211,9 +204,8 @@ Matrix products of 16 rows or more, of `bf16` or `int8` weights, run on HMX,
 the DSP's matrix unit, which multiplies `f16` tiles of 32 × 32 in VTCM
 ([`matmul_hmx`](../src/hexagon/matmul_hmx.rs)). The host packs the weights
 into tiles once, scaled by column so that `f16` holds them exactly. Each row
-of inputs is scaled by a power of 2 and split into two `f16` parts, both
-multiplied; the accumulators are stored as `f16`, and what that misses is
-stored too, so results follow the CPU's to about 1e-5 as well. While one HVX
+of inputs is scaled by a power of 2 and converted to `f16` for a single HMX
+pass; results are stored as `f16`, widened to `f32`, and unscaled. While one HVX
 context drives HMX, the others copy the next weights into VTCM and convert
 the last results. The session takes HMX and VTCM from the system's compute
 resource manager, through weak imports that the loader resolves. HMX

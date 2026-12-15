@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
-use npu::{Bf16, DType, Graph, Session, SessionDesc, TensorType, Unary};
+use npu::{Bf16, DType, Graph, Session, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -21,25 +21,21 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
 static NPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A session of `g` on an Intel NPU, or none without one.
-fn on_npu(g: Graph, bf16_activations: bool) -> Option<Session> {
+fn on_npu(g: Graph) -> Option<Session> {
     if !npu::device().is_ok_and(|device| device.driver == "intel_vpu") {
         eprintln!("Skipping: no Intel NPU");
         return None;
     }
-    let desc = SessionDesc {
-        bf16_activations,
-        ..SessionDesc::default()
-    };
-    let session = Session::with_desc(g, &desc);
+    let session = Session::new(g);
     assert!(session.has_npu(), "No NPU");
     Some(session)
 }
 
 /// Runs `g` on the NPU and the CPU, where `cpu_nodes` operations stay on the
 /// CPU either way, twice, and compares the outputs relative to their scale.
-fn compare(g: Graph, cpu_nodes: usize, bf16_activations: bool, tolerance: f32) {
+fn compare(g: Graph, cpu_nodes: usize, tolerance: f32) {
     let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut npu) = on_npu(g.clone(), bf16_activations) else {
+    let Some(mut npu) = on_npu(g.clone()) else {
         return;
     };
     let operations = npu.cpu_operations();
@@ -103,8 +99,8 @@ fn compare(g: Graph, cpu_nodes: usize, bf16_activations: bool, tolerance: f32) {
 }
 
 /// Products by weights of each type, transposed or not, of shapes that do
-/// and do not fill chunks of 16 channels, in both precisions of activations.
-/// Weights in `f32` round to `bf16`.
+/// and do not fill chunks of 16 channels. Activations and `f32` weights
+/// round to `bf16`.
 #[test]
 fn products() {
     let shapes = [
@@ -115,21 +111,17 @@ fn products() {
     ];
     for [m, k, n] in shapes {
         for (dtype, transposed) in [(DType::BF16, true), (DType::F32, false), (DType::Q8, true)] {
-            for bf16_activations in [false, true] {
-                let mut g = Graph::new();
-                let x = g.input("x", TensorType::f32(&[m, k]));
-                let shape = if transposed { [n, k] } else { [k, n] };
-                let w = g.parameter("w", TensorType::new(&shape, dtype));
-                let y = if transposed {
-                    g.matmul_bt(x, w)
-                } else {
-                    g.matmul(x, w)
-                };
-                g.set_outputs(&[y]);
-                let rounded = bf16_activations || dtype == DType::F32;
-                let tolerance = if rounded { 1e-2 } else { 1e-4 };
-                compare(g, 0, bf16_activations, tolerance);
-            }
+            let mut g = Graph::new();
+            let x = g.input("x", TensorType::f32(&[m, k]));
+            let shape = if transposed { [n, k] } else { [k, n] };
+            let w = g.parameter("w", TensorType::new(&shape, dtype));
+            let y = if transposed {
+                g.matmul_bt(x, w)
+            } else {
+                g.matmul(x, w)
+            };
+            g.set_outputs(&[y]);
+            compare(g, 0, 1e-2);
         }
     }
 }
@@ -153,14 +145,10 @@ fn mlp() {
     let y = g.matmul_bt(c, down);
     let y = g.add(x, y);
     g.set_outputs(&[y]);
-    for bf16_activations in [false, true] {
-        let tolerance = if bf16_activations { 1e-2 } else { 1e-4 };
-        compare(g.clone(), 4, bf16_activations, tolerance);
-    }
+    compare(g, 4, 1e-2);
 }
 
-/// Products of activations the NPU made: in one inference if they are
-/// rounded, else in two, the host splitting them between.
+/// Products of activations the NPU made, in one inference.
 #[test]
 fn chained() {
     let mut g = Graph::new();
@@ -170,13 +158,11 @@ fn chained() {
     let y = g.matmul_bt(x, a);
     let z = g.matmul_bt(y, b);
     g.set_outputs(&[z]);
-    compare(g.clone(), 0, true, 2e-2);
-    compare(g, 0, false, 1e-4);
+    compare(g, 0, 2e-2);
 }
 
-/// Sums and products of values between products of `bf16` activations, on
-/// a SHAVE core in `f32`: of many chunks and of a few values. In parts, the
-/// host splits activations between, so it takes them.
+/// Sums and products of values between products, on a SHAVE core in `f32`:
+/// of many chunks and of a few values.
 #[test]
 fn elementwise() {
     for [m, k, n] in [[130, 256, 1536], [3, 64, 112]] {
@@ -191,8 +177,7 @@ fn elementwise() {
         let y = g.mul(y, s);
         let z = g.matmul_bt(y, v);
         g.set_outputs(&[y, z]);
-        compare(g.clone(), 0, true, 2e-2);
-        compare(g, 2, false, 1e-4);
+        compare(g, 0, 2e-2);
     }
 }
 
@@ -206,11 +191,11 @@ fn refusals() {
     let y = g.matmul_bt(x, w);
     let z = g.unary(Unary::Silu, y);
     g.set_outputs(&[z]);
-    let Some(session) = on_npu(g, false) else {
+    let Some(session) = on_npu(g) else {
         return;
     };
     let refusals = [
-        (y, "40 columns, not a multiple of 16 up to 4096".to_string()),
+        (y, "40 columns, not a multiple of 16 up to 8192".to_string()),
         (z, "no NPU kernel".to_string()),
     ];
     assert_eq!(session.cpu_operations(), refusals);
