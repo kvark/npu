@@ -255,7 +255,8 @@ fn matrices() {
             let y = g.matmul_bt(x, w);
             g.set_outputs(&[y]);
             eprintln!("{dtype:?} {rows}x{columns}, {tokens} tokens");
-            compare(g, 0, 1e-5);
+            let tolerance = if dtype == DType::F32 { 1e-5 } else { 5e-3 };
+            compare(g, 0, tolerance);
         }
     }
 }
@@ -455,7 +456,8 @@ fn qwen_layer() {
         let x = g.add(x, down);
         g.set_outputs(&[x, k]);
         eprintln!("{tokens} tokens of {dtype:?}");
-        compare_at(g, 0, 1e-4, &[0, 32, 64]);
+        let tolerance = if tokens >= 16 { 5e-3 } else { 1e-4 };
+        compare_at(g, 0, tolerance, &[0, 32, 64]);
     }
 }
 

@@ -4,19 +4,11 @@
 //! Matrix products by weights run on the NPU, the rest on the host. A run of
 //! consecutive products becomes one [inference](inference), made when the
 //! session is: a [pipeline](pipeline) of the DPUs of the tiles. The DPUs take
-//! `bf16` operands, into `f32` results. Weights go to `bf16` as they are set,
-//! `int8` ones exactly, with their scales in the weights tables. Sums and
-//! products of values between products of `bf16` activations, which would
-//! break a run, run on the SHAVE cores in `f32`, by code of the [`shave`]
-//! module.
-//!
-//! If the session asks, activations are rounded to `bf16` as the NPU reads
-//! them. Otherwise they go in two parts, the `bf16` nearest each value and
-//! the `bf16` nearest what it leaves, which the host splits before an
-//! inference: side by side, by weights doubled to match, or for few rows,
-//! one after the other, by weights once, into results in two parts that the
-//! host adds after. A product of activations its run made in parts starts
-//! another inference of the run, for the host to split them between.
+//! `bf16` operands, into `f32` results: activations are rounded to `bf16` as
+//! the NPU reads them, and weights go to `bf16` as they are set, `int8` ones
+//! exactly, with their scales in the weights tables. Sums and products of
+//! values between products, which would break a run, run on the SHAVE cores
+//! in `f32`, by code of the [`shave`] module.
 
 mod dpu;
 mod inference;
@@ -45,11 +37,8 @@ const DEVICE_40XX: u64 = 0x643e;
 /// Major version of the inference interface that [`inference`] follows.
 const INFERENCE_MAJOR: u64 = 11;
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Most columns of the activations of a product, in all its parts.
+/// Most columns of the activations of a product.
 const MOST_COLUMNS: usize = 8192;
-/// Most rows of activations in two parts that go one part after the other,
-/// by weights once, rather than side by side, by weights doubled.
-const MOST_STACKED: usize = 16;
 /// Places in a command buffer: of its header, past its first 128 bytes the
 /// firmware keeps, and of the commands past it.
 const COMMAND_HEADER: usize = 128;
@@ -304,14 +293,9 @@ fn owner(graph: &Graph, mut id: NodeId) -> NodeId {
     id
 }
 
-/// Parts of the activations of products.
-fn parts(desc: &crate::SessionDesc) -> usize {
-    if desc.bf16_activations { 1 } else { 2 }
-}
-
 /// Whether the NPU takes node `id`: a product of `f32` activations by
 /// weights, or why not.
-fn takes(graph: &Graph, id: NodeId, parts: usize) -> Result<(), String> {
+fn takes(graph: &Graph, id: NodeId) -> Result<(), String> {
     let node = graph.node(id);
     let Op::MatMul { transpose_b } = node.op else {
         return Err("no NPU kernel".into());
@@ -330,10 +314,9 @@ fn takes(graph: &Graph, id: NodeId, parts: usize) -> Result<(), String> {
         return Err("4-bit weights".into());
     }
     let k = *x.ty.shape.last().unwrap();
-    if k % 16 != 0 || k * parts > MOST_COLUMNS {
+    if k % 16 != 0 || k > MOST_COLUMNS {
         return Err(format!(
-            "{k} columns, not a multiple of 16 up to {}",
-            MOST_COLUMNS / parts
+            "{k} columns, not a multiple of 16 up to {MOST_COLUMNS}"
         ));
     }
     Ok(())
@@ -358,18 +341,14 @@ fn elementwise(graph: &Graph, id: NodeId) -> Option<shave::Vector> {
 
 /// The operations of the SHAVE cores of the graph, by node: those that
 /// products read, through others of them, so that they spare the host a
-/// step between two inferences. Activations in parts are split by the host
-/// before an inference, so then there are none.
-fn shaved(graph: &Graph, parts: usize) -> Vec<Option<shave::Vector>> {
+/// step between two inferences.
+fn shaved(graph: &Graph) -> Vec<Option<shave::Vector>> {
     let count = graph.nodes().len();
     let mut read = vec![false; count];
     let mut shaved = vec![None; count];
-    if parts > 1 {
-        return shaved;
-    }
     for id in (0..count as NodeId).rev() {
         let inputs = &graph.node(id).inputs;
-        if takes(graph, id, parts).is_ok() {
+        if takes(graph, id).is_ok() {
             read[owner(graph, inputs[0]) as usize] = true;
         } else if read[id as usize] {
             shaved[id as usize] = elementwise(graph, id);
@@ -381,7 +360,7 @@ fn shaved(graph: &Graph, parts: usize) -> Vec<Option<shave::Vector>> {
     shaved
 }
 
-/// Work of a phase: a product or an elementwise operation, by index.
+/// Work of a segment: a product or an elementwise operation, by index.
 #[derive(Clone, Copy)]
 enum Work {
     Product(usize),
@@ -406,55 +385,28 @@ struct Product {
     k: usize,
     n: usize,
     transposed: bool,
-    /// Whether the parts of activations go one after the other, as rows,
-    /// rather than side by side, as columns.
-    stacked: bool,
     /// Places of its weights and its weights table in the weights buffer.
     weights_offset: usize,
     table_offset: usize,
     channels: u32,
 }
 
-impl Product {
-    /// Rows and columns of the activations the NPU takes.
-    fn shape(&self, parts: usize) -> (usize, usize) {
-        match self.stacked {
-            true => (self.m * parts, self.k),
-            false => (self.m, self.k * parts),
-        }
-    }
-}
-
-/// An inference of a segment.
-struct Phase {
+/// An inference of a run of the plan.
+struct Segment {
     command: Bo,
     inference: Bo,
-    /// Activations the host splits in two parts before it runs: from where
-    /// in the pool to where, rows, columns, and whether stacked.
-    splits: Vec<(usize, usize, usize, usize, bool)>,
-    /// Results in two parts stacked that the host adds after: from where in
-    /// the pool to where, and how many.
-    sums: Vec<(usize, usize, usize)>,
-}
-
-/// Products of a run of the plan, in phases: an inference each, the next
-/// starting where a product takes activations of the phase, in two parts,
-/// which the host splits between.
-struct Segment {
-    phases: Vec<Phase>,
 }
 
 pub(crate) struct Backend {
     npu: Npu,
     pool: Bo,
     weights: Bo,
-    /// The SHAVE runtime and its kernels, if any phase needs them.
+    /// The SHAVE runtime and its kernels, if any segment needs them.
     shave: Option<Bo>,
-    parts: usize,
     products: Vec<Product>,
     segments: Vec<Segment>,
-    /// The segment running and its phase.
-    running: Option<(usize, std::cell::Cell<usize>)>,
+    /// The segment running.
+    running: Option<usize>,
     /// Ticks of timestamps each segment took, over all runs, if timed.
     timing: Option<Vec<u64>>,
 }
@@ -464,11 +416,10 @@ pub(crate) type Prepared = ();
 
 impl Backend {
     /// Parameters only products of the NPU read, from copies of their own.
-    pub(crate) fn prepare(graph: &Graph, desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
-        let parts = parts(desc);
+    pub(crate) fn prepare(graph: &Graph, _desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
         let mut readers: HashMap<NodeId, bool> = HashMap::new();
         for (id, node) in graph.nodes().iter().enumerate() {
-            let npu = takes(graph, id as NodeId, parts).is_ok();
+            let npu = takes(graph, id as NodeId).is_ok();
             for (i, &input) in node.inputs.iter().enumerate() {
                 if matches!(graph.node(input).op, Op::Parameter { .. }) {
                     let only = readers.entry(input).or_insert(true);
@@ -499,29 +450,20 @@ impl Backend {
                 return None;
             }
         };
-        let parts = parts(desc);
-        let shaved = shaved(graph, parts);
+        let shaved = shaved(graph);
         // Plan: runs of products and the elementwise operations between
-        // them, broken by steps of the host, in phases.
+        // them, broken by steps of the host.
         let mut plan = Vec::new();
-        let mut runs: Vec<Vec<Vec<Work>>> = Vec::new();
+        let mut runs: Vec<Vec<Work>> = Vec::new();
         let mut products: Vec<Product> = Vec::new();
         let mut elementwises: Vec<Elementwise> = Vec::new();
         for id in 0..graph.nodes().len() as NodeId {
             let node = graph.node(id);
-            if takes(graph, id, parts).is_ok() {
+            if takes(graph, id).is_ok() {
                 let x = owner(graph, node.inputs[0]);
                 if !matches!(plan.last(), Some(Step::Npu(_))) {
                     plan.push(Step::Npu(runs.len()));
-                    runs.push(vec![Vec::new()]);
-                }
-                let phases = runs.last_mut().unwrap();
-                let made_here = phases.last().unwrap().iter().any(|&work| match work {
-                    Work::Product(p) => products[p].node == x,
-                    Work::Elementwise(_) => false,
-                });
-                if parts > 1 && made_here {
-                    phases.push(Vec::new());
+                    runs.push(Vec::new());
                 }
                 let (xt, bt) = (
                     &graph.node(node.inputs[0]).ty,
@@ -531,10 +473,7 @@ impl Backend {
                 let Op::MatMul { transpose_b } = node.op else {
                     unreachable!()
                 };
-                phases
-                    .last_mut()
-                    .unwrap()
-                    .push(Work::Product(products.len()));
+                runs.last_mut().unwrap().push(Work::Product(products.len()));
                 products.push(Product {
                     node: id,
                     x,
@@ -547,14 +486,14 @@ impl Backend {
                         bt.shape[1]
                     },
                     transposed: transpose_b,
-                    stacked: parts > 1 && xt.num_elements() / k <= MOST_STACKED,
                     weights_offset: 0,
                     table_offset: 0,
                     channels: 0,
                 });
             } else if let (Some(op), Some(&Step::Npu(_))) = (shaved[id as usize], plan.last()) {
-                let phase = runs.last_mut().unwrap().last_mut().unwrap();
-                phase.push(Work::Elementwise(elementwises.len()));
+                runs.last_mut()
+                    .unwrap()
+                    .push(Work::Elementwise(elementwises.len()));
                 elementwises.push(Elementwise {
                     node: id,
                     a: owner(graph, node.inputs[0]),
@@ -566,14 +505,8 @@ impl Backend {
             }
         }
 
-        // Places: weights and tables of each product; in the pool, past its
-        // values, the parts of activations the host splits, and results in
-        // parts it adds.
+        // Places: weights and tables of each product.
         let mut weights_size = 0;
-        let mut staging: HashMap<NodeId, usize> = HashMap::new();
-        let mut results: HashMap<NodeId, usize> = HashMap::new();
-        let mut pool_end = pool_size;
-        let phases: Vec<&Vec<Work>> = runs.iter().flatten().collect();
         let of_products = |run: &[Work]| -> Vec<usize> {
             let indices = run.iter().map(|&work| match work {
                 Work::Product(p) => Some(p),
@@ -581,18 +514,18 @@ impl Backend {
             });
             indices.flatten().collect()
         };
-        let layouts: Vec<pipeline::Layout> = (phases.iter())
+        let layouts: Vec<pipeline::Layout> = (runs.iter())
             .map(|run| {
                 let shapes = of_products(run)
                     .into_iter()
-                    .map(|p| products[p].shape(parts));
-                pipeline::Layout::new(shapes.map(|(m, k)| (m as u32, k as u32)))
+                    .map(|p| (products[p].m as u32, products[p].k as u32));
+                pipeline::Layout::new(shapes)
             })
             .collect();
-        for (run, layout) in phases.iter().zip(&layouts) {
+        for (run, layout) in runs.iter().zip(&layouts) {
             for p in of_products(run) {
                 let product = &mut products[p];
-                let (m, k) = product.shape(parts);
+                let (m, k) = (product.m, product.k);
                 let Some((_, channels)) =
                     layout.blocks(m as u32, k as u32, product.n as u32, npu.tiles)
                 else {
@@ -604,14 +537,6 @@ impl Backend {
                 weights_size += (product.n.next_multiple_of(16) * k * 2).next_multiple_of(64);
                 product.table_offset = weights_size;
                 weights_size += (product.n.next_multiple_of(16) * 16).next_multiple_of(64);
-                if parts > 1 && !staging.contains_key(&product.x) {
-                    staging.insert(product.x, pool_end);
-                    pool_end += (m * k * 2).next_multiple_of(64);
-                }
-                if product.stacked {
-                    results.insert(product.node, pool_end);
-                    pool_end += (m * product.n * 4).next_multiple_of(64);
-                }
             }
         }
         let buffer = |size| match npu.buffer(size) {
@@ -621,7 +546,7 @@ impl Backend {
                 None
             }
         };
-        let pool = buffer(pool_end)?;
+        let pool = buffer(pool_size)?;
         let weights = buffer(weights_size)?;
         // The SHAVE runtime, then a kernel of each operation.
         let mut kernels: HashMap<shave::Vector, u32> = HashMap::new();
@@ -648,10 +573,9 @@ impl Backend {
             },
         };
 
-        let mut encoded = Vec::new();
-        for (run, &layout) in phases.iter().zip(&layouts) {
+        let mut segments = Vec::new();
+        for (run, &layout) in runs.iter().zip(&layouts) {
             let mut pipeline = pipeline::Pipeline::new(npu.tiles, layout);
-            let (mut splits, mut sums) = (Vec::new(), Vec::new());
             for &work in run.iter() {
                 let p = match work {
                     Work::Product(p) => p,
@@ -670,39 +594,14 @@ impl Backend {
                     }
                 };
                 let product = &products[p];
-                let x = match staging.get(&product.x) {
-                    Some(&at) => {
-                        let split = (
-                            offsets[product.x as usize],
-                            at,
-                            product.m,
-                            product.k,
-                            product.stacked,
-                        );
-                        if !splits.contains(&split) {
-                            splits.push(split);
-                        }
-                        at
-                    }
-                    None => offsets[product.x as usize],
-                };
-                let output = match results.get(&product.node) {
-                    Some(&at) => {
-                        sums.push((at, offsets[product.node as usize], product.m * product.n));
-                        at
-                    }
-                    None => offsets[product.node as usize],
-                };
-                let (m, k) = product.shape(parts);
                 pipeline.product(&pipeline::Product {
-                    m: m as u32,
-                    k: k as u32,
+                    m: product.m as u32,
+                    k: product.k as u32,
                     n: product.n as u32,
-                    x: pool.address + x as u64,
-                    convert: parts == 1,
+                    x: pool.address + offsets[product.x as usize] as u64,
                     weights: weights.address + product.weights_offset as u64,
                     table: weights.address + product.table_offset as u64,
-                    output: pool.address + output as u64,
+                    output: pool.address + offsets[product.node as usize] as u64,
                 });
             }
             let (builder, last) = pipeline.finish();
@@ -711,21 +610,10 @@ impl Backend {
             let command = buffer(4096)?;
             let id = npu
                 .param(sys::PARAM_UNIQUE_INFERENCE_ID, 0)
-                .unwrap_or(encoded.len() as u64 + 1);
+                .unwrap_or(segments.len() as u64 + 1);
             encode_command(&command, &inference, id, desc.timing);
-            encoded.push(Phase {
-                command,
-                inference,
-                splits,
-                sums,
-            });
+            segments.push(Segment { command, inference });
         }
-        let mut encoded = encoded.into_iter();
-        let segments: Vec<Segment> = (runs.iter())
-            .map(|run| Segment {
-                phases: encoded.by_ref().take(run.len()).collect(),
-            })
-            .collect();
         log::info!(
             "Intel NPU runs {} segments on {} tiles, with {} MB of weights",
             segments.len(),
@@ -739,7 +627,6 @@ impl Backend {
                 pool,
                 weights,
                 shave,
-                parts,
                 products,
                 segments,
                 running: None,
@@ -767,22 +654,20 @@ impl Backend {
     /// Why the NPU does not take a node.
     pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
         match elementwise(graph, id) {
-            Some(_) => "not between products of bf16 activations".to_string(),
-            None => takes(graph, id, self.parts).err().unwrap_or_default(),
+            Some(_) => "not between products".to_string(),
+            None => takes(graph, id).err().unwrap_or_default(),
         }
     }
 
     /// Writes the NPU's copies of a parameter, for each product by it: rows
-    /// of output channels, in `bf16`, as many times side by side as
-    /// activations have parts so, then the weights table.
+    /// of output channels, in `bf16`, then the weights table.
     pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
         let ty = &graph.node(id).ty;
         let weights = self.weights.bytes();
         for product in self.products.iter().filter(|p| p.weights == id) {
             let (k, n) = (product.k, product.n);
             let rows = n.next_multiple_of(16);
-            let columns = product.shape(self.parts).1;
-            let row_bytes = columns * 2;
+            let row_bytes = k * 2;
             let target = &mut weights[product.weights_offset..][..rows * row_bytes];
             // The index of weight `kk` of output channel `o`, as stored.
             let index = |o: usize, kk: usize| {
@@ -816,88 +701,59 @@ impl Backend {
             for (o, row) in target.chunks_exact_mut(row_bytes).enumerate() {
                 for (kk, pair) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let bits = match o < n {
-                        true => value(index(o, kk % k)).0,
+                        true => value(index(o, kk)).0,
                         false => 0,
                     };
                     *pair = bits.to_le_bytes();
                 }
             }
             let mut table = Vec::new();
-            pipeline::table(columns as u32, product.channels, &scales, &mut table);
+            pipeline::table(k as u32, product.channels, &scales, &mut table);
             weights[product.table_offset..][..table.len()].copy_from_slice(&table);
         }
     }
 
-    /// Starts a segment: its first phase.
+    /// Starts a segment.
     pub(crate) fn start_segment(&mut self, index: usize, _graph: &Graph, _offsets: &[usize]) {
         assert!(self.running.is_none(), "A segment is running");
-        self.start_phase(&self.segments[index].phases[0]);
-        self.running = Some((index, std::cell::Cell::new(0)));
-    }
-
-    /// Splits the activations a phase takes, if they go in parts, and
-    /// submits its inference.
-    fn start_phase(&self, phase: &Phase) {
-        let pool = self.pool.data;
-        for &(from, to, m, k, stacked) in &phase.splits {
-            let x = unsafe { std::slice::from_raw_parts(pool.add(from) as *const f32, m * k) };
-            let parts =
-                unsafe { std::slice::from_raw_parts_mut(pool.add(to) as *mut Bf16, m * k * 2) };
-            split(x, k, stacked, parts);
-        }
+        let segment = &self.segments[index];
         let mut handles = vec![
-            phase.command.handle,
-            phase.inference.handle,
+            segment.command.handle,
+            segment.inference.handle,
             self.pool.handle,
             self.weights.handle,
         ];
         handles.extend(self.shave.as_ref().map(|bo| bo.handle));
         self.npu.submit(&handles).expect("Submitting to the NPU");
-    }
-
-    /// The phase running, done, and whether it was the last, once it is
-    /// done, waiting up to `timeout`. Starts the next one.
-    fn advance(&self, timeout: std::time::Duration) -> Option<bool> {
-        let (index, ref phase) = *self.running.as_ref()?;
-        let phases = &self.segments[index].phases;
-        let command = &phases[phase.get()].command;
-        let status = self.npu.wait(command, timeout)?;
-        assert_eq!(status, 0, "The NPU failed a segment, status {status:#x}");
-        let pool = self.pool.data;
-        for &(from, to, count) in &phases[phase.get()].sums {
-            let parts =
-                unsafe { std::slice::from_raw_parts(pool.add(from) as *const f32, 2 * count) };
-            let sum = unsafe { std::slice::from_raw_parts_mut(pool.add(to) as *mut f32, count) };
-            let (high, low) = parts.split_at(count);
-            for ((s, &h), &l) in sum.iter_mut().zip(high).zip(low) {
-                *s = h + l;
-            }
-        }
-        let next = phase.get() + 1;
-        if next == phases.len() {
-            return Some(true);
-        }
-        self.start_phase(&phases[next]);
-        phase.set(next);
-        Some(false)
+        self.running = Some(index);
     }
 
     /// Whether no segment is running, or the one running is done.
     pub(crate) fn segment_done(&self) -> bool {
-        self.running.is_none() || self.advance(std::time::Duration::ZERO) == Some(true)
+        let Some(index) = self.running else {
+            return true;
+        };
+        let Some(status) = self
+            .npu
+            .wait(&self.segments[index].command, std::time::Duration::ZERO)
+        else {
+            return false;
+        };
+        assert_eq!(status, 0, "The NPU failed a segment, status {status:#x}");
+        true
     }
 
     /// Waits for the segment running.
     pub(crate) fn finish_segment(&mut self) {
-        while !self.advance(TIMEOUT).expect("The NPU timed out") {}
-        let (index, _) = self.running.take().expect("No segment running");
+        let index = self.running.take().expect("No segment running");
+        let command = &self.segments[index].command;
+        let status = self.npu.wait(command, TIMEOUT).expect("The NPU timed out");
+        assert_eq!(status, 0, "The NPU failed a segment, status {status:#x}");
         if let Some(ref mut timing) = self.timing {
-            for phase in &self.segments[index].phases {
-                let bytes = &phase.command.bytes()[TIMESTAMPS..][..16];
-                let [start, end] =
-                    [0, 8].map(|o| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()));
-                timing[index] += end.wrapping_sub(start);
-            }
+            let bytes = &command.bytes()[TIMESTAMPS..][..16];
+            let [start, end] =
+                [0, 8].map(|o| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()));
+            timing[index] += end.wrapping_sub(start);
         }
     }
 
@@ -912,34 +768,6 @@ impl Backend {
         };
         vec![("segments".to_string(), timing.iter().map(cycles).collect())]
     }
-}
-
-/// Rows of `x` of `k` columns in two parts of `bf16`: the nearest to each
-/// value, then the nearest to what it leaves. Each row's parts go one after
-/// the other, or if `stacked`, all rows of the first part, then those of the
-/// second. On threads of the host, by rows.
-fn split(x: &[f32], k: usize, stacked: bool, out: &mut [Bf16]) {
-    let rows = x.len() / k;
-    let threads = crate::cpu::threads_for(rows, x.len() * 16);
-    let per_thread = rows.div_ceil(threads);
-    let out_address = out.as_mut_ptr() as usize;
-    crate::cpu::on_threads(threads, &|seat| {
-        for row in seat * per_thread..((seat + 1) * per_thread).min(rows) {
-            let (high, low) = match stacked {
-                true => (row * k, (rows + row) * k),
-                false => (2 * row * k, (2 * row + 1) * k),
-            };
-            // Threads write parts of their own rows.
-            let part = |at: usize| unsafe {
-                std::slice::from_raw_parts_mut((out_address as *mut Bf16).add(at), k)
-            };
-            let (high, low) = (part(high), part(low));
-            for ((&v, h), l) in x[row * k..][..k].iter().zip(high).zip(low) {
-                *h = Bf16::from_f32(v);
-                *l = Bf16::from_f32(v - h.to_f32());
-            }
-        }
-    });
 }
 
 /// Writes a command buffer that runs an inference, between two timestamps
@@ -979,8 +807,10 @@ impl Drop for Backend {
         if self.running.is_some() {
             self.finish_segment();
         }
-        let phases = self.segments.iter().flat_map(|s| &s.phases);
-        let buffers = phases.flat_map(|p| [&p.command, &p.inference]);
+        let buffers = self
+            .segments
+            .iter()
+            .flat_map(|s| [&s.command, &s.inference]);
         let shared = [&self.pool, &self.weights].into_iter().chain(&self.shave);
         for bo in buffers.chain(shared) {
             self.npu.destroy(bo);

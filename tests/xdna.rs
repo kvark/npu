@@ -178,7 +178,7 @@ fn matrix_vector() {
             let w = g.parameter("w", TensorType::new(&[rows, columns], dtype));
             let y = g.matmul_bt(x, w);
             g.set_outputs(&[y]);
-            compare(g, 0, 1e-4);
+            compare(g, 0, 1e-2);
         }
     }
 }
@@ -201,7 +201,7 @@ fn matrix_vector_q4() {
         let w = g.parameter("w", TensorType::new(&[rows, columns], DType::Q4));
         let y = g.matmul_bt(x, w);
         g.set_outputs(&[y]);
-        compare(g, 0, 1e-4);
+        compare(g, 0, 2e-2);
     }
 }
 
@@ -224,7 +224,7 @@ fn matrix_q4_tokens() {
         let w = g.parameter("w", TensorType::new(&[rows, columns], DType::Q4));
         let y = g.matmul_bt(x, w);
         g.set_outputs(&[y]);
-        compare(g, 0, 1e-4);
+        compare(g, 0, 2e-2);
     }
 }
 
@@ -245,7 +245,7 @@ fn segments() {
     let c = g.reshape(c, &[1, 576]);
     let d = g.matmul_bt(c, w3);
     g.set_outputs(&[a, d]);
-    compare(g, 1, 1e-4);
+    compare(g, 1, 1e-2);
 }
 
 /// Sessions that run in turn, of other code and other products: each takes
@@ -253,14 +253,14 @@ fn segments() {
 #[test]
 fn sessions_in_turn() {
     let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
-    let session = |rows: usize, bf16_activations: bool| {
+    let session = |rows: usize, timing: bool| {
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[4, 576]));
         let w = g.parameter("w", TensorType::new(&[rows, 576], DType::BF16));
         let y = g.matmul_bt(x, w);
         g.set_outputs(&[y]);
         let desc = SessionDesc {
-            bf16_activations,
+            timing,
             ..SessionDesc::default()
         };
         let mut session = on_npu(g, &desc)?;
@@ -293,7 +293,7 @@ fn lane_wise() {
         let sum = g.add(a, b);
         let product = g.mul(a, b);
         g.set_outputs(&[sum, product]);
-        compare(g, 0, 1e-6);
+        compare(g, 0, 1e-2);
     }
 }
 
@@ -304,7 +304,7 @@ fn silu() {
         let x = g.input("x", TensorType::f32(&[1, count]));
         let y = g.unary(Unary::Silu, x);
         g.set_outputs(&[y]);
-        compare(g, 0, 1e-6);
+        compare(g, 0, 1e-2);
     }
 }
 
@@ -316,7 +316,7 @@ fn rms_norm() {
         let w = g.parameter("w", TensorType::new(&[length], DType::BF16));
         let y = g.rms_norm(x, w, 1e-5);
         g.set_outputs(&[y]);
-        compare(g, 0, 1e-6);
+        compare(g, 0, 1e-2);
     }
 }
 
@@ -328,7 +328,7 @@ fn layer_norm() {
         let [w, b] = ["w", "b"].map(|name| g.parameter(name, TensorType::f32(&[length])));
         let y = g.layer_norm(x, w, b, 1e-5);
         g.set_outputs(&[y]);
-        compare(g, 0, 1e-5);
+        compare(g, 0, 1e-2);
     }
 }
 
@@ -362,7 +362,7 @@ fn ranges() {
             for (i, (a, b)) in a.iter().zip(b).enumerate() {
                 // Past `exp(80)`, values that should vanish are tiny.
                 assert!(
-                    (a - b).abs() <= 1e-6 * b.abs() + 1e-30,
+                    (a - b).abs() <= 2e-2 * b.abs() + 1e-30,
                     "Output {index} at {}: {a} instead of {b}",
                     x[i]
                 );
@@ -380,7 +380,7 @@ fn chained() {
         let y = g.matmul_bt(x, w);
         let z = g.add(x, y);
         g.set_outputs(&[y, z]);
-        compare(g, 0, 1e-4);
+        compare(g, 0, 1e-2);
     }
 }
 
@@ -399,7 +399,7 @@ fn wide() {
         let z = g.matmul_bt(x2, w2);
         let z = g.add(r, z);
         g.set_outputs(&[y, z]);
-        compare(g, 0, 1e-4);
+        compare(g, 0, 2e-2);
     }
 }
 
@@ -407,11 +407,7 @@ fn wide() {
 /// one. The residual after a bias stays on the CPU.
 #[test]
 fn biases() {
-    for (dtype, bf16_activations) in [
-        (DType::BF16, false),
-        (DType::Q8, false),
-        (DType::BF16, true),
-    ] {
+    for dtype in [DType::BF16, DType::Q8] {
         let (tokens, columns) = (72, 512);
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[tokens, columns]));
@@ -425,12 +421,7 @@ fn biases() {
         let o = g.add_bias(o, bo);
         let o = g.add(x, o);
         g.set_outputs(&[q, k, o]);
-        let desc = SessionDesc {
-            bf16_activations,
-            ..SessionDesc::default()
-        };
-        let tolerance = if bf16_activations { 1e-2 } else { 1e-4 };
-        compare_with(g, &desc, 1, tolerance, &[0]);
+        compare_with(g, &SessionDesc::default(), 1, 2e-2, &[0]);
     }
 }
 
@@ -450,7 +441,7 @@ fn results_apart() {
         })
         .collect();
     g.set_outputs(&products);
-    compare(g, 0, 1e-4);
+    compare(g, 0, 1e-2);
 }
 
 /// More values on chip at once than memory tiles have slots for: those
@@ -462,7 +453,7 @@ fn long_lived() {
     let values: Vec<_> = (0..80).map(|_| g.unary(Unary::Silu, x)).collect();
     let sum = (values[1..].iter()).fold(values[0], |sum, &value| g.add(sum, value));
     g.set_outputs(&[sum]);
-    compare(g, 0, 1e-4);
+    compare(g, 0, 1e-2);
 }
 
 /// A transformer layer without attention: products fused with the norms
@@ -506,7 +497,7 @@ fn fused() {
         let down = g.matmul_bt(m, wd);
         let x = g.add(x, down);
         g.set_outputs(&[k, v, x]);
-        compare(g, 0, 1e-4);
+        compare(g, 0, 2e-2);
     }
 }
 
@@ -517,7 +508,7 @@ fn rope() {
     let pos = g.input("pos", TensorType::new(&[1], DType::U32));
     let y = g.rope(x, pos, 1e5);
     g.set_outputs(&[y]);
-    compare_at(g, 0, 1e-6, &[0, 1, 7, 100, 1000]);
+    compare_at(g, 0, 1e-2, &[0, 1, 7, 100, 1000]);
 }
 
 /// A layer's attention, with its products, through positions of a cache.
@@ -552,7 +543,7 @@ fn attention() {
     let x = g.add(x, o);
     g.set_outputs(&[a, x]);
     let positions: Vec<u32> = (0..20).chain([40, 63]).collect();
-    compare_at(g, 0, 5e-4, &positions);
+    compare_at(g, 0, 2e-1, &positions);
 }
 
 /// Attention alone: `q` from the input, `k` and `v` through a rope.
@@ -570,13 +561,13 @@ fn attention_alone() {
     let a = g.attention(q, k, v, pos);
     g.set_outputs(&[a]);
     let positions: Vec<u32> = (0..20).chain([40, 63]).collect();
-    compare_at(g, 0, 1e-6, &positions);
+    compare_at(g, 0, 1e-2, &positions);
 }
 
-/// Attention over all rows, in `bf16`, by sessions that round the inputs of
-/// GEMMs so, over rows of `k` and `v` past a whole block, which pairs of
-/// heads share: of a tile of 4 queries, which a partner takes alone, of an
-/// odd count of them, and of more than a core and its partner take.
+/// Attention over all rows, in `bf16`, over rows of `k` and `v` past a
+/// whole block, which pairs of heads share: of a tile of 4 queries, which a
+/// partner takes alone, of an odd count of them, and of more than a core
+/// and its partner take.
 #[test]
 fn full_attention() {
     for (tokens, rows) in [(4, 100), (76, 100), (140, 36)] {
@@ -585,11 +576,7 @@ fn full_attention() {
         let [k, v] = ["k", "v"].map(|name| g.input(name, TensorType::f32(&[rows, 2, 64])));
         let a = g.full_attention(q, k, v);
         g.set_outputs(&[a]);
-        let desc = SessionDesc {
-            bf16_activations: true,
-            ..SessionDesc::default()
-        };
-        compare_with(g, &desc, 0, 1e-2, &[0]);
+        compare_with(g, &SessionDesc::default(), 0, 1e-2, &[0]);
     }
 }
 
@@ -612,7 +599,6 @@ fn full_attention_alone() {
     let u = g.mul(u, t);
     g.set_outputs(&[a, y, u]);
     let desc = SessionDesc {
-        bf16_activations: true,
         timing: true,
         ..SessionDesc::default()
     };
@@ -677,6 +663,6 @@ fn exported() {
     npu.run();
     let y = unsafe { std::slice::from_raw_parts(base.add(y_at) as *const f32, tokens * rows) };
     let (_, worst) = common::worst(y, cpu.output::<f32>(0));
-    assert!(worst <= 1e-4, "Off by {worst}");
+    assert!(worst <= 1e-2, "Off by {worst}");
     unsafe { libc::munmap(map, size) };
 }

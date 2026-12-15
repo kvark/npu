@@ -327,16 +327,12 @@ fn parts(count: usize, parts: usize) -> impl Iterator<Item = (usize, usize, usiz
 /// Bytes of a half of an output in a memory tile, at most.
 const MAX_SLOT: usize = 192 << 10;
 
-/// Words of an RMS norm's command: `1 / (2 length)` in three `bf16` parts,
+/// Words of an RMS norm's command: `1 / (2 length)` in `bf16`, padding,
 /// then `eps / 2`.
 fn norm_words(length: usize, eps: f32) -> [u32; 3] {
-    let scale = 0.5 / length as f32;
-    let h = Bf16::from_f32(scale);
-    let m = Bf16::from_f32(scale - h.to_f32());
-    let l = Bf16::from_f32(scale - h.to_f32() - m.to_f32());
     [
-        h.0 as u32 | (m.0 as u32) << 16,
-        l.0 as u32,
+        Bf16::from_f32(0.5 / length as f32).0 as u32,
+        0,
         (eps / 2.0).to_bits(),
     ]
 }
@@ -446,7 +442,7 @@ fn takes_layer_norm(arch: Arch, graph: &Graph, id: NodeId) -> Result<(), String>
     })?;
     let fits = 2 * core::chunks(length * 4) * core::CHUNK_BYTES
         <= (memory::TILES - memory::X) as usize
-        && length * 2 <= core::layer::LOW_PARTS as usize
+        && length * 2 <= (memory::W[0] - memory::TILES) as usize
         && length * 4 <= (memory::SCORES - memory::Y) as usize;
     require(fits, || format!("rows of {length}, too long"))?;
     let rows = node.ty.num_elements() / length;
@@ -1216,7 +1212,7 @@ impl Lowerer {
         let gemms: Vec<&Linear> = (self.linears.values())
             .filter(|linear| {
                 let w = &graph.node(graph.node(linear.products[0]).inputs[1]).ty;
-                GemmShape::new(self.arch, w.dtype).spread == 1
+                !GemmShape::new(self.arch, w.dtype).slices
                     && gemm(
                         graph.node(input(linear)).ty.num_elements() / w.shape[1],
                         w.dtype,
@@ -1557,7 +1553,7 @@ impl Context<'_> {
             // Copies in `bf16` that `x` comes from or the output goes to, and
             // the bytes of their values.
             let half = |id: NodeId| self.lowerer.halves.get(&id).map(|h| h.offset);
-            let x_half = half(x).filter(|_| shape.spread == 1);
+            let x_half = half(x).filter(|_| !shape.slices);
             let out_half = match linear.end {
                 End::SwiGlu(mul) => half(mul),
                 _ => None,

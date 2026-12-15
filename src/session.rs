@@ -57,10 +57,6 @@ pub struct SessionDesc {
     /// Whether the NPU's cores count the cycles of each phase of their
     /// work, for [`Session::timing`]. Takes some of their time.
     pub timing: bool,
-    /// Whether matrix products of many tokens round their activations to
-    /// `bf16`, as their weights are: faster on the NPU, and less precise.
-    /// Otherwise they are exact in `f32`. The CPU keeps `f32`.
-    pub bf16_activations: bool,
     /// Whether matrix products on the Hexagon DSP may take its matrix unit,
     /// HMX. Otherwise its vector units run them all.
     pub hmx: bool,
@@ -81,7 +77,6 @@ impl Default for SessionDesc {
             npu: true,
             programs,
             timing: false,
-            bf16_activations: false,
             hmx: true,
             cpu_weight: 1.25,
         }

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use npu::{DType, Graph, NodeId, Session, SessionDesc, TensorType};
+use npu::{DType, Graph, NodeId, Session, TensorType};
 use serde_json::Value;
 
 use crate::{mel::Mel, tokenizer::Tokenizer, weights::Weights};
@@ -276,19 +276,12 @@ impl Whisper {
             if sizes.last().is_some_and(|s: &Size| s.frames == frames) {
                 continue;
             }
-            let new = |g: Graph, desc: &SessionDesc| match cpu {
+            let new = |g: Graph| match cpu {
                 true => Session::new_cpu(g),
-                false => Session::with_desc(g, desc),
+                false => Session::new(g),
             };
-            // The encoder's products and attention in `bf16` on the NPU:
-            // the same transcripts, about a quarter faster.
-            let rounded = SessionDesc {
-                bf16_activations: true,
-                ..SessionDesc::default()
-            };
-            let mut encoder = new(self::encoder(&config, frames, DType::BF16), &rounded);
-            let decoder = self::decoder(&config, frames, DType::BF16);
-            let mut decoder = new(decoder, &SessionDesc::default());
+            let mut encoder = new(self::encoder(&config, frames, DType::BF16));
+            let mut decoder = new(self::decoder(&config, frames, DType::BF16));
             let same = |name: &str| Some(name.to_string());
             weights.bind(&mut encoder, same)?;
             weights.bind(&mut decoder, same)?;

@@ -465,17 +465,14 @@ fn lowering(
     pool_size: usize,
     routines: &[u32],
     arch: Arch,
-    desc: &crate::SessionDesc,
     host: HashSet<NodeId>,
 ) -> Lowerer {
     let mut lowerer = Lowerer::new(graph, pool_size, routines, arch, host);
-    if desc.bf16_activations {
-        lowerer.take_full_attention(graph);
-        let offsets = vec![0; graph.nodes().len()];
-        let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
-        let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
-        lowerer.place_halves(graph, &|id| host[id as usize]);
-    }
+    lowerer.take_full_attention(graph);
+    let offsets = vec![0; graph.nodes().len()];
+    let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
+    let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
+    lowerer.place_halves(graph, &|id| host[id as usize]);
     lowerer
 }
 
@@ -544,7 +541,7 @@ fn place(graph: &Graph, arch: Arch, desc: &crate::SessionDesc) -> Option<HashSet
     }
     // Where values are and what routines take does not change what goes
     // to the NPU.
-    let lowering = |host| lowering(graph, 0, &[0; core::ROUTINES], arch, desc, host);
+    let lowering = |host| lowering(graph, 0, &[0; core::ROUTINES], arch, host);
     let first = lowering(HashSet::new());
     let mut best = estimate(graph, &first, weight);
     let computing = (0..graph.nodes().len() as NodeId).filter(|&id| graph.node(id).op.computes());
@@ -612,7 +609,7 @@ impl Backend {
         let Some(host) = place(graph, arch, desc) else {
             return (Vec::new(), None);
         };
-        let lowerer = lowering(graph, 0, &[0; core::ROUTINES], arch, desc, host.clone());
+        let lowerer = lowering(graph, 0, &[0; core::ROUTINES], arch, host.clone());
         let offsets = vec![0; graph.nodes().len()];
         let storage = |mut id: NodeId| {
             while let Some(input) = graph.node(id).op.alias() {
@@ -672,7 +669,7 @@ impl Backend {
         // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
         // tells which nodes depend on it.
         let routines = core::routines(desc, arch);
-        let mut lowerer = lowering(graph, pool_size, &routines, arch, desc, host);
+        let mut lowerer = lowering(graph, pool_size, &routines, arch, host);
         // Cores take full attention with their partners if they have room.
         let bit = |id: u32| 1 << id;
         let (load, times) = (bit(core::command::LOAD), bit(core::command::TIMES));
