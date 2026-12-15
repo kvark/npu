@@ -13,7 +13,9 @@
 use super::math::{self, Env, Left, Right, high, low};
 use crate::{
     SessionDesc,
-    aie2::{Arch, Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, Label, isa::Reg::*, isa::*},
+    aie2::{
+        Arch, Assembler, CORE_LOCAL_LOCKS, CORE_LOCAL_MEMORY, Label, MAX_CODE, isa::Reg::*, isa::*,
+    },
 };
 
 /// Core memory.
@@ -257,6 +259,9 @@ pub const Q4_CHUNK: usize = 2 * CHUNK_BYTES / BLOCK;
 /// The bit of the kernels of a program, past those of the commands, for
 /// products of 4-bit rows in `MATRIX` and `GEMM`, see [`program`].
 pub const Q4_KERNEL: u32 = 31;
+/// The bit of the kernels of a program for full attention that cores take
+/// with their partners, which take it whatever.
+pub const PAIRED_KERNEL: u32 = 30;
 /// Bytes of the scales and zero points of a block of 4-bit rows, for a
 /// block of [`Q4_BLOCK`](crate::Q4_BLOCK) columns: the scales in `bf16`, the
 /// zero points negated, a byte each, then nothing.
@@ -342,7 +347,7 @@ pub fn input_bytes(command: &[u32]) -> usize {
         command::ATTENTION => 2 * word(attention::CHUNKS as usize),
         command::FULL_ATTENTION => {
             let block = chunks(KEY_BLOCK * 256);
-            word(full::TILES as usize) + 2 * block * word(full::BLOCKS as usize)
+            (word(full::TILES as usize) & 0xFFFF) + 2 * block * word(full::BLOCKS as usize)
         }
         command::LOAD => word(1),
         command::GEMM => {
@@ -636,9 +641,9 @@ pub fn input_address(index: usize, offset: usize) -> u32 {
 
 /// The program, for the settings of a session, the cores' architecture and
 /// the kernels it takes: bit `id` for each command that the session sends,
-/// that of [`command::ROPE`] for ropes in products too, and [`Q4_KERNEL`]
-/// for products of 4-bit rows. Not all kernels fit together: those of a
-/// model do.
+/// that of [`command::ROPE`] for ropes in products too, [`Q4_KERNEL`] for
+/// products of 4-bit rows, and [`PAIRED_KERNEL`] for full attention of
+/// cores too. Not all kernels fit together: see [`fits`].
 pub fn program(desc: &SessionDesc, arch: Arch, kernels: u32) -> Core {
     if arch == Arch::Aie2p {
         return super::core2p::program(desc, kernels);
@@ -646,11 +651,25 @@ pub fn program(desc: &SessionDesc, arch: Arch, kernels: u32) -> Core {
     let (code, routines) = build(desc, false, kernels);
     let (partner, theirs) = build(desc, true, kernels);
     assert_eq!(theirs, routines, "Routines apart");
+    for code in [&code, &partner] {
+        let size = code.len();
+        assert!(size <= MAX_CODE, "Code is too big: {size} bytes");
+    }
     Core {
         code,
         partner,
         routines,
     }
+}
+
+/// Whether the programs of cores of `arch` and their partners fit, for the
+/// settings of a session and the kernels it takes.
+pub fn fits(desc: &SessionDesc, arch: Arch, kernels: u32) -> bool {
+    let size = |partner| match arch {
+        Arch::Aie2 => build(desc, partner, kernels).0.len(),
+        Arch::Aie2p => super::core2p::build(desc, partner, kernels).0.len(),
+    };
+    size(false) <= MAX_CODE && size(true) <= MAX_CODE
 }
 
 /// Where programs keep their routines: first, whatever kernels follow.
@@ -748,13 +767,25 @@ fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROU
         a.emit(lshl(low_half, low_half, test));
         a.emit(lshl(low_half, low_half, SHIFT_HALF));
     };
-    // Cores take attention to their partners, which take GEMMs with no
-    // chunks to drop. Both drop the chunks of the rest.
+    // Partners take attention. Tasks with no chunks to drop are those a
+    // core and its partner share: GEMMs, which partners check for, and full
+    // attention, which cores do. Both drop the chunks of the rest.
     type Kernel = fn(&mut Coder);
     let all: &[(u32, Kernel)] = match (partner, desc.bf16_activations) {
-        (false, _) => &[
+        (false, false) => &[
             (command::MATRIX, matrix),
             (command::GEMM, gemm),
+            (command::MAP, map),
+            (command::RMS_NORM, rms_norm),
+            (command::LAYER_NORM, layer_norm),
+            (command::ROPE, rope),
+            (command::LOAD, load_values),
+            (command::TIMES, times),
+        ],
+        (false, true) => &[
+            (command::MATRIX, matrix),
+            (command::GEMM, gemm),
+            (command::FULL_ATTENTION, full_attention),
             (command::MAP, map),
             (command::RMS_NORM, rms_norm),
             (command::LAYER_NORM, layer_norm),
@@ -769,7 +800,10 @@ fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROU
             (command::GEMM, gemm),
         ],
     };
-    let taken = |&(id, _): &(u32, Kernel)| kernels >> id & 1 != 0;
+    let paired = kernels >> PAIRED_KERNEL & 1 != 0;
+    let taken = |&(id, _): &(u32, Kernel)| {
+        kernels >> id & 1 != 0 && (partner || paired || id != command::FULL_ATTENTION)
+    };
     let kernels: Vec<_> = all.iter().copied().filter(taken).collect();
     let (labels, finish, drops) = (
         kernels.iter().map(|_| a.label()).collect::<Vec<_>>(),
@@ -777,7 +811,11 @@ fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROU
         a.label(),
     );
     for (&(id, _), &label) in kernels.iter().zip(&labels) {
-        if partner && id == command::GEMM {
+        let shared = match partner {
+            true => command::GEMM,
+            false => command::FULL_ATTENTION,
+        };
+        if id == shared {
             chunks_to_drop(&mut a);
             a.emit(jnz(low_half, drops));
         }
@@ -2644,7 +2682,9 @@ pub const QUERY_TILES: usize = 16;
 /// it keeps what it works on.
 pub(super) mod full {
     use super::memory;
-    /// Tiles of 4 queries.
+    /// Tiles of 4 queries, which a core and its partner share: the core
+    /// takes the first, as many as the high half says, and the partner the
+    /// rest.
     pub const TILES: i32 = 1;
     /// Blocks of rows of `k` and `v`.
     pub const BLOCKS: i32 = 2;
@@ -2876,7 +2916,28 @@ fn full_attention(a: &mut Coder) {
         (R(11), [R(12), R(13)], R(14), R(15), R(16), R(18));
     // What it keeps goes over the last output.
     a.emit(acquire(lock(lock::Y_FREE), MINUS_ONE));
+    // The core's tiles of queries, and those of its partner: or the other
+    // way round.
+    let others = mask;
     param(a, tiles, full::TILES);
+    a.emit(mova(scalar, -16));
+    a.emit(lshl(others, tiles, scalar));
+    a.emit(mova(scalar, 16));
+    a.emit(lshl(tiles, tiles, scalar));
+    a.emit(mova(scalar, -16));
+    a.emit(lshl(tiles, tiles, scalar));
+    a.emit(sub(tiles, tiles, others));
+    if !a.partner {
+        a.emit(mov(scalar, tiles));
+        a.emit(mov(tiles, others));
+        a.emit(mov(others, scalar));
+    }
+    let drop_others = |a: &mut Coder| {
+        let none = a.label();
+        a.emit(jz(others, none));
+        drop_chunks(a, others);
+        a.bind(none);
+    };
     param(a, blocks, full::BLOCKS);
     param(a, last, full::LAST);
 
@@ -2935,6 +2996,9 @@ fn full_attention(a: &mut Coder) {
     a.emit(mova(modes[0], shuffle::ZIP_32_LOW));
     a.emit(mova(modes[1], shuffle::ZIP_32_HIGH));
     a.emit(movxm(P(3), local(full::QUERIES)));
+    if a.partner {
+        drop_others(a);
+    }
     each_chunk(a, tiles, P(0), |a| {
         a.emit(mova(count, 8));
         repeat(a, count, |a| {
@@ -2967,6 +3031,9 @@ fn full_attention(a: &mut Coder) {
             a.emit(padda(P(0), 32));
         });
     });
+    if !a.partner {
+        drop_others(a);
+    }
 
     let block = a.label();
     a.bind(block);
@@ -3304,18 +3371,24 @@ mod tests {
 
     /// Assembling checks registers, and that the code fits: of the kernels
     /// of a language model, and of an encoder and a decoder, as Whisper's.
+    /// Cores of all of them take full attention with their partners, but
+    /// have no room for it.
     #[test]
     fn assembles() {
         let language = [MATRIX, GEMM, MAP, RMS_NORM, ROPE, ATTENTION];
-        let whisper = [MATRIX, GEMM, MAP, LAYER_NORM, ATTENTION, FULL_ATTENTION];
+        let paired = super::PAIRED_KERNEL;
+        let encoder = [GEMM, MAP, LAYER_NORM, FULL_ATTENTION, paired];
+        let decoder = [MATRIX, GEMM, MAP, LAYER_NORM, ATTENTION];
         let q4 = 1 << super::Q4_KERNEL;
         let kernels =
             |ids: &[u32]| (ids.iter().chain(&[LOAD, TIMES])).fold(0, |k, &id| k | 1 << id);
-        for kernels in [
+        let sets = [
             kernels(&language),
             kernels(&language) | q4,
-            kernels(&whisper),
-        ] {
+            kernels(&encoder),
+            kernels(&decoder),
+        ];
+        for kernels in sets {
             for (timing, bf16_activations) in [(false, false), (true, false), (true, true)] {
                 // Products of 4-bit rows that count their time with `x` in
                 // `bf16` take MATRIX or GEMM, not both: 32 bytes short.
@@ -3332,5 +3405,12 @@ mod tests {
                 }
             }
         }
+        let desc = crate::SessionDesc {
+            timing: true,
+            bf16_activations: true,
+            ..Default::default()
+        };
+        let all = kernels(&decoder) | kernels(&encoder);
+        assert!(!super::fits(&desc, super::Arch::Aie2, all));
     }
 }

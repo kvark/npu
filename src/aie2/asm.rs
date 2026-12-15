@@ -30,7 +30,7 @@ const LOCK_TO_MEMORY: usize = 4;
 /// Cycles from a memory access to `done`.
 const MEMORY_TO_DONE: usize = 6;
 /// Program memory of a core, in bytes.
-const MAX_CODE: usize = 16 * 1024;
+pub const MAX_CODE: usize = 16 * 1024;
 /// Alignment of jump targets.
 const ALIGN: usize = 16;
 
@@ -310,8 +310,6 @@ impl Assembler {
             .zip(sizes)
             .flat_map(|(bundle, size)| bundle.encode(self.arch, size))
             .collect();
-        let size = bytes.len();
-        assert!(size <= MAX_CODE, "Code is too big: {size} bytes");
         Code { bytes, labels }
     }
 }

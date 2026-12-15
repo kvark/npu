@@ -574,18 +574,46 @@ fn attention_alone() {
 }
 
 /// Attention over all rows, in `bf16`, by sessions that round the inputs of
-/// GEMMs so: of more queries than a task takes, over rows of `k` and `v`
-/// past a whole block, which pairs of heads share.
+/// GEMMs so, over rows of `k` and `v` past a whole block, which pairs of
+/// heads share: of a tile of 4 queries, which a partner takes alone, of an
+/// odd count of them, and of more than a core and its partner take.
 #[test]
 fn full_attention() {
-    let (tokens, rows) = (72, 100);
+    for (tokens, rows) in [(4, 100), (76, 100), (140, 36)] {
+        let mut g = Graph::new();
+        let q = g.input("q", TensorType::f32(&[tokens, 4, 64]));
+        let [k, v] = ["k", "v"].map(|name| g.input(name, TensorType::f32(&[rows, 2, 64])));
+        let a = g.full_attention(q, k, v);
+        g.set_outputs(&[a]);
+        let desc = SessionDesc {
+            bf16_activations: true,
+            ..SessionDesc::default()
+        };
+        compare_with(g, &desc, 0, 1e-2, &[0]);
+    }
+}
+
+/// Full attention that partners take alone, as the programs of cores have
+/// no room for it: in a session that counts its time, with products of one
+/// token and of many, and a map.
+#[test]
+fn full_attention_alone() {
+    let (tokens, rows, width) = (76, 100, 256);
     let mut g = Graph::new();
     let q = g.input("q", TensorType::f32(&[tokens, 4, 64]));
     let [k, v] = ["k", "v"].map(|name| g.input(name, TensorType::f32(&[rows, 2, 64])));
     let a = g.full_attention(q, k, v);
-    g.set_outputs(&[a]);
+    let x = g.input("x", TensorType::f32(&[tokens, width]));
+    let [m, m2] =
+        ["m", "m2"].map(|name| g.parameter(name, TensorType::new(&[width, width], DType::BF16)));
+    let y = g.matmul_bt(x, m);
+    let t = g.input("t", TensorType::f32(&[1, width]));
+    let u = g.matmul_bt(t, m2);
+    let u = g.mul(u, t);
+    g.set_outputs(&[a, y, u]);
     let desc = SessionDesc {
         bf16_activations: true,
+        timing: true,
         ..SessionDesc::default()
     };
     compare_with(g, &desc, 0, 1e-2, &[0]);

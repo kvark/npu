@@ -12,7 +12,7 @@ mod format;
 pub mod isa;
 mod switch;
 
-pub use asm::{Assembler, Code, Label};
+pub use asm::{Assembler, Code, Label, MAX_CODE};
 pub use dma::{BufferDescriptor, Lock, MEMORY_TILE_BYTES, MEMORY_TILE_LOCKS, Side};
 pub use switch::Port;
 

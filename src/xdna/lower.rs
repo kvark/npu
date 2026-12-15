@@ -254,6 +254,8 @@ pub(super) fn kernels<'a>(operations: impl IntoIterator<Item = &'a Operation>) -
             _ => false,
         };
         kernels |= (q4 as u32) << core::Q4_KERNEL;
+        let paired = id == command::FULL_ATTENTION && task.partner.is_some_and(|rows| rows > 0);
+        kernels |= (paired as u32) << core::PAIRED_KERNEL;
     }
     kernels
 }
@@ -750,6 +752,9 @@ pub(super) struct Lowerer {
     /// Attention over all rows, for sessions that round the inputs of GEMMs
     /// to `bf16`, see [`Lowerer::take_full_attention`].
     full_attention: HashSet<NodeId>,
+    /// Whether cores take full attention with their partners, or leave it
+    /// to them.
+    paired: bool,
     /// Why the NPU does not take attention, the writes it reads, or norms.
     refusals: HashMap<NodeId, String>,
     /// Offset of the table of each rope node.
@@ -812,6 +817,7 @@ impl Lowerer {
             positions: usize::MAX,
             attention: HashSet::new(),
             full_attention: HashSet::new(),
+            paired: true,
             refusals,
             ropes: HashMap::new(),
             together: HashMap::new(),
@@ -1242,9 +1248,29 @@ impl Lowerer {
         }
     }
 
+    /// The kernels that operations of the NPU take, as for [`kernels`], at
+    /// any offsets.
+    pub fn kernels(&self, graph: &Graph) -> u32 {
+        let offsets = vec![0; graph.nodes().len()];
+        let lowered = (0..graph.nodes().len() as NodeId)
+            .map(|id| self.lower(graph, &offsets, id, &|_| 0))
+            .collect::<Vec<_>>();
+        kernels(lowered.iter().flat_map(|lowered| match lowered {
+            Lowered::Npu(operations) => operations.as_slice(),
+            _ => &[],
+        }))
+    }
+
+    /// Leaves full attention to partners, for programs of cores that would
+    /// not fit with it.
+    pub fn unpair(&mut self) {
+        self.paired = false;
+    }
+
     /// Takes attention over all rows, in `bf16`: for sessions that round the
-    /// inputs of GEMMs so, whose partners have its kernel. The pool goes on
-    /// past the rows that its last blocks read.
+    /// inputs of GEMMs so, whose partners have its kernel, and cores too if
+    /// they have room for it. The pool goes on past the rows that its last
+    /// blocks read.
     pub fn take_full_attention(&mut self, graph: &Graph) {
         let mut past = 0;
         for (id, node) in graph.nodes().iter().enumerate() {
@@ -1818,9 +1844,11 @@ impl Context<'_> {
         Operation { tasks, broadcasts }
     }
 
-    /// Attention over all rows: a task of a partner for each 64 rows of `q`
-    /// of a head, with the rows of `k` and `v` of its head by blocks, each
-    /// of `k` then of `v`.
+    /// Attention over all rows: a task of a core and its partner for each
+    /// 128 rows of `q` of a head, with the rows of `k` and `v` of its head
+    /// by blocks, each of `k` then of `v`. The core takes the first half of
+    /// the tiles of 4 rows, the partner the rest; unpaired, the partner
+    /// takes 64 rows alone.
     fn full_attention(&self, id: NodeId) -> Vec<Operation> {
         let node = self.graph.node(id);
         let [q, k, v] = [0, 1, 2].map(|i| node.inputs[i]);
@@ -1830,7 +1858,8 @@ impl Context<'_> {
         ) else {
             unreachable!()
         };
-        let (row, block, most) = (d * 4, core::KEY_BLOCK, 4 * core::QUERY_TILES);
+        let pairs = 1 + self.lowerer.paired as usize;
+        let (row, block, most) = (d * 4, core::KEY_BLOCK, 4 * pairs * core::QUERY_TILES);
         let blocks = rows.div_ceil(block);
         let last = (rows - (blocks - 1) * block) / 4;
         let mut command = vec![command::FULL_ATTENTION, 0, blocks as u32, last as u32];
@@ -1846,7 +1875,8 @@ impl Context<'_> {
                 repeat: Some((block * hkv * row, blocks)),
             };
             let mut command = command.clone();
-            command[1] = (count / 4) as u32;
+            let (tiles, mine) = (count / 4, count / 8 * self.lowerer.paired as usize);
+            command[1] = (tiles | mine << 16) as u32;
             Task {
                 core,
                 command,
@@ -1863,7 +1893,7 @@ impl Context<'_> {
                 ],
                 local: core::full::QUERIES,
                 apart: None,
-                partner: Some(0),
+                partner: Some(4 * mine),
                 outputs: vec![(at(id), d, hq * row)],
                 rows: count,
             }
