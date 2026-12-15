@@ -21,7 +21,7 @@ use super::{
 use crate::{
     SessionDesc,
     aie2::{
-        Arch, Assembler, Label,
+        Arch, Assembler, Label, MAX_CODE,
         aie2p::isa::{Reg::*, *},
         isa::shuffle,
     },
@@ -166,6 +166,10 @@ pub fn program(desc: &SessionDesc, kernels: u32) -> Core {
     let (code, routines) = build(desc, false, kernels);
     let (partner, theirs) = build(desc, true, kernels);
     assert_eq!(theirs, routines, "Routines apart");
+    for code in [&code, &partner] {
+        let size = code.len();
+        assert!(size <= MAX_CODE, "Code is too big: {size} bytes");
+    }
     Core {
         code,
         partner,
@@ -259,7 +263,7 @@ fn marks(a: &mut Assembler, marks: Marks) {
     a.emit(ret());
 }
 
-fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROUTINES]) {
+pub(super) fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROUTINES]) {
     let mut assembler = Assembler::new(Arch::Aie2p);
     let routines = [(); ROUTINES].map(|_| assembler.label());
     let normalize_rows = assembler.label();

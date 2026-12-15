@@ -672,7 +672,16 @@ impl Backend {
         // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
         // tells which nodes depend on it.
         let routines = core::routines(desc, arch);
-        let lowerer = lowering(graph, pool_size, &routines, arch, desc, host);
+        let mut lowerer = lowering(graph, pool_size, &routines, arch, desc, host);
+        // Cores take full attention with their partners if they have room.
+        let bit = |id: u32| 1 << id;
+        let (load, times) = (bit(core::command::LOAD), bit(core::command::TIMES));
+        let kernels = lowerer.kernels(graph) | load | times;
+        let paired = kernels & bit(core::command::FULL_ATTENTION) != 0;
+        if paired && !core::fits(desc, arch, kernels) {
+            log::info!("Partners take full attention alone, for room");
+            lowerer.unpair();
+        }
         let mut plan = Vec::new();
         let mut segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>> = Vec::new();
         let mut rounded: Vec<Vec<(usize, usize, usize)>> = Vec::new();
