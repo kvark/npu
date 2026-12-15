@@ -423,21 +423,28 @@ fn constants(
     (constants, held)
 }
 
+/// What [`Backend::prepare`] finds that [`Backend::new`] takes: nothing.
+pub(crate) type Prepared = ();
+
 impl Backend {
     /// Parameters that only programs read, which the backend keeps until
     /// it compiles them, rather than the pool.
-    pub(crate) fn unstored(graph: &Graph, _desc: &crate::SessionDesc) -> Vec<NodeId> {
+    pub(crate) fn prepare(graph: &Graph, _desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
         if !sys::available() {
-            return Vec::new();
+            return (Vec::new(), ());
         }
         let (plan, segments) = plan(graph);
-        constants(graph, &plan, &segments).1.into_iter().collect()
+        (
+            constants(graph, &plan, &segments).1.into_iter().collect(),
+            (),
+        )
     }
 
     /// Plans a graph whose values are at `offsets` in a pool of `pool_size`
     /// bytes, or `None` if there is no Neural Engine or nothing for it.
     pub(crate) fn new(
         graph: &Graph,
+        _: Prepared,
         offsets: &[usize],
         pool_size: usize,
         desc: &crate::SessionDesc,

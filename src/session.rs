@@ -283,10 +283,10 @@ impl Session {
     fn with_pool(graph: Graph, names: HashMap<String, NodeId>, desc: &SessionDesc) -> Self {
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         if desc.npu {
-            let unstored = crate::device::Backend::unstored(&graph, desc);
+            let (unstored, prepared) = crate::device::Backend::prepare(&graph, desc);
             let (offsets, size) = layout(&graph, &unstored);
-            if let Some((backend, plan)) = crate::device::Backend::new(&graph, &offsets, size, desc)
-            {
+            let backend = crate::device::Backend::new(&graph, prepared, &offsets, size, desc);
+            if let Some((backend, plan)) = backend {
                 let base = backend.pool();
                 unsafe { base.write_bytes(0, size) };
                 backend.flush(0, size);

@@ -14,6 +14,13 @@ pub(crate) enum Backend {
     Xdna(Box<xdna::Backend>),
 }
 
+/// What [`Backend::prepare`] finds that [`Backend::new`] takes, of the NPU
+/// it finds.
+pub(crate) enum Prepared {
+    Ivpu(ivpu::Prepared),
+    Xdna(xdna::Prepared),
+}
+
 pub(crate) fn device() -> Result<Device, NotSupportedError> {
     match ivpu::device() {
         Err(NotSupportedError::NoSupportedDeviceFound) => xdna::device(),
@@ -22,24 +29,35 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
 }
 
 impl Backend {
-    pub(crate) fn unstored(graph: &Graph, desc: &SessionDesc) -> Vec<NodeId> {
+    pub(crate) fn prepare(graph: &Graph, desc: &SessionDesc) -> (Vec<NodeId>, Prepared) {
         match ivpu::device() {
-            Ok(_) => ivpu::Backend::unstored(graph, desc),
-            Err(_) => xdna::Backend::unstored(graph, desc),
+            Ok(_) => {
+                let (unstored, prepared) = ivpu::Backend::prepare(graph, desc);
+                (unstored, Prepared::Ivpu(prepared))
+            }
+            Err(_) => {
+                let (unstored, prepared) = xdna::Backend::prepare(graph, desc);
+                (unstored, Prepared::Xdna(prepared))
+            }
         }
     }
 
     pub(crate) fn new(
         graph: &Graph,
+        prepared: Prepared,
         offsets: &[usize],
         pool_size: usize,
         desc: &SessionDesc,
     ) -> Option<(Self, Vec<Step>)> {
-        match ivpu::device() {
-            Ok(_) => ivpu::Backend::new(graph, offsets, pool_size, desc)
-                .map(|(backend, plan)| (Self::Ivpu(Box::new(backend)), plan)),
-            Err(_) => xdna::Backend::new(graph, offsets, pool_size, desc)
-                .map(|(backend, plan)| (Self::Xdna(Box::new(backend)), plan)),
+        match prepared {
+            Prepared::Ivpu(prepared) => {
+                ivpu::Backend::new(graph, prepared, offsets, pool_size, desc)
+                    .map(|(backend, plan)| (Self::Ivpu(Box::new(backend)), plan))
+            }
+            Prepared::Xdna(prepared) => {
+                xdna::Backend::new(graph, prepared, offsets, pool_size, desc)
+                    .map(|(backend, plan)| (Self::Xdna(Box::new(backend)), plan))
+            }
         }
     }
 
