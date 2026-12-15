@@ -214,6 +214,12 @@ pub(super) fn kernels<'a>(operations: impl IntoIterator<Item = &'a Operation>) -
         if id == command::MATRIX && flags() & core::matrix::ROPE != 0 {
             kernels |= 1 << command::ROPE;
         }
+        let q4 = match id {
+            command::MATRIX => flags() & core::matrix::Q4 != 0,
+            command::GEMM => task.command[9] == core::weight_kind(DType::Q4),
+            _ => false,
+        };
+        kernels |= (q4 as u32) << core::Q4_KERNEL;
     }
     kernels
 }
@@ -238,11 +244,12 @@ pub(super) fn times(offset: usize) -> Operation {
     }
 }
 
-/// Whether products of `tokens` by rows of `columns` take a GEMM: past two
-/// tokens, with the steps of their columns in the iterations of a
-/// descriptor.
-fn gemm(tokens: usize) -> bool {
-    tokens > 2
+/// Whether products of `tokens` take a GEMM: past two tokens, or past one
+/// for 4-bit rows.
+fn gemm(tokens: usize, dtype: DType) -> bool {
+    // 4-bit rows take one token alone otherwise.
+    let least = if dtype == DType::Q4 { 1 } else { 2 };
+    tokens > least
 }
 
 /// Steps of the columns of a GEMM in parts that descriptors repeat, each
@@ -327,8 +334,9 @@ fn takes_product(graph: &Graph, id: NodeId) -> Result<(), String> {
     let weights = matches!(w.op, Op::Parameter { .. });
     require(weights, || "a product of two activations".into())?;
     let dtype = w.ty.dtype;
-    let quantized = matches!(dtype, DType::BF16 | DType::Q8);
+    let quantized = matches!(dtype, DType::BF16 | DType::Q8 | DType::Q4);
     require(quantized, || format!("weights in {dtype:?}"))?;
+    let q4 = dtype == DType::Q4;
     let dtype = x.ty.dtype;
     require(dtype == DType::F32, || format!("an input in {dtype:?}"))?;
     let &[rows, columns] = &w.ty.shape[..] else {
@@ -338,14 +346,14 @@ fn takes_product(graph: &Graph, id: NodeId) -> Result<(), String> {
     require(rows.is_multiple_of(block), || {
         format!("{rows} rows, not a multiple of {block}")
     })?;
-    let chunk = 2 * core::CHUNK;
+    let chunk = if q4 { core::Q4_CHUNK } else { 2 * core::CHUNK };
     require(columns.is_multiple_of(chunk), || {
         format!("{columns} columns, not a multiple of {chunk}")
     })?;
     // GEMMs take any, in parts.
     let tokens = x.ty.num_elements() / columns;
     let most = core::MAX_COLUMNS.min(core::MAX_INPUT);
-    require(columns <= most || gemm(tokens), || {
+    require(columns <= most || gemm(tokens, w.ty.dtype), || {
         format!("{columns} columns, over {most}")
     })?;
     // Tokens past one go a few at a time, and rows in passes.
@@ -523,14 +531,18 @@ fn linears(
         [user] if !outputs.contains(&id) => Some(user),
         _ => None,
     };
-    let mut groups = BTreeMap::<(NodeId, bool), Vec<NodeId>>::new();
+    let mut groups = BTreeMap::<(NodeId, u8), Vec<NodeId>>::new();
     for id in 0..graph.nodes().len() as NodeId {
         if takes_product(graph, id).is_ok() {
             let [x, w] = graph.node(id).inputs[..] else {
                 unreachable!()
             };
-            let quantized = graph.node(w).ty.dtype == DType::Q8;
-            groups.entry((x, quantized)).or_default().push(id);
+            let dtype = graph.node(w).ty.dtype;
+            if dtype == DType::Q4 && arch != Arch::Aie2p {
+                refusals.insert(id, "4-bit weights on AIE2".into());
+                continue;
+            }
+            groups.entry((x, dtype as u8)).or_default().push(id);
         }
     }
     let swiglu = |gate: NodeId, up: NodeId| {
@@ -563,8 +575,8 @@ fn linears(
                 && users[x as usize].iter().all(|u| products.contains(u)))
             .then_some(x);
             // Those of parts of the columns take one product, and add to it.
-            let step = GemmShape::new(arch, w.ty.dtype == DType::Q8).step;
-            let gemm = gemm(tokens);
+            let step = GemmShape::new(arch, w.ty.dtype).step;
+            let gemm = gemm(tokens, w.ty.dtype);
             let wide = gemm && w.ty.shape[1] / step > MAX_RUNS;
             let end = match products[..] {
                 [product] => residual(product),
@@ -747,9 +759,9 @@ impl Lowerer {
                 .collect();
             let ty = &graph.node(matrices[0]).ty;
             let columns = ty.shape[1];
-            let block_bytes = core::BLOCK * columns * ty.dtype.size();
-            let quantized = ty.dtype == DType::Q8;
-            let shape = GemmShape::new(arch, quantized);
+            let block_bytes = core::block_bytes(ty.dtype, columns);
+            let kind = core::weight_kind(ty.dtype);
+            let shape = GemmShape::new(arch, ty.dtype);
             let blocks_of = |m: NodeId| graph.node(m).ty.shape[0] / core::BLOCK;
             let (blocks, per_unit): (Vec<(NodeId, usize)>, usize) = match linear.end {
                 End::SwiGlu(_) => {
@@ -779,7 +791,7 @@ impl Lowerer {
                 })
             };
             let each = units.div_ceil(CORES);
-            let gemm = gemm(tokens);
+            let gemm = gemm(tokens, ty.dtype);
             let column_parts = match gemm {
                 true => column_parts(columns / shape.step),
                 false => vec![(0, 0)],
@@ -820,12 +832,18 @@ impl Lowerer {
                     let operations = groups.div_ceil(split) * passes;
                     let unit_bytes = units.div_ceil(pairs * passes) * per_unit * block_bytes;
                     let streamed = operations * (tokens * columns * 4 + unit_bytes);
-                    let paired = paired(least) || groups == 1;
+                    // Steps of 4-bit rows take too much of the ring for a
+                    // core and its partner: groups go to cores alone.
+                    let alone = shape.paired_tokens() < core::GEMM_GROUP;
+                    let paired = paired(least) || groups == 1 || alone;
                     let runs = split * results <= 4;
                     (paired && groups >= split && runs).then_some((streamed, tokens, each, split))
                 };
-                let most = 2 * shape.paired_tokens().min(shape.tokens());
-                let sizes = std::iter::successors(Some(most), |&m| Some(m / 2));
+                let most = match shape.paired_tokens() < core::GEMM_GROUP {
+                    true => shape.tokens(),
+                    false => 2 * shape.paired_tokens().min(shape.tokens()),
+                };
+                let sizes = std::iter::successors(Some(most), |&m| Some(m / 2).filter(|&m| m > 0));
                 let choices = sizes.map_while(|most| choice(most, 1).map(|c| (most, c)));
                 let choices = choices.flat_map(|(most, c)| [Some(c), choice(most, 2)]);
                 let (_, tokens, each, split) = choices.flatten().min_by_key(|c| c.0).unwrap();
@@ -889,14 +907,27 @@ impl Lowerer {
                     let share = &blocks[first * per_unit..][..units * per_unit];
                     if gemm {
                         // Steps of the columns, each with a chunk of scales,
-                        // then a chunk of every block.
-                        let scales = quantized as usize;
+                        // then a chunk of every block; or for 4-bit rows, a
+                        // chunk of entries before every few blocks.
+                        let scales = core::gemm_scales(kind, share.len());
                         let stride = (scales + share.len()) * core::CHUNK_BYTES;
                         for (k, &(matrix, block)) in share.iter().enumerate() {
+                            let (offset, scales) = match ty.dtype {
+                                DType::Q4 => {
+                                    let (group, j) = (k / core::Q4_GROUP, k % core::Q4_GROUP);
+                                    let at = begin + (k - j + group) * core::CHUNK_BYTES;
+                                    let entries = j * core::Q4_STEP_ENTRIES;
+                                    (at + (1 + j) * core::CHUNK_BYTES, at + entries)
+                                }
+                                _ => (
+                                    begin + (scales + k) * core::CHUNK_BYTES,
+                                    begin + k * core::BLOCK * 4,
+                                ),
+                            };
                             let placement = Placement {
                                 block,
-                                offset: begin + (scales + k) * core::CHUNK_BYTES,
-                                scales: begin + k * core::BLOCK * 4,
+                                offset,
+                                scales,
                                 steps: Some(Steps {
                                     stride,
                                     first: steps.0,
@@ -909,7 +940,7 @@ impl Lowerer {
                         *size += steps.1 * stride;
                     }
                     for (k, &(matrix, block)) in share.iter().enumerate().filter(|_| !gemm) {
-                        if quantized && k.is_multiple_of(core::SCALED_BLOCKS) {
+                        if kind == 1 && k.is_multiple_of(core::SCALED_BLOCKS) {
                             scales = *size;
                             *size += core::CHUNK_BYTES;
                         }
@@ -1091,9 +1122,11 @@ impl Lowerer {
         let gemms: Vec<&Linear> = (self.linears.values())
             .filter(|linear| {
                 let w = &graph.node(graph.node(linear.products[0]).inputs[1]).ty;
-                let int8 = w.dtype == DType::Q8;
-                GemmShape::new(self.arch, int8).spread == 1
-                    && gemm(graph.node(input(linear)).ty.num_elements() / w.shape[1])
+                GemmShape::new(self.arch, w.dtype).spread == 1
+                    && gemm(
+                        graph.node(input(linear)).ty.num_elements() / w.shape[1],
+                        w.dtype,
+                    )
             })
             .collect();
         let by_gemms = |id: NodeId| {
@@ -1235,7 +1268,7 @@ impl Context<'_> {
         let rows = |i: usize| graph.node(matrices[i]).ty.shape[0];
         let tokens = graph.node(x).ty.num_elements() / columns;
         let dtype = graph.node(matrices[0]).ty.dtype;
-        let block_bytes = core::BLOCK * columns * dtype.size();
+        let block_bytes = core::block_bytes(dtype, columns);
 
         // Rows of the result, per token: the first, count and node of each
         // part.
@@ -1300,6 +1333,7 @@ impl Context<'_> {
                     (None, _, _) => 0,
                 });
                 let flags = ((dtype == DType::Q8) as u32 * core::matrix::INT8)
+                    | ((dtype == DType::Q4) as u32 * core::matrix::Q4)
                     | (share.rope as u32 * core::matrix::ROPE);
                 command.extend([share.units as u32, blocks as u32, flags]);
                 let (mut x_chunks, mut residual_chunks) = (0, 0);
@@ -1367,14 +1401,14 @@ impl Context<'_> {
                 false => (count.next_multiple_of(core::GEMM_GROUP), 1),
             };
             let quads = padded / 4;
-            let shape = GemmShape::new(self.lowerer.arch, dtype == DType::Q8);
+            let shape = GemmShape::new(self.lowerer.arch, dtype);
             // Parts of the columns past the first add to what it wrote.
             let (first_step, steps) = pass[0].steps;
             let (routine, residual) = match first_step {
                 0 => (routine, residual.map(|r| self.offset(r))),
                 _ => (Routine::Add, Some(self.destination(results[0].2))),
             };
-            let scales = (dtype == DType::Q8) as usize;
+            let kind = core::weight_kind(dtype);
             // Copies in `bf16` that `x` comes from or the output goes to, and
             // the bytes of their values.
             let half = |id: NodeId| self.lowerer.halves.get(&id).map(|h| h.offset);
@@ -1411,6 +1445,7 @@ impl Context<'_> {
                     });
                 }
                 let x_row = shape.step * x_size;
+                let scales = core::gemm_scales(kind, units * blocks);
                 let step = (scales + units * blocks) * core::CHUNK_BYTES;
                 let x = x_half.unwrap_or(self.offset(source))
                     + (first_token * columns + first_step * shape.step) * x_size;
@@ -1435,7 +1470,7 @@ impl Context<'_> {
                     blocks as u32,
                     units as u32,
                     self.lowerer.routines[routine as usize],
-                    scales as u32,
+                    kind,
                     residual.map_or(0, |_| core::chunks(padded * row)) as u32,
                     core::local(address),
                 ];
@@ -1469,7 +1504,7 @@ impl Context<'_> {
         let groups = parts(tokens, tokens.div_ceil(linear.tokens));
         let groups: Vec<_> = groups.map(|(_, first, count)| (first, count)).collect();
         let parts = linear.passes.chunk_by(|a, b| a[0].steps == b[0].steps);
-        let operation = |groups: &[(usize, usize)], pass: &[Share]| match gemm(tokens) {
+        let operation = |groups: &[(usize, usize)], pass: &[Share]| match gemm(tokens, dtype) {
             true => Operation {
                 tasks: (groups.iter().enumerate())
                     .flat_map(|(i, &(first, count))| steps(first, count, pass, i * CORES / 2))

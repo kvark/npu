@@ -78,6 +78,11 @@ fn compare_with(g: Graph, desc: &SessionDesc, cpu_nodes: usize, tolerance: f32, 
                 npu.set_bytes(name, &bytes);
                 cpu.set_bytes(name, &bytes);
             }
+            DType::Q4 => {
+                let bytes = npu::quantize_q4(&values, *node.ty.shape.last().unwrap());
+                npu.set_bytes(name, &bytes);
+                cpu.set_bytes(name, &bytes);
+            }
             _ => {
                 let values: Vec<Bf16> = values.into_iter().map(Bf16::from_f32).collect();
                 npu.set(name, &values);
@@ -160,6 +165,51 @@ fn matrix_vector() {
             g.set_outputs(&[y]);
             compare(g, 0, 1e-4);
         }
+    }
+}
+
+/// Products of 4-bit rows, by blocks of 32 columns, of one token: spans of
+/// 16 blocks of columns and what is left of them.
+#[test]
+fn matrix_vector_q4() {
+    for (rows, columns) in [
+        (16, 128),
+        (16, 512),
+        (64, 640),
+        (576, 1280),
+        (256, 2048),
+        (2048, 1280),
+        (8192, 640),
+    ] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[1, columns]));
+        let w = g.parameter("w", TensorType::new(&[rows, columns], DType::Q4));
+        let y = g.matmul_bt(x, w);
+        g.set_outputs(&[y]);
+        compare(g, 0, 1e-4);
+    }
+}
+
+/// Products of 4-bit rows with several tokens, as GEMMs: steps of 128
+/// columns, groups of 4 blocks and what is left of them, and parts of the
+/// columns past 64 steps.
+#[test]
+fn matrix_q4_tokens() {
+    for (tokens, rows, columns) in [
+        (2, 16, 128),
+        (3, 48, 256),
+        (8, 64, 640),
+        (16, 576, 1280),
+        (17, 256, 2048),
+        (40, 2048, 1280),
+        (5, 64, 8320),
+    ] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[tokens, columns]));
+        let w = g.parameter("w", TensorType::new(&[rows, columns], DType::Q4));
+        let y = g.matmul_bt(x, w);
+        g.set_outputs(&[y]);
+        compare(g, 0, 1e-4);
     }
 }
 
