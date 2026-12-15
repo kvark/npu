@@ -219,6 +219,12 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     }
                 });
             }
+            Op::Unary(Unary::Gelu) => {
+                let x = inputs[0].slice::<f32>();
+                parallel(out, LANES, LANE_WORK * out.len(), |i, out| {
+                    gelus(&x[i * LANES..], out)
+                });
+            }
             Op::Unary(f) => {
                 let x = inputs[0].slice::<f32>();
                 parallel(out, LANES, LANE_WORK * out.len(), |i, out| {
@@ -350,7 +356,7 @@ pub(crate) fn unary(f: Unary, x: f32) -> f32 {
         Unary::Sigmoid => 1.0 / (1.0 + (-x).exp()),
         Unary::Relu => x.max(0.0),
         Unary::Silu => x / (1.0 + (-x).exp()),
-        Unary::Gelu => 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2)),
+        Unary::Gelu => gelu(x),
         Unary::GeluTanh => {
             // 0.797.. is sqrt(2 / pi).
             let inner = 2.0 * 0.797_884_6 * (x + 0.044715 * x * x * x);
@@ -399,14 +405,55 @@ fn softmax(row: &mut [f32]) {
 fn exp_negative(x: f32) -> f32 {
     const ROUND: f32 = 1.5 * (1 << 23) as f32;
     let x = x.max(-87.0);
-    let n = (x * std::f32::consts::LOG2_E + ROUND) - ROUND;
+    let rounded = x * std::f32::consts::LOG2_E + ROUND;
+    let n = rounded - ROUND;
     let r = x - n * 0.693_145_75 - n * 1.428_606_8e-6;
     let mut p = 1.0 / 720.0;
     for c in [120.0, 24.0, 6.0, 2.0, 1.0] {
         p = p * r + 1.0 / c;
     }
     p = p * r + 1.0;
-    p * f32::from_bits(((n as i32 + 127) << 23) as u32)
+    // `n` is in the low bits of `rounded`: a conversion would not vectorize.
+    let bits = (rounded.to_bits())
+        .wrapping_sub(ROUND.to_bits())
+        .wrapping_add(127);
+    p * f32::from_bits(bits << 23)
+}
+
+/// `out = gelu(x)`, in wider registers where the processor has them.
+fn gelus(x: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { gelus_avx2(x, out) };
+    }
+    gelus_any(x, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn gelus_avx2(x: &[f32], out: &mut [f32]) {
+    gelus_any(x, out)
+}
+
+#[inline(always)]
+fn gelus_any(x: &[f32], out: &mut [f32]) {
+    for (o, &x) in out.iter_mut().zip(x) {
+        *o = gelu(x);
+    }
+}
+
+/// `x (1 + erf(x / sqrt 2)) / 2` in steps that vectorize, by Numerical
+/// Recipes' approximation of `erfc(z) = t exp(p(t) - z^2)`, of fractional
+/// error below 1.2e-7, for `z = |x| / sqrt 2` and `t = 1 / (1 + z / 2)`:
+/// with `h = x erfc(z) / 2`, it is `x - h` if `x` is positive, `h`
+/// otherwise, near in proportion to it either way.
+#[inline(always)]
+fn gelu(x: f32) -> f32 {
+    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let p = ERFC.iter().rev().fold(0.0, |p, &c| p * t + c as f32);
+    let h = 0.5 * x * t * exp_negative(p - z * z);
+    if x > 0.0 { x - h } else { h }
 }
 
 #[inline(always)]
@@ -778,24 +825,26 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
     });
 }
 
+/// Coefficients of Numerical Recipes' approximation of `erfc`, from `t^0`.
+const ERFC: [f64; 10] = [
+    -1.26551223,
+    1.00002368,
+    0.37409196,
+    0.09678418,
+    -0.18628806,
+    0.27886807,
+    -1.13520398,
+    1.48851587,
+    -0.82215223,
+    0.17087277,
+];
+
 /// The error function, from Numerical Recipes' approximation of `erfc`, of
 /// fractional error below 1.2e-7.
 pub(crate) fn erf(x: f32) -> f32 {
     let z = (x as f64).abs();
     let t = 1.0 / (1.0 + 0.5 * z);
-    let c = [
-        -1.26551223,
-        1.00002368,
-        0.37409196,
-        0.09678418,
-        -0.18628806,
-        0.27886807,
-        -1.13520398,
-        1.48851587,
-        -0.82215223,
-        0.17087277,
-    ];
-    let poly = c.iter().rev().fold(0.0, |acc, &c| acc * t + c);
+    let poly = ERFC.iter().rev().fold(0.0, |acc, &c| acc * t + c);
     let erfc = t * (poly - z * z).exp();
     (if x >= 0.0 { 1.0 - erfc } else { erfc - 1.0 }) as f32
 }
