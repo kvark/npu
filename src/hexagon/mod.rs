@@ -245,14 +245,19 @@ pub(crate) struct Backend {
     count: usize,
 }
 
+/// What [`Backend::prepare`] finds that [`Backend::new`] takes: nothing.
+#[cfg(target_os = "android")]
+pub(crate) type Prepared = ();
+
 #[cfg(target_os = "android")]
 impl Backend {
     /// Weights that only HMX reads, from packed copies.
-    pub(crate) fn unstored(graph: &Graph, desc: &crate::SessionDesc) -> Vec<NodeId> {
-        match found() {
+    pub(crate) fn prepare(graph: &Graph, desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
+        let unstored = match found() {
             Some(_) => plan::hmx_only(graph, desc.hmx.then(hmx).flatten(), workers()),
             None => Vec::new(),
-        }
+        };
+        (unstored, ())
     }
 
     /// The backend of `graph`, whose values take `size` bytes at `offsets`,
@@ -260,6 +265,7 @@ impl Backend {
     /// nothing.
     pub(crate) fn new(
         graph: &Graph,
+        _: Prepared,
         offsets: &[usize],
         size: usize,
         desc: &crate::SessionDesc,

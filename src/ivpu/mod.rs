@@ -459,9 +459,12 @@ pub(crate) struct Backend {
     timing: Option<Vec<u64>>,
 }
 
+/// What [`Backend::prepare`] finds that [`Backend::new`] takes: nothing.
+pub(crate) type Prepared = ();
+
 impl Backend {
     /// Parameters only products of the NPU read, from copies of their own.
-    pub(crate) fn unstored(graph: &Graph, desc: &crate::SessionDesc) -> Vec<NodeId> {
+    pub(crate) fn prepare(graph: &Graph, desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
         let parts = parts(desc);
         let mut readers: HashMap<NodeId, bool> = HashMap::new();
         for (id, node) in graph.nodes().iter().enumerate() {
@@ -479,11 +482,12 @@ impl Backend {
             .map(|(id, _)| id)
             .collect();
         unstored.sort();
-        unstored
+        (unstored, ())
     }
 
     pub(crate) fn new(
         graph: &Graph,
+        _: Prepared,
         offsets: &[usize],
         pool_size: usize,
         desc: &crate::SessionDesc,

@@ -594,21 +594,25 @@ fn place(graph: &Graph, arch: Arch, desc: &crate::SessionDesc) -> Option<HashSet
     Some(host)
 }
 
+/// What [`Backend::prepare`] finds that [`Backend::new`] takes: the nodes
+/// that the CPU keeps, or `None` if it takes them all.
+pub(crate) type Prepared = Option<HashSet<NodeId>>;
+
 impl Backend {
-    /// Parameters the device keeps elsewhere, which need no space in the
-    /// pool: matrices that only the NPU reads, from its copies in the
-    /// weights.
-    pub(crate) fn unstored(graph: &Graph, desc: &crate::SessionDesc) -> Vec<NodeId> {
+    /// Places the nodes, and finds the parameters the device keeps
+    /// elsewhere, which need no space in the pool: matrices that only the
+    /// NPU reads, from its copies in the weights.
+    pub(crate) fn prepare(graph: &Graph, desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
         // The NPU that a context takes, unopened: if it goes unused after
         // all, so does this.
         let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let Some(host) = place(graph, arch, desc) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
-        let lowerer = lowering(graph, 0, &[0; core::ROUTINES], arch, desc, host);
+        let lowerer = lowering(graph, 0, &[0; core::ROUTINES], arch, desc, host.clone());
         let offsets = vec![0; graph.nodes().len()];
         let storage = |mut id: NodeId| {
             while let Some(input) = graph.node(id).op.alias() {
@@ -627,13 +631,14 @@ impl Backend {
             .map(storage)
             .collect();
         let placed = lowerer.placements.keys().copied();
-        placed.filter(|id| !read.contains(id)).collect()
+        (placed.filter(|id| !read.contains(id)).collect(), Some(host))
     }
 
     /// Sets up the NPU for a graph whose values are at `offsets` in a pool
     /// of `pool_size` bytes, or `None` if there is no NPU.
     pub(crate) fn new(
         graph: &Graph,
+        host: Prepared,
         offsets: &[usize],
         pool_size: usize,
         desc: &crate::SessionDesc,
@@ -660,7 +665,7 @@ impl Backend {
                 .unwrap()
         };
 
-        let Some(host) = place(graph, arch, desc) else {
+        let Some(host) = host else {
             log::info!("The CPU takes it all, by the estimates");
             return None;
         };
