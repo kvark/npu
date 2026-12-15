@@ -150,6 +150,14 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                             row.iter_mut().for_each(|v| *v *= scales[id as usize]);
                         }
                     }
+                    DType::Q4 => {
+                        let d = out.len() / ids.len();
+                        let data = inputs[0].slice::<u8>();
+                        for (row, &id) in out.chunks_exact_mut(d).zip(ids) {
+                            let id = id as usize;
+                            crate::ir::dequantize_q4(data, d, id..id + 1, row);
+                        }
+                    }
                     DType::U32 => unreachable!(),
                 }
             }
@@ -170,6 +178,20 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                             let scales = &scales[row / m * n..][..n];
                             out_row.iter_mut().zip(scales).for_each(|(v, s)| *v *= s);
                         }
+                    }
+                    DType::Q4 => {
+                        assert!(transpose_b, "Q4 is for the rows of a transposed matrix");
+                        let ty = &inputs[1].ty;
+                        let columns = ty.shape[ty.shape.len() - 1];
+                        let rows = ty.num_elements() / columns;
+                        let mut values = vec![0.0; rows * columns];
+                        crate::ir::dequantize_q4(
+                            inputs[1].slice::<u8>(),
+                            columns,
+                            0..rows,
+                            &mut values,
+                        );
+                        batched(a, &values, out, dims, true);
                     }
                     DType::U32 => unreachable!(),
                 }
@@ -241,7 +263,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 match dtype(1) {
                     DType::F32 => rms_norm(x, inputs[1].slice::<f32>(), eps, out),
                     DType::BF16 => rms_norm(x, inputs[1].slice::<Bf16>(), eps, out),
-                    DType::Q8 | DType::U32 => unreachable!(),
+                    DType::Q8 | DType::Q4 | DType::U32 => unreachable!(),
                 }
             }
             Op::LayerNorm { eps } => {
@@ -250,7 +272,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 match dtype(1) {
                     DType::F32 => layer_norm(x, [w.slice::<f32>(), b.slice()], eps, out),
                     DType::BF16 => layer_norm(x, [w.slice::<Bf16>(), b.slice()], eps, out),
-                    DType::Q8 | DType::U32 => unreachable!(),
+                    DType::Q8 | DType::Q4 | DType::U32 => unreachable!(),
                 }
             }
             Op::Rope { theta } => {
@@ -284,7 +306,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 match dtype(1) {
                     DType::F32 => conv(x, inputs[1].slice::<f32>(), out, windows, channels),
                     DType::BF16 => conv(x, inputs[1].slice::<Bf16>(), out, windows, channels),
-                    DType::Q8 | DType::U32 => unreachable!(),
+                    DType::Q8 | DType::Q4 | DType::U32 => unreachable!(),
                 }
             }
             Op::MaxPool {
