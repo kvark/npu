@@ -51,13 +51,15 @@ fn compare_with(g: Graph, desc: &SessionDesc, cpu_nodes: usize, tolerance: f32, 
     let Some(mut npu) = on_npu(g.clone(), desc) else {
         return;
     };
-    // GEMMs on AIE2P take no norm, yet: theirs go to the CPU on top.
+    // GEMMs on AIE2P take no norm, yet, and AIE2 takes no 4-bit weights:
+    // theirs go to the CPU on top.
     let operations = npu.cpu_operations();
-    let gemm_norms = (operations.iter())
-        .filter(|(_, why)| why == "GEMMs on AIE2P take no norm")
+    let by_arch = ["GEMMs on AIE2P take no norm", "4-bit weights on AIE2"];
+    let refused = (operations.iter())
+        .filter(|(_, why)| by_arch.contains(&why.as_str()))
         .count();
     assert_eq!(
-        npu.cpu_nodes() - gemm_norms,
+        npu.cpu_nodes() - refused,
         cpu_nodes,
         "Operations on the CPU: {operations:?}"
     );
