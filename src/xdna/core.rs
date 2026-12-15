@@ -340,14 +340,14 @@ struct Coder {
     routines: [Label; ROUTINES],
     /// Normalizes rows, see [`normalize`].
     normalize: Label,
-    /// Turns heads by a rope, see [`rope_heads`].
-    rope: Label,
+    /// Turns heads by a rope, see [`rope_heads`], in programs that take
+    /// ropes.
+    rope: Option<Label>,
     /// Parts of `x` that GEMMs take: 1 to round it to `bf16`, or 2.
     parts: i32,
-    /// For the program of a partner, which takes the second half of the
-    /// tokens of GEMMs: what to add to the address of a routine of the
-    /// cores' program for its own.
-    partner: Option<u32>,
+    /// Whether it is the program of a partner, which takes the second half
+    /// of the tokens of GEMMs.
+    partner: bool,
 }
 
 impl std::ops::Deref for Coder {
@@ -558,19 +558,16 @@ pub fn input_address(index: usize, offset: usize) -> u32 {
     local(memory::IN[index]) + offset as u32
 }
 
-/// The program, for the settings of a session and the cores' architecture.
-pub fn program(desc: &SessionDesc, arch: Arch) -> Core {
+/// The program, for the settings of a session, the cores' architecture and
+/// the kernels it takes: bit `id` for each command that the session sends,
+/// and that of [`command::ROPE`] for ropes in products too.
+pub fn program(desc: &SessionDesc, arch: Arch, kernels: u32) -> Core {
     if arch == Arch::Aie2p {
-        return super::core2p::program(desc);
+        return super::core2p::program(desc, kernels);
     }
-    let (code, routines) = build(desc, None);
-    // The partner's routines are where the cores' are, by as many bytes as
-    // its code before them takes apart.
-    let (_, theirs) = build(desc, Some(0));
-    let delta = theirs[0].wrapping_sub(routines[0]);
-    let (partner, theirs) = build(desc, Some(delta));
-    let apart = theirs.map(|address| address.wrapping_sub(delta));
-    assert_eq!(apart, routines, "Routines apart");
+    let (code, routines) = build(desc, false, kernels);
+    let (partner, theirs) = build(desc, true, kernels);
+    assert_eq!(theirs, routines, "Routines apart");
     Core {
         code,
         partner,
@@ -578,20 +575,26 @@ pub fn program(desc: &SessionDesc, arch: Arch) -> Core {
     }
 }
 
+/// Where programs keep their routines: first, whatever kernels follow.
+pub fn routines(desc: &SessionDesc, arch: Arch) -> [u32; ROUTINES] {
+    program(desc, arch, 0).routines
+}
+
 /// The program of cores, or with `partner`, of their partners, and the
 /// addresses of its routines. A partner shares the stream of a core,
 /// broadcast: it takes the second half of the tokens of each GEMM, and
 /// drops the chunks of other commands, which the low half of their first
 /// word counts, below the kernel.
-fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES]) {
+fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROUTINES]) {
     let mut assembler = Assembler::default();
     let routines = [(); ROUTINES].map(|_| assembler.label());
     let normalize_rows = assembler.label();
-    let rope_rows = assembler.label();
-    let counted = (desc.timing && partner.is_none()).then(|| Marks {
+    let counted = (desc.timing && !partner).then(|| Marks {
         open: assembler.label(),
         acquire: assembler.label(),
     });
+    let ropes = kernels >> command::ROPE & 1 != 0 && !partner;
+    let rope_rows = ropes.then(|| assembler.label());
     let mut a = Coder {
         assembler,
         marks: counted,
@@ -601,6 +604,30 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
         parts: if desc.bf16_activations { 1 } else { 2 },
         partner,
     };
+    let start = a.label();
+    a.emit(jump(start));
+    let label = |r: Routine| routines[r as usize];
+    let [c0, c1] = CHAINS;
+    a.bind(label(Routine::Identity));
+    copy_acc(&mut a, D, B);
+    copy_acc(&mut a, D2, B2);
+    a.emit(ret());
+    a.bind(label(Routine::Add));
+    a.emit(vadd(D, A, B, MODE_ACC));
+    a.emit(vadd(D2, A2, B2, MODE_ACC));
+    a.emit(ret());
+    // Silu of `B` is that of `A` by 1.
+    a.bind(label(Routine::Silu));
+    for [x, by] in [[A, B], [A2, B2]] {
+        copy_acc(&mut a, x, by);
+        math::load_acc(&mut a, ENV, by, math::ONE);
+    }
+    a.bind(label(Routine::SiluMul));
+    silu(&mut a);
+    a.bind(label(Routine::Mul));
+    math::multiplies(&mut a, ENV, &[(c0, D, A, B), (c1, D2, A2, B2)]);
+    a.emit(ret());
+    a.bind(start);
     a.emit(mova(R(6), ROUND_TO_EVEN));
     a.emit(mov_rounding(R(6)));
     a.emit(mova(MINUS_ONE, -1));
@@ -646,8 +673,8 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     // Cores take attention to their partners, which take GEMMs with no
     // chunks to drop. Both drop the chunks of the rest.
     type Kernel = fn(&mut Coder);
-    let kernels: &[(u32, Kernel)] = match (partner, desc.bf16_activations) {
-        (None, _) => &[
+    let all: &[(u32, Kernel)] = match (partner, desc.bf16_activations) {
+        (false, _) => &[
             (command::MATRIX, matrix),
             (command::GEMM, gemm),
             (command::MAP, map),
@@ -657,20 +684,22 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
             (command::LOAD, load_values),
             (command::TIMES, times),
         ],
-        (Some(_), false) => &[(command::ATTENTION, attention), (command::GEMM, gemm)],
-        (Some(_), true) => &[
+        (true, false) => &[(command::ATTENTION, attention), (command::GEMM, gemm)],
+        (true, true) => &[
             (command::ATTENTION, attention),
             (command::FULL_ATTENTION, full_attention),
             (command::GEMM, gemm),
         ],
     };
+    let taken = |&(id, _): &(u32, Kernel)| kernels >> id & 1 != 0;
+    let kernels: Vec<_> = all.iter().copied().filter(taken).collect();
     let (labels, finish, drops) = (
         kernels.iter().map(|_| a.label()).collect::<Vec<_>>(),
         a.label(),
         a.label(),
     );
     for (&(id, _), &label) in kernels.iter().zip(&labels) {
-        if partner.is_some() && id == command::GEMM {
+        if partner && id == command::GEMM {
             chunks_to_drop(&mut a);
             a.emit(jnz(low_half, drops));
         }
@@ -693,39 +722,17 @@ fn build(desc: &SessionDesc, partner: Option<u32>) -> (Vec<u8>, [u32; ROUTINES])
     }
     open(&mut a, timing::IDLE);
     a.emit(jump(top));
-
-    let label = |r: Routine| routines[r as usize];
-    let [c0, c1] = CHAINS;
-    a.bind(label(Routine::Identity));
-    copy_acc(&mut a, D, B);
-    copy_acc(&mut a, D2, B2);
-    a.emit(ret());
-    a.bind(label(Routine::Add));
-    a.emit(vadd(D, A, B, MODE_ACC));
-    a.emit(vadd(D2, A2, B2, MODE_ACC));
-    a.emit(ret());
-    // Silu of `B` is that of `A` by 1.
-    a.bind(label(Routine::Silu));
-    for [x, by] in [[A, B], [A2, B2]] {
-        copy_acc(&mut a, x, by);
-        math::load_acc(&mut a, ENV, by, math::ONE);
-    }
-    a.bind(label(Routine::SiluMul));
-    silu(&mut a);
-    a.bind(label(Routine::Mul));
-    math::multiplies(&mut a, ENV, &[(c0, D, A, B), (c1, D2, A2, B2)]);
-    a.emit(ret());
     // Partners take neither: none of their kernels calls them.
     a.bind(normalize_rows);
-    if partner.is_none() {
+    if !partner {
         normalize(&mut a);
-        a.emit(ret());
-    }
-    a.bind(rope_rows);
-    if partner.is_none() {
-        rope_heads(&mut a);
     }
     a.emit(ret());
+    if let Some(rope_rows) = a.rope {
+        a.bind(rope_rows);
+        rope_heads(&mut a);
+        a.emit(ret());
+    }
 
     if let Some(routines) = a.marks {
         marks(&mut a, routines);
@@ -757,8 +764,8 @@ fn each_own_chunk(a: &mut Coder, chunks: Reg, p: Reg, body: impl FnOnce(&mut Cod
         let other = a.label();
         a.emit(lt(first, chunks, count));
         let skip = match a.partner {
-            None => jz(first, other),
-            Some(_) => jnz(first, other),
+            false => jz(first, other),
+            true => jnz(first, other),
         };
         a.emit(skip);
         body(a);
@@ -1188,6 +1195,10 @@ fn matrix(a: &mut Coder) {
         a.emit(add(rows_a, rows_a, scalar));
     });
     // Heads of 64 rows of the output by the table at the rows of `A`.
+    let Some(rope) = a.rope else {
+        a.emit(release(lock(lock::Y_FULL), ONE));
+        return;
+    };
     let plain = a.label();
     let flags = R(12);
     param(a, flags, matrix::FLAGS);
@@ -1203,7 +1214,6 @@ fn matrix(a: &mut Coder) {
     a.emit(lda(P(1), COMMAND_POINTER, 60));
     a.emit(mov(P(5), P(1)));
     a.emit(lda(table, COMMAND_POINTER, 4 * matrix::A));
-    let rope = a.rope;
     a.emit(call_label(rope));
     a.bind(plain);
     a.emit(release(lock(lock::Y_FULL), ONE));
@@ -1754,10 +1764,6 @@ fn gemm_rows(a: &mut Coder) {
     param(a, residual, 10);
     param(a, int8, 9);
     param(a, routine, 8);
-    if let Some(delta) = a.partner {
-        a.emit(movxm(scalar, delta));
-        a.emit(add(routine, routine, scalar));
-    }
     // `B` is a block in, the last of the unit. The products of a block take
     // 256 bytes for each 4 tokens.
     param(a, a_step, 2);
@@ -2120,7 +2126,7 @@ fn rope(a: &mut Coder) {
     param(a, heads, 1);
     param(a, vectors, 2);
     a.emit(movxm(table, local(memory::X)));
-    let rope = a.rope;
+    let rope = a.rope.expect("Ropes");
     a.emit(call_label(rope));
     a.emit(release(lock(lock::Y_FULL), ONE));
 }
@@ -3190,7 +3196,7 @@ mod tests {
                     bf16_activations,
                     ..Default::default()
                 };
-                super::program(&desc, arch);
+                super::program(&desc, arch, u32::MAX);
             }
         }
     }

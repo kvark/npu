@@ -317,6 +317,12 @@ in the logits on the CPU, and 0.8 in attention and GELU. The code of the
 cores' programs is full: 96 bytes are left in the largest, with timing
 and `bf16` activations.
 
+Done: each session's programs take only the kernels its commands name,
+after the routines, which commands find where they are whatever kernels
+follow. With timing and `bf16` activations, the cores' program has 960
+bytes left for SmolLM2 and 1216 for Whisper, not 96, and SmolLM2's
+partners drop the attention over all rows.
+
 On this NPU the decoder of a token is bound by its operations, not its
 42 MB of weights (1.3 ms): about 100 a token, with the biases on their
 own. Even in one segment, with biases in their GEMMs and logits on the

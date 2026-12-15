@@ -204,6 +204,20 @@ pub(super) fn load((offset, bytes): Range) -> Operation {
     }
 }
 
+/// The kernels that `operations` take, see [`core::program`].
+pub(super) fn kernels<'a>(operations: impl IntoIterator<Item = &'a Operation>) -> u32 {
+    let mut kernels = 0;
+    for task in operations.into_iter().flat_map(|o| &o.tasks) {
+        let id = task.command[0];
+        kernels |= 1 << id;
+        let flags = || task.command[core::matrix::FLAGS as usize];
+        if id == command::MATRIX && flags() & core::matrix::ROPE != 0 {
+            kernels |= 1 << command::ROPE;
+        }
+    }
+    kernels
+}
+
 /// The cores' counts of time, to `offset` in the pool, see
 /// [`core::timing`].
 pub(super) fn times(offset: usize) -> Operation {
