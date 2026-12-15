@@ -790,6 +790,11 @@ impl Backend {
             .unwrap();
         let end = counts.map_or(receipt + 64, |(offset, size)| offset + size);
         let pool = buffer("pool", end, Memory::Shared);
+        // Zeroed pages from the OS sit dirty in CPU caches until written back;
+        // evicting them later would overwrite NPU-only values in DDR.
+        context
+            .sync_buffer(pool.into(), pool.size(), SyncDirection::ToDevice)
+            .unwrap();
         let weights = buffer("weights", weights_size, Memory::Shared);
         let host = Host {
             buffers: [pool, weights],
