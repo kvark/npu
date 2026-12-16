@@ -356,14 +356,14 @@ pub(crate) struct Backend {
     weights: Bo,
     /// The SHAVE runtime and its kernels.
     shave: Bo,
-    /// By parameter, and whether transposed.
-    matrices: HashMap<(NodeId, bool), plan::Matrix>,
-    /// Addresses of parameters as `f32` vectors.
-    vectors: HashMap<NodeId, u64>,
+    /// By parameter name and whether transposed, with the owning entry index.
+    matrices: HashMap<(String, bool), (usize, plan::Matrix)>,
+    /// Addresses of parameters as `f32` vectors by name, with owning entry index.
+    vectors: HashMap<String, (usize, u64)>,
     mirrors: Vec<Mirrored>,
     /// Whether other devices may write to the pool.
     exported: std::cell::Cell<bool>,
-    refusals: Vec<Option<String>>,
+    refusals: Vec<Vec<Option<String>>>,
     segments: Vec<Segment>,
     /// The segment running.
     running: Option<usize>,
@@ -374,75 +374,87 @@ pub(crate) struct Backend {
 /// What [`Backend::prepare`] opens and plans that [`Backend::new`] builds from.
 pub(crate) struct Prepared {
     npu: Npu,
-    plan: Vec<Step>,
-    runs: Vec<Vec<NodeId>>,
-    refusals: Vec<Option<String>>,
+    plans: Vec<Vec<Step>>,
+    /// `(entry, nodes)` for each NPU segment across all graphs.
+    runs: Vec<(usize, Vec<NodeId>)>,
+    refusals: Vec<Vec<Option<String>>>,
 }
 
 impl Backend {
-    /// Plans the graph and finds parameters only the NPU reads, from copies
+    /// Plans `graphs` and finds parameters only the NPU reads, from copies
     /// of their own.
     pub(crate) fn prepare(
-        graph: &Graph,
+        graphs: &[Graph],
         _desc: &crate::SessionDesc,
-    ) -> (Vec<NodeId>, Option<Prepared>) {
+    ) -> (Vec<Vec<NodeId>>, Option<Prepared>) {
         let npu = match Npu::open() {
             Ok(npu) => npu,
             Err(e) => {
                 log::info!("No Intel NPU: {e}");
-                return (Vec::new(), None);
+                return (vec![Vec::new(); graphs.len()], None);
             }
         };
-        let refusals = refusals(graph);
-        let mut plan = Vec::new();
-        let mut runs: Vec<Vec<NodeId>> = Vec::new();
-        let mut readers: HashMap<NodeId, bool> = HashMap::new();
-        for id in 0..graph.nodes().len() as NodeId {
-            let node = graph.node(id);
-            let on_npu = node.op.computes() && refusals[id as usize].is_none();
-            for (i, &input) in node.inputs.iter().enumerate() {
-                if matches!(graph.node(input).op, Op::Parameter { .. }) {
-                    let only = readers.entry(input).or_insert(true);
-                    *only &= on_npu && plan::copied(graph, id, i).is_some();
+        let mut plans = Vec::with_capacity(graphs.len());
+        let mut runs: Vec<(usize, Vec<NodeId>)> = Vec::new();
+        let mut all_refusals = Vec::with_capacity(graphs.len());
+        let mut all_unstored = Vec::with_capacity(graphs.len());
+        for (entry, graph) in graphs.iter().enumerate() {
+            let refusals = refusals(graph);
+            let mut plan = Vec::new();
+            let mut readers: HashMap<NodeId, bool> = HashMap::new();
+            for id in 0..graph.nodes().len() as NodeId {
+                let node = graph.node(id);
+                let on_npu = node.op.computes() && refusals[id as usize].is_none();
+                for (i, &input) in node.inputs.iter().enumerate() {
+                    if matches!(graph.node(input).op, Op::Parameter { .. }) {
+                        let only = readers.entry(input).or_insert(true);
+                        *only &= on_npu && plan::copied(graph, id, i).is_some();
+                    }
+                }
+                if on_npu {
+                    if !matches!(plan.last(), Some(Step::Npu(_))) {
+                        plan.push(Step::Npu(runs.len()));
+                        runs.push((entry, Vec::new()));
+                    }
+                    runs.last_mut().unwrap().1.push(id);
+                } else if node.op.computes() {
+                    plan.push(Step::Cpu(id));
                 }
             }
-            if on_npu {
-                if !matches!(plan.last(), Some(Step::Npu(_))) {
-                    plan.push(Step::Npu(runs.len()));
-                    runs.push(Vec::new());
-                }
-                runs.last_mut().unwrap().push(id);
-            } else if node.op.computes() {
-                plan.push(Step::Cpu(id));
-            }
+            let outputs = graph.outputs();
+            let mut unstored: Vec<NodeId> = (readers.into_iter())
+                .filter(|&(id, only)| only && !outputs.contains(&id))
+                .map(|(id, _)| id)
+                .collect();
+            unstored.sort();
+            all_unstored.push(unstored);
+            plans.push(plan);
+            all_refusals.push(refusals);
         }
-        let outputs = graph.outputs();
-        let mut unstored: Vec<NodeId> = (readers.into_iter())
-            .filter(|&(id, only)| only && !outputs.contains(&id))
-            .map(|(id, _)| id)
-            .collect();
-        unstored.sort();
+        if runs.is_empty() {
+            return (vec![Vec::new(); graphs.len()], None);
+        }
         (
-            unstored,
+            all_unstored,
             Some(Prepared {
                 npu,
-                plan,
+                plans,
                 runs,
-                refusals,
+                refusals: all_refusals,
             }),
         )
     }
 
     pub(crate) fn new(
-        graph: &Graph,
+        graphs: &[Graph],
         prepared: Option<Prepared>,
-        offsets: &[usize],
+        all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Step>)> {
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
         let Prepared {
             npu,
-            plan,
+            plans,
             runs,
             refusals,
         } = prepared?;
@@ -454,59 +466,78 @@ impl Backend {
             }
         };
 
-        // Places, from the start of their buffer until that is there.
+        // Places, from the start of their buffer until that is there, shared
+        // across entries by parameter name / state pool offset.
         let mut weights_size = 0;
         let mut take = |size: usize| {
             let place = weights_size as u64;
             weights_size += size.next_multiple_of(64);
             place
         };
-        let mut matrices = HashMap::new();
-        let mut vectors = HashMap::new();
-        let mut mirrors = HashMap::new();
-        for &id in runs.iter().flatten() {
-            let node = graph.node(id);
-            for (i, &input) in node.inputs.iter().enumerate() {
-                let ty = &graph.node(input).ty;
-                match plan::copied(graph, id, i) {
-                    Some(plan::Copied::Matrix { transposed }) => {
-                        matrices.entry((input, transposed)).or_insert_with(|| {
-                            let (n, k) = match transposed {
-                                true => (ty.shape[0], ty.shape[1]),
-                                false => (ty.shape[1], ty.shape[0]),
-                            };
-                            let matrix = plan::Matrix::new(0, n as u32, k as u32);
-                            plan::Matrix::new(take(matrix.size()), n as u32, k as u32)
+        let mut matrices: HashMap<(String, bool), (usize, plan::Matrix)> = HashMap::new();
+        let mut vectors: HashMap<String, (usize, u64)> = HashMap::new();
+        let mut mirrors: HashMap<(usize, bool), (usize, plan::Mirror)> = HashMap::new();
+        let param_name = |graph: &Graph, id: NodeId| match graph.node(id).op {
+            Op::Parameter { ref name } => name.clone(),
+            _ => unreachable!(),
+        };
+        for &(entry, ref run) in &runs {
+            let graph = &graphs[entry];
+            let offsets = &all_offsets[entry];
+            for &id in run {
+                let node = graph.node(id);
+                for (i, &input) in node.inputs.iter().enumerate() {
+                    let ty = &graph.node(input).ty;
+                    match plan::copied(graph, id, i) {
+                        Some(plan::Copied::Matrix { transposed }) => {
+                            let name = param_name(graph, input);
+                            matrices.entry((name, transposed)).or_insert_with(|| {
+                                let (n, k) = match transposed {
+                                    true => (ty.shape[0], ty.shape[1]),
+                                    false => (ty.shape[1], ty.shape[0]),
+                                };
+                                let matrix = plan::Matrix::new(0, n as u32, k as u32);
+                                (
+                                    entry,
+                                    plan::Matrix::new(take(matrix.size()), n as u32, k as u32),
+                                )
+                            });
+                        }
+                        Some(plan::Copied::Vector) => {
+                            let name = param_name(graph, input);
+                            vectors
+                                .entry(name)
+                                .or_insert_with(|| (entry, take(4 * ty.num_elements())));
+                        }
+                        None => {}
+                    }
+                }
+                if let Op::Attention { .. } = node.op {
+                    for (i, values) in [(1, false), (2, true)] {
+                        let state = graph.storage(node.inputs[i]);
+                        let offset = offsets[state as usize];
+                        let ty = &graph.node(state).ty;
+                        mirrors.entry((offset, values)).or_insert_with(|| {
+                            let mut mirror = plan::Mirror::new(&ty.shape, values);
+                            mirror.address = take(mirror.size());
+                            (ty.size(), mirror)
                         });
                     }
-                    Some(plan::Copied::Vector) => {
-                        (vectors.entry(input)).or_insert_with(|| take(4 * ty.num_elements()));
-                    }
-                    None => {}
-                }
-            }
-            if let Op::Attention { .. } = node.op {
-                for (i, values) in [(1, false), (2, true)] {
-                    let state = graph.storage(node.inputs[i]);
-                    let shape = &graph.node(state).ty.shape;
-                    mirrors.entry((state, values)).or_insert_with(|| {
-                        let mut mirror = plan::Mirror::new(shape, values);
-                        mirror.address = take(mirror.size());
-                        mirror
-                    });
                 }
             }
         }
         let pool = buffer(pool_size)?;
         let weights = buffer(weights_size)?;
-        (matrices.values_mut()).for_each(|matrix| matrix.offset(weights.address));
-        (vectors.values_mut()).for_each(|address| *address += weights.address);
-        for mirror in mirrors.values_mut() {
+        (matrices.values_mut()).for_each(|(_, matrix)| matrix.offset(weights.address));
+        (vectors.values_mut()).for_each(|(_, address)| *address += weights.address);
+        for (_, mirror) in mirrors.values_mut() {
             mirror.write_table(&mut weights.bytes()[mirror.address as usize..]);
             mirror.address += weights.address;
         }
-        let kernels = runs.iter().flatten();
-        let kernels = plan::Kernels::new(kernels.filter_map(|&id| plan::kernel(graph, id)));
+        let kernels = plan::Kernels::new(runs.iter().flat_map(|&(entry, ref run)| {
+            let graph = &graphs[entry];
+            run.iter().filter_map(move |&id| plan::kernel(graph, id))
+        }));
         let shave = match npu.shave_buffer(kernels.code.len()) {
             Ok(bo) => bo,
             Err(e) => {
@@ -516,15 +547,64 @@ impl Backend {
         };
         shave.bytes()[..kernels.code.len()].copy_from_slice(&kernels.code);
 
-        // Storage that each node reads or gives.
-        let mut readers = vec![Vec::new(); graph.nodes().len()];
-        for id in (0..graph.nodes().len() as NodeId).filter(|&id| graph.node(id).op.computes()) {
-            for &input in &graph.node(id).inputs {
-                readers[graph.storage(input) as usize].push(id);
-            }
-        }
+        // Per-entry readers and local lookup views into the shared buffers.
+        let all_readers: Vec<Vec<Vec<NodeId>>> = graphs
+            .iter()
+            .map(|graph| {
+                let mut readers = vec![Vec::new(); graph.nodes().len()];
+                for id in
+                    (0..graph.nodes().len() as NodeId).filter(|&id| graph.node(id).op.computes())
+                {
+                    for &input in &graph.node(id).inputs {
+                        readers[graph.storage(input) as usize].push(id);
+                    }
+                }
+                readers
+            })
+            .collect();
+        let entry_places: Vec<_> = graphs
+            .iter()
+            .zip(all_offsets)
+            .map(|(graph, offsets)| {
+                let mut entry_matrices = HashMap::new();
+                let mut entry_vectors = HashMap::new();
+                let mut entry_mirrors = HashMap::new();
+                for (id, node) in graph.nodes().iter().enumerate() {
+                    let id = id as NodeId;
+                    match node.op {
+                        Op::Parameter { ref name } => {
+                            for transposed in [false, true] {
+                                if let Some(&(_, matrix)) =
+                                    matrices.get(&(name.clone(), transposed))
+                                {
+                                    entry_matrices.insert((id, transposed), matrix);
+                                }
+                            }
+                            if let Some(&(_, address)) = vectors.get(name) {
+                                entry_vectors.insert(id, address);
+                            }
+                        }
+                        Op::State { .. } => {
+                            let offset = offsets[id as usize];
+                            for values in [false, true] {
+                                if let Some(&(_, mirror)) = mirrors.get(&(offset, values)) {
+                                    entry_mirrors.insert((id, values), mirror);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (entry_matrices, entry_vectors, entry_mirrors)
+            })
+            .collect();
+
         let mut segments = Vec::new();
-        for run in &runs {
+        for &(entry, ref run) in &runs {
+            let graph = &graphs[entry];
+            let offsets = &all_offsets[entry];
+            let (ref entry_matrices, ref entry_vectors, ref entry_mirrors) = entry_places[entry];
+            let readers = &all_readers[entry];
             let parameters = plan::Parameters::new(graph, run, &kernels);
             if !parameters.fit() {
                 log::warn!("Too many positions for the NPU");
@@ -536,9 +616,9 @@ impl Backend {
                 graph,
                 pool: pool.address,
                 offsets,
-                matrices: &matrices,
-                vectors: &vectors,
-                mirrors: &mirrors,
+                matrices: entry_matrices,
+                vectors: entry_vectors,
+                mirrors: entry_mirrors,
                 kernels: &kernels,
                 runtime: shave.address,
                 parameters: &parameters,
@@ -582,12 +662,14 @@ impl Backend {
             weights_size >> 20
         );
         let timing = desc.timing.then(|| vec![0; segments.len()]);
-        let mirrored = |(&(state, _), &mirror): (&(NodeId, bool), &plan::Mirror)| Mirrored {
-            offset: offsets[state as usize],
-            size: graph.node(state).ty.size(),
-            mirror,
-        };
-        let mirrors = mirrors.iter().map(mirrored).collect();
+        let mirrors = mirrors
+            .into_iter()
+            .map(|((offset, _), (size, mirror))| Mirrored {
+                offset,
+                size,
+                mirror,
+            })
+            .collect();
         Some((
             Self {
                 npu,
@@ -603,7 +685,7 @@ impl Backend {
                 running: None,
                 timing,
             },
-            plan,
+            plans,
         ))
     }
 
@@ -637,19 +719,26 @@ impl Backend {
     pub(crate) fn invalidate(&self, _offset: usize, _size: usize) {}
 
     /// Why the NPU does not take a node.
-    pub(crate) fn refusal(&self, _graph: &Graph, id: NodeId) -> String {
-        self.refusals[id as usize].clone().unwrap_or_default()
+    pub(crate) fn refusal(&self, entry: usize, _graph: &Graph, id: NodeId) -> String {
+        self.refusals[entry][id as usize]
+            .clone()
+            .unwrap_or_default()
     }
 
     /// Writes the NPU's copies of a parameter: as a matrix, rows of output
     /// channels in `bf16`, with their weights tables, or as an `f32` vector.
-    pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
+    pub(crate) fn set_parameter(&self, entry: usize, graph: &Graph, id: NodeId, data: &[u8]) {
+        let Op::Parameter { ref name } = graph.node(id).op else {
+            return;
+        };
         let ty = &graph.node(id).ty;
         let pair = |i: usize| u16::from_le_bytes([data[2 * i], data[2 * i + 1]]);
         let float = |i: usize| f32::from_le_bytes(data[4 * i..][..4].try_into().unwrap());
         let copy =
             |address: u64| &mut self.weights.bytes()[(address - self.weights.address) as usize..];
-        if let Some(&address) = self.vectors.get(&id) {
+        if let Some(&(owner, address)) = self.vectors.get(name)
+            && owner == entry
+        {
             let words = copy(address).as_chunks_mut::<4>().0;
             for (i, word) in words[..ty.num_elements()].iter_mut().enumerate() {
                 let value = match ty.dtype {
@@ -662,9 +751,12 @@ impl Backend {
             }
         }
         for transposed in [false, true] {
-            let Some(matrix) = self.matrices.get(&(id, transposed)) else {
+            let Some(&(owner, matrix)) = self.matrices.get(&(name.clone(), transposed)) else {
                 continue;
             };
+            if owner != entry {
+                continue;
+            }
             let n = ty.shape[usize::from(!transposed)];
             let mut scales = vec![1f32; n];
             let value: Box<dyn Fn(usize) -> Bf16> = match ty.dtype {
@@ -694,7 +786,13 @@ impl Backend {
     }
 
     /// Starts a segment.
-    pub(crate) fn start_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
+    pub(crate) fn start_segment(
+        &mut self,
+        _entry: usize,
+        index: usize,
+        graph: &Graph,
+        offsets: &[usize],
+    ) {
         assert!(self.running.is_none(), "A segment is running");
         if self.exported.get() {
             self.flush(0, self.pool.size);

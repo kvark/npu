@@ -785,3 +785,85 @@ fn bf16_gemm() {
         }
     }
 }
+
+/// Multi-entry session sharing weights and KV cache states across a batched
+/// prefill entry and a single-token decode entry, exercising both CPU→NPU and
+/// NPU→CPU state handoffs and temporary-buffer cache coherency.
+#[test]
+fn multi_entry_prefill_and_decode() {
+    let build = |tokens: usize| {
+        let mut g = Graph::new();
+        let matrix = |g: &mut Graph, name: &str, rows| {
+            g.parameter(name, TensorType::new(&[rows, 576], DType::BF16))
+        };
+        let x = g.input("x", TensorType::f32(&[tokens, 576]));
+        let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+        let n = g.parameter("n", TensorType::new(&[576], DType::BF16));
+        let h = g.rms_norm(x, n, 1e-5);
+        let [q, k, v] = [("q", 576), ("k", 192), ("v", 192)].map(|(name, rows)| {
+            let w = matrix(&mut g, name, rows);
+            g.matmul_bt(h, w)
+        });
+        let q = g.reshape(q, &[tokens, 9, 64]);
+        let k = g.reshape(k, &[tokens, 3, 64]);
+        let v = g.reshape(v, &[tokens, 3, 64]);
+        let q = g.rope(q, pos, 1e5);
+        let k = g.rope(k, pos, 1e5);
+        let k_cache = g.state("k_cache", TensorType::f32(&[64, 3, 64]));
+        let v_cache = g.state("v_cache", TensorType::f32(&[64, 3, 64]));
+        let k = g.write(k_cache, k, pos);
+        let v = g.write(v_cache, v, pos);
+        let a = g.attention(q, k, v, pos);
+        let a = g.reshape(a, &[tokens, 576]);
+        let wo = matrix(&mut g, "o", 576);
+        let o = g.matmul_bt(a, wo);
+        let y = g.add(x, o);
+        g.set_outputs(&[y]);
+        g
+    };
+
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let g0 = build(5);
+    let g1 = build(1);
+    let mut npu = Session::with_graphs(vec![g0.clone(), g1.clone()], &SessionDesc::default());
+    if !npu.has_npu() {
+        return;
+    }
+    assert_eq!(npu.cpu_nodes_of(1), 0, "decode entry should run on NPU");
+    let cpu_desc = SessionDesc {
+        npu: false,
+        ..SessionDesc::default()
+    };
+    let mut cpu = Session::with_graphs(vec![g0, g1], &cpu_desc);
+    for (seed, node) in cpu.graph_of(0).nodes().to_vec().iter().enumerate() {
+        if let npu::Op::Parameter { ref name } = node.op {
+            let v: Vec<Bf16> = noise(node.ty.num_elements(), seed as u32 + 1)
+                .into_iter()
+                .map(Bf16::from_f32)
+                .collect();
+            npu.set(name, &v);
+            cpu.set(name, &v);
+        }
+    }
+
+    // Turn 1 prefill (entry 0, 5 tokens at pos 0) -> decode (entry 1, pos 5 & 6)
+    // -> Turn 2 prefill (entry 0, 5 tokens at pos 7) -> decode (entry 1, pos 12).
+    let steps: &[(usize, usize, u32)] = &[(0, 5, 0), (1, 1, 5), (1, 1, 6), (0, 5, 7), (1, 1, 12)];
+    for (step, &(entry, tokens, pos)) in steps.iter().enumerate() {
+        let x = noise(tokens * 576, 100 + step as u32);
+        for s in [&mut npu, &mut cpu] {
+            let mut e = s.entry(entry);
+            e.set("x", &x);
+            e.set("pos", &[pos]);
+            e.run();
+        }
+        let (_, worst) = common::worst(
+            npu.output_of::<f32>(entry, 0),
+            cpu.output_of::<f32>(entry, 0),
+        );
+        assert!(
+            worst <= 2e-1,
+            "step {step} (entry {entry}, pos {pos}) off by {worst}"
+        );
+    }
+}

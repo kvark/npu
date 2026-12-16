@@ -795,10 +795,12 @@ pub(super) fn source(graph: &Graph, mut id: NodeId) -> NodeId {
 }
 
 impl Lowerer {
-    /// Plans the NPU's part in a graph whose values take `pool_size` bytes.
+    /// Plans the NPU's part in a graph whose values take `pool_size` bytes,
+    /// placing its weights from `weights_offset`.
     pub fn new(
         graph: &Graph,
         pool_size: usize,
+        weights_offset: usize,
         routines: &[u32],
         arch: Arch,
         host: HashSet<NodeId>,
@@ -822,7 +824,7 @@ impl Lowerer {
             together: HashMap::new(),
             tables: Vec::new(),
             placements: HashMap::new(),
-            weights_size: 0,
+            weights_size: weights_offset,
             pool_size,
             halves: HashMap::new(),
             host,
@@ -2042,7 +2044,7 @@ mod tests {
 
         // Each value apart, so that offsets tell them.
         let offsets: Vec<_> = (0..g.nodes().len()).map(|i| i << 20).collect();
-        let lowerer = Lowerer::new(&g, 1 << 30, &[0; 5], Arch::Aie2, HashSet::new());
+        let lowerer = Lowerer::new(&g, 1 << 30, 0, &[0; 5], Arch::Aie2, HashSet::new());
         let mut kinds = String::new();
         let mut dynamic = Vec::new();
         for id in 0..g.nodes().len() as NodeId {
@@ -2111,7 +2113,7 @@ mod tests {
         let roped_k = g2.node(k).inputs[1];
         let outputs: Vec<NodeId> = g2.outputs().iter().copied().chain([roped_k]).collect();
         g2.set_outputs(&outputs);
-        let lowerer2 = Lowerer::new(&g2, 1 << 30, &[0; 5], Arch::Aie2, HashSet::new());
+        let lowerer2 = Lowerer::new(&g2, 1 << 30, 0, &[0; 5], Arch::Aie2, HashSet::new());
         assert!(lowerer2.writes.is_empty());
     }
 }

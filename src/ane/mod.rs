@@ -45,9 +45,9 @@ const MAX_WEIGHTS: usize = 128 << 20;
 /// Values are aligned to cache lines, as in the session's own pool.
 const ALIGNMENT: usize = 64;
 
-/// A copy of a state for the Neural Engine to read.
+/// A copy of a state for the Neural Engine to read, keyed by its shared pool
+/// `offset` across all entry points.
 struct State {
-    id: NodeId,
     /// Where the state is in the pool, its element type, and element count.
     offset: usize,
     dtype: DType,
@@ -70,16 +70,16 @@ struct Compiled {
 pub(crate) struct Backend {
     /// Owned, written through pointers the session holds.
     pool: *mut [Line],
-    segments: Vec<Segment>,
+    segments: Vec<Vec<Segment>>,
     states: Vec<State>,
-    /// Parameters that programs hold as constants.
-    constants: HashSet<NodeId>,
+    /// Parameter names that programs hold as constants.
+    constants: HashSet<String>,
     /// Of the constants, those only programs read, without room in the pool.
-    held: HashSet<NodeId>,
-    /// Copies of held parameters, until programs are compiled with them.
-    weights: HashMap<NodeId, Vec<u8>>,
-    /// Programs of the segments, if compiled with the current parameters.
-    compiled: Vec<Compiled>,
+    held: HashSet<String>,
+    /// Copies of held parameters by name, until every entry is compiled.
+    weights: HashMap<String, Vec<u8>>,
+    /// Programs of each entry's segments, if compiled with the current parameters.
+    compiled: Vec<Vec<Compiled>>,
     /// Where programs are kept.
     programs: PathBuf,
 }
@@ -468,76 +468,108 @@ fn constants(
 
 /// What [`Backend::prepare`] plans that [`Backend::new`] builds from.
 pub(crate) struct Prepared {
-    plan: Vec<Step>,
-    segments: Vec<Segment>,
-    constants: HashSet<NodeId>,
-    held: HashSet<NodeId>,
+    plans: Vec<Vec<Step>>,
+    segments: Vec<Vec<Segment>>,
+    constants: HashSet<String>,
+    held: HashSet<String>,
 }
 
 impl Backend {
     /// Parameters that only programs read, which the backend keeps until
     /// it compiles them, rather than the pool.
     pub(crate) fn prepare(
-        graph: &Graph,
+        graphs: &[Graph],
         _desc: &crate::SessionDesc,
-    ) -> (Vec<NodeId>, Option<Prepared>) {
+    ) -> (Vec<Vec<NodeId>>, Option<Prepared>) {
         if !sys::available() {
             log::info!("No Neural Engine");
-            return (Vec::new(), None);
+            return (vec![Vec::new(); graphs.len()], None);
         }
-        let (plan, segments) = plan(graph);
-        if segments.is_empty() {
-            return (Vec::new(), None);
+        let mut plans = Vec::with_capacity(graphs.len());
+        let mut all_segments = Vec::with_capacity(graphs.len());
+        let mut all_unstored = Vec::with_capacity(graphs.len());
+        let mut all_constants: HashSet<String> = HashSet::new();
+        let mut in_pool: HashSet<String> = HashSet::new();
+        for graph in graphs {
+            let (plan, segments) = plan(graph);
+            let (consts, held) = constants(graph, &plan, &segments);
+            for (id, node) in graph.nodes().iter().enumerate() {
+                if let Op::Parameter { ref name } = node.op {
+                    let id = id as NodeId;
+                    if consts.contains(&id) {
+                        all_constants.insert(name.clone());
+                    }
+                    if !held.contains(&id) {
+                        in_pool.insert(name.clone());
+                    }
+                }
+            }
+            all_unstored.push(held.into_iter().collect());
+            plans.push(plan);
+            all_segments.push(segments);
         }
-        let (constants, held) = constants(graph, &plan, &segments);
-        let unstored = held.iter().copied().collect();
+        if all_segments.iter().all(Vec::is_empty) {
+            return (vec![Vec::new(); graphs.len()], None);
+        }
+        let held = all_constants.difference(&in_pool).cloned().collect();
         (
-            unstored,
+            all_unstored,
             Some(Prepared {
-                plan,
-                segments,
-                constants,
+                plans,
+                segments: all_segments,
+                constants: all_constants,
                 held,
             }),
         )
     }
 
-    /// Plans a graph whose values are at `offsets` in a pool of `pool_size`
-    /// bytes, or `None` if there is no Neural Engine or nothing for it.
+    /// Plans `graphs` whose values are at `all_offsets` in a pool of
+    /// `pool_size` bytes, or `None` if there is no Neural Engine or nothing
+    /// for it.
     pub(crate) fn new(
-        graph: &Graph,
+        graphs: &[Graph],
         prepared: Option<Prepared>,
-        offsets: &[usize],
+        all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Step>)> {
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
         let Prepared {
-            plan,
+            plans,
             segments,
             constants,
             held,
         } = prepared?;
-        let mut states = Vec::new();
-        for segment in &segments {
-            for &write in &segment.writes {
-                let id = graph.node(write).inputs[0];
-                let layout = Layout::of(&graph.node(id).ty.shape);
-                let surface = Surface::new(layout.size());
-                states.push(State {
-                    id,
-                    offset: offsets[id as usize],
-                    dtype: graph.node(id).ty.dtype,
-                    count: graph.node(id).ty.num_elements(),
-                    surface,
-                    layout,
-                });
+        let mut states: Vec<State> = Vec::new();
+        for ((graph, offsets), entry_segments) in graphs.iter().zip(all_offsets).zip(&segments) {
+            for segment in entry_segments {
+                for &write in &segment.writes {
+                    let id = graph.node(write).inputs[0];
+                    let offset = offsets[id as usize];
+                    if states.iter().any(|s| s.offset == offset) {
+                        continue;
+                    }
+                    let layout = Layout::of(&graph.node(id).ty.shape);
+                    let surface = Surface::new(layout.size());
+                    states.push(State {
+                        offset,
+                        dtype: graph.node(id).ty.dtype,
+                        count: graph.node(id).ty.num_elements(),
+                        surface,
+                        layout,
+                    });
+                }
             }
         }
+        let seg_count: usize = segments.iter().map(Vec::len).sum();
+        let cpu_count: usize = plans
+            .iter()
+            .flat_map(|p| p.iter())
+            .filter(|s| matches!(s, Step::Cpu(_)))
+            .count();
         log::info!(
-            "Neural Engine runs {} segments, {} operations stay on the CPU",
-            segments.len(),
-            plan.iter().filter(|s| matches!(s, Step::Cpu(_))).count()
+            "Neural Engine runs {seg_count} segments, {cpu_count} operations stay on the CPU",
         );
+        let compiled = (0..segments.len()).map(|_| Vec::new()).collect();
         let backend = Self {
             pool: Box::into_raw(vec![Line::ZERO; pool_size.div_ceil(ALIGNMENT)].into_boxed_slice()),
             segments,
@@ -545,10 +577,10 @@ impl Backend {
             constants,
             held,
             weights: HashMap::new(),
-            compiled: Vec::new(),
+            compiled,
             programs: desc.programs.clone(),
         };
-        Some((backend, plan))
+        Some((backend, plans))
     }
 
     /// Host memory of all values.
@@ -578,7 +610,7 @@ impl Backend {
     }
 
     /// Why the Neural Engine does not take a node.
-    pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
+    pub(crate) fn refusal(&self, _entry: usize, graph: &Graph, id: NodeId) -> String {
         let why = match graph.node(id).op {
             Op::Cast
             | Op::MatMul { .. }
@@ -597,12 +629,17 @@ impl Backend {
         why.into()
     }
 
-    pub(crate) fn set_parameter(&mut self, _graph: &Graph, id: NodeId, data: &[u8]) {
-        if self.held.contains(&id) {
-            self.weights.insert(id, data.to_vec());
+    pub(crate) fn set_parameter(&mut self, _entry: usize, graph: &Graph, id: NodeId, data: &[u8]) {
+        let Op::Parameter { ref name } = graph.node(id).op else {
+            return;
+        };
+        if self.held.contains(name) {
+            self.weights.insert(name.clone(), data.to_vec());
         }
-        if self.constants.contains(&id) {
-            self.compiled.clear();
+        if self.constants.contains(name) {
+            for entry in &mut self.compiled {
+                entry.clear();
+            }
         }
     }
 
@@ -627,12 +664,12 @@ impl Backend {
         let ty = &graph.node(source).ty;
         let count = ty.num_elements();
         assert!(range.end <= count, "Elements {range:?} of {count}");
-        let data: &[u8] = match self.weights.get(&source) {
+        let Op::Parameter { ref name } = graph.node(source).op else {
+            unreachable!()
+        };
+        let data: &[u8] = match self.weights.get(name) {
             Some(weights) => weights,
-            None if self.held.contains(&source) => {
-                let Op::Parameter { ref name } = graph.node(source).op else {
-                    unreachable!()
-                };
+            None if self.held.contains(name) => {
                 panic!(
                     "'{name}' is not set: once programs hold their parameters, one changed needs all"
                 )
@@ -670,10 +707,10 @@ impl Backend {
         }
     }
 
-    fn compile(&mut self, graph: &Graph, offsets: &[usize]) {
+    fn compile(&mut self, entry: usize, graph: &Graph, offsets: &[usize]) {
         let start = std::time::Instant::now();
-        let mut compiled = Vec::with_capacity(self.segments.len());
-        for (index, segment) in self.segments.iter().enumerate() {
+        let mut compiled = Vec::with_capacity(self.segments[entry].len());
+        for (index, segment) in self.segments[entry].iter().enumerate() {
             let parameter = |id, range| self.parameter(graph, offsets, id, range);
             let source = Lowering {
                 graph,
@@ -705,7 +742,10 @@ impl Backend {
                     .unwrap_or_else(|| panic!("No input {name}"));
                 assert_eq!(layout, &Layout::of(shape), "Layout of {name}");
                 states.push(match *source {
-                    Source::State(id) => self.states.iter().position(|s| s.id == id),
+                    Source::State(id) => {
+                        let offset = offsets[id as usize];
+                        self.states.iter().position(|s| s.offset == offset)
+                    }
                     _ => {
                         let surface = Surface::new(layout.size());
                         inputs.push((source.clone(), surface, layout.clone()));
@@ -746,10 +786,20 @@ impl Backend {
                 outputs,
             });
         }
-        self.compiled = compiled;
-        // The programs hold them now.
-        let freed: usize = self.weights.drain().map(|(_, weights)| weights.len()).sum();
-        self.weights.shrink_to_fit();
+        self.compiled[entry] = compiled;
+        // Free host weight copies once every entry with segments has compiled.
+        let all_compiled = self
+            .compiled
+            .iter()
+            .zip(&self.segments)
+            .all(|(c, s)| c.len() == s.len());
+        let freed: usize = if all_compiled {
+            let bytes = self.weights.drain().map(|(_, weights)| weights.len()).sum();
+            self.weights.shrink_to_fit();
+            bytes
+        } else {
+            0
+        };
         log::info!(
             "Neural Engine programs ready in {:.1?}, holding {} MB of weights the host let go of",
             start.elapsed(),
@@ -758,8 +808,14 @@ impl Backend {
     }
 
     /// Runs a segment of the plan whole: the host waits for it.
-    pub(crate) fn start_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
-        self.run_segment(index, graph, offsets);
+    pub(crate) fn start_segment(
+        &mut self,
+        entry: usize,
+        index: usize,
+        graph: &Graph,
+        offsets: &[usize],
+    ) {
+        self.run_segment(entry, index, graph, offsets);
     }
 
     /// Nothing runs past [`Self::start_segment`].
@@ -770,12 +826,18 @@ impl Backend {
     }
 
     /// Runs a segment of the plan, at the positions the pool holds.
-    pub(crate) fn run_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
-        if self.compiled.is_empty() {
-            self.compile(graph, offsets);
+    pub(crate) fn run_segment(
+        &mut self,
+        entry: usize,
+        index: usize,
+        graph: &Graph,
+        offsets: &[usize],
+    ) {
+        if self.compiled[entry].is_empty() {
+            self.compile(entry, graph, offsets);
         }
         let position = |id| self.position(offsets, id);
-        let compiled = &self.compiled[index];
+        let compiled = &self.compiled[entry][index];
         for (source, surface, layout) in &compiled.inputs {
             match *source {
                 Source::Value(id) => {
@@ -843,7 +905,7 @@ impl Backend {
             };
             download(surface, layout, data, ty.dtype, columns);
         }
-        for &write in &self.segments[index].writes {
+        for &write in &self.segments[entry][index].writes {
             let [state, value, pos] = graph.node(write).inputs[..] else {
                 unreachable!()
             };
@@ -858,11 +920,15 @@ impl Backend {
                 "write past the end of the state"
             );
             let data = self.bytes(offsets, value, value_ty.size()).to_vec();
-            let target = unsafe {
-                std::slice::from_raw_parts_mut(pool.add(offsets[state as usize]), state_ty.size())
-            };
+            let state_offset = offsets[state as usize];
+            let target =
+                unsafe { std::slice::from_raw_parts_mut(pool.add(state_offset), state_ty.size()) };
             target[start * row * elem..][..data.len()].copy_from_slice(&data);
-            let copy = self.states.iter().find(|s| s.id == state).unwrap();
+            let copy = self
+                .states
+                .iter()
+                .find(|s| s.offset == state_offset)
+                .unwrap();
             // Rows of the surface per row of the state.
             let per_row = row / copy.layout.width;
             upload(

@@ -100,16 +100,22 @@ use transport::{Cursor, Host, Planned};
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
 static LAST: Mutex<usize> = Mutex::new(usize::MAX);
 
+/// Per-entry NPU state inside a multi-graph [`Backend`].
+struct EntryBackend {
+    /// Setup ID tracked in [`LAST`], and index into [`Backend::setups`].
+    setup_index: usize,
+    setup_id: usize,
+    lowerer: Lowerer,
+    segments: Vec<Segment>,
+}
+
 pub(crate) struct Backend {
     context: Context,
     arch: Arch,
     hw: HwContext,
-    /// Its number, see [`SESSIONS`].
-    number: usize,
-    /// Instructions of the code, routes, locks and rings that stay: the
-    /// array loses them to the context of another session, and takes them
-    /// again before the next submission.
-    setup: (Buffer, u32),
+    /// Setup transaction buffers (`(buffer, words)`), shared across entries
+    /// whose combined kernels fit in core program memory.
+    setups: Vec<(Buffer, u32)>,
     encoder: CommandEncoder,
     image: Buffer,
     pool: Buffer,
@@ -119,11 +125,12 @@ pub(crate) struct Backend {
     changed: Cell<(usize, usize)>,
     /// Where receipts go in the pool.
     receipt: usize,
-    lowerer: Lowerer,
-    segments: Vec<Segment>,
+    /// Per-graph lowering and segments, or `None` when the CPU runs the whole
+    /// entry while another entry uses the NPU.
+    entries: Vec<Option<EntryBackend>>,
     timing: Option<Timing>,
-    /// The segment running, when it is done, and the array until then.
-    running: Option<(usize, SyncPoint, MutexGuard<'static, usize>)>,
+    /// The `(entry, segment)` running, when it is done, and the array until then.
+    running: Option<(usize, usize, SyncPoint, MutexGuard<'static, usize>)>,
 }
 
 /// Cycles the cores counted, see [`core::timing`].
@@ -463,16 +470,17 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
     })
 }
 
-/// The lowering of a graph whose values take `pool_size` bytes, with the
-/// nodes of `host` on the CPU.
+/// The lowering of a graph whose values take `pool_size` bytes, placing
+/// weights from `weights_offset`, with the nodes of `host` on the CPU.
 fn lowering(
     graph: &Graph,
     pool_size: usize,
+    weights_offset: usize,
     routines: &[u32],
     arch: Arch,
     host: HashSet<NodeId>,
 ) -> Lowerer {
-    let mut lowerer = Lowerer::new(graph, pool_size, routines, arch, host);
+    let mut lowerer = Lowerer::new(graph, pool_size, weights_offset, routines, arch, host);
     lowerer.take_full_attention(graph);
     let offsets = vec![0; graph.nodes().len()];
     let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
@@ -546,7 +554,7 @@ fn place(graph: &Graph, arch: Arch, desc: &crate::SessionDesc) -> Option<HashSet
     }
     // Where values are and what routines take does not change what goes
     // to the NPU.
-    let lowering = |host| lowering(graph, 0, &[0; core::ROUTINES], arch, host);
+    let lowering = |host| lowering(graph, 0, 0, &[0; core::ROUTINES], arch, host);
     let first = lowering(HashSet::new());
     let mut best = estimate(graph, &first, weight);
     let computing = (0..graph.nodes().len() as NodeId).filter(|&id| graph.node(id).op.computes());
@@ -596,49 +604,69 @@ fn place(graph: &Graph, arch: Arch, desc: &crate::SessionDesc) -> Option<HashSet
     Some(host)
 }
 
-/// What [`Backend::prepare`] finds that [`Backend::new`] takes: the nodes
-/// that the CPU keeps, or `None` if it takes them all.
-pub(crate) type Prepared = Option<HashSet<NodeId>>;
+/// What [`Backend::prepare`] finds that [`Backend::new`] takes: for each
+/// graph, the nodes that the CPU keeps, or `None` if it takes them all.
+pub(crate) type Prepared = Vec<Option<HashSet<NodeId>>>;
 
 impl Backend {
-    /// Places the nodes, and finds the parameters the device keeps
-    /// elsewhere, which need no space in the pool: matrices that only the
-    /// NPU reads, from its copies in the weights.
-    pub(crate) fn prepare(graph: &Graph, desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
+    /// Places the nodes of each graph, and finds the parameters the device
+    /// keeps elsewhere, which need no space in the pool: matrices that only
+    /// the NPU reads, from its copies in the weights.
+    pub(crate) fn prepare(
+        graphs: &[Graph],
+        desc: &crate::SessionDesc,
+    ) -> (Vec<Vec<NodeId>>, Prepared) {
+        let empty = || (vec![Vec::new(); graphs.len()], Vec::new());
         // The NPU that a context takes, unopened: if it goes unused after
         // all, so does this.
         let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
-            return (Vec::new(), None);
+            return empty();
         };
-        let Some(host) = place(graph, arch, desc) else {
-            return (Vec::new(), None);
-        };
-        let lowerer = lowering(graph, 0, &[0; core::ROUTINES], arch, host.clone());
-        let offsets = vec![0; graph.nodes().len()];
-        let cpu = |&id: &NodeId| {
-            let lowered = lowerer.lower(graph, &offsets, id, &|_| 0);
-            graph.node(id).op.computes() && matches!(lowered, Lowered::Cpu)
-        };
-        let read: HashSet<NodeId> = (0..graph.nodes().len() as NodeId)
-            .filter(cpu)
-            .flat_map(|id| graph.node(id).inputs.iter().copied())
-            .chain(graph.outputs().iter().copied())
-            .map(|id| graph.storage(id))
+        let hosts: Vec<Option<HashSet<NodeId>>> =
+            graphs.iter().map(|g| place(g, arch, desc)).collect();
+        if hosts.iter().all(Option::is_none) {
+            return empty();
+        }
+        let unstored = graphs
+            .iter()
+            .zip(&hosts)
+            .map(|(graph, host)| {
+                let Some(ref host) = *host else {
+                    return Vec::new();
+                };
+                let lowerer = lowering(graph, 0, 0, &[0; core::ROUTINES], arch, host.clone());
+                let offsets = vec![0; graph.nodes().len()];
+                let cpu = |&id: &NodeId| {
+                    let lowered = lowerer.lower(graph, &offsets, id, &|_| 0);
+                    graph.node(id).op.computes() && matches!(lowered, Lowered::Cpu)
+                };
+                let read: HashSet<NodeId> = (0..graph.nodes().len() as NodeId)
+                    .filter(cpu)
+                    .flat_map(|id| graph.node(id).inputs.iter().copied())
+                    .chain(graph.outputs().iter().copied())
+                    .map(|id| graph.storage(id))
+                    .collect();
+                let placed = lowerer.placements.keys().copied();
+                placed.filter(|id| !read.contains(id)).collect()
+            })
             .collect();
-        let placed = lowerer.placements.keys().copied();
-        (placed.filter(|id| !read.contains(id)).collect(), Some(host))
+        (unstored, hosts)
     }
 
-    /// Sets up the NPU for a graph whose values are at `offsets` in a pool
-    /// of `pool_size` bytes, or `None` if there is no NPU.
+    /// Sets up the NPU for `graphs` whose values are at `all_offsets` in a
+    /// shared pool of `pool_size` bytes, or `None` if there is no NPU.
     pub(crate) fn new(
-        graph: &Graph,
-        host: Prepared,
-        offsets: &[usize],
+        graphs: &[Graph],
+        hosts: Prepared,
+        all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Step>)> {
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
+        if hosts.is_empty() || hosts.iter().all(Option::is_none) {
+            log::info!("The CPU takes it all, by the estimates");
+            return None;
+        }
         let context = match Context::init(ContextDesc::default()) {
             Ok(context) => context,
             Err(e) => {
@@ -661,85 +689,94 @@ impl Backend {
                 .unwrap()
         };
 
-        let Some(host) = host else {
-            log::info!("The CPU takes it all, by the estimates");
-            return None;
-        };
-        // Plan: NPU segments and CPU nodes in turn. Lowering at position 0
-        // tells which nodes depend on it.
         let routines = core::routines(desc, arch);
-        let mut lowerer = lowering(graph, pool_size, &routines, arch, host);
-        // Cores take full attention with their partners if they have room.
         let bit = |id: u32| 1 << id;
         let (load, times) = (bit(core::command::LOAD), bit(core::command::TIMES));
-        let kernels = lowerer.kernels(graph) | load | times;
-        let paired = kernels & bit(core::command::FULL_ATTENTION) != 0;
-        if paired && !core::fits(desc, arch, kernels) {
-            log::info!("Partners take full attention alone, for room");
-            lowerer.unpair();
+
+        // First pass: lower each NPU entry, accumulating pool extensions
+        // (tables/halves) and weights offsets sequentially.
+        struct Staged {
+            lowerer: Lowerer,
+            segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>>,
+            rounded: Vec<Vec<(usize, usize, usize)>>,
         }
-        let mut plan = Vec::new();
-        let mut segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>> = Vec::new();
-        let mut rounded: Vec<Vec<(usize, usize, usize)>> = Vec::new();
-        for id in 0..graph.nodes().len() as NodeId {
-            let dynamic = Cell::new(false);
-            let position = |_| {
-                dynamic.set(true);
-                0
+        let mut next_pool = pool_size;
+        let mut next_weights = 0usize;
+        let mut plans: Vec<Vec<Step>> = Vec::with_capacity(graphs.len());
+        let mut staged: Vec<Option<Staged>> = Vec::with_capacity(graphs.len());
+        for ((graph, offsets), host) in graphs.iter().zip(all_offsets).zip(hosts) {
+            let Some(host) = host else {
+                let plan = (0..graph.nodes().len() as NodeId)
+                    .filter(|&id| graph.node(id).op.computes())
+                    .map(Step::Cpu)
+                    .collect();
+                plans.push(plan);
+                staged.push(None);
+                continue;
             };
-            match lowerer.lower(graph, offsets, id, &position) {
-                Lowered::Npu(ops) => {
-                    if !matches!(plan.last(), Some(Step::Npu(_))) {
-                        plan.push(Step::Npu(segments.len()));
-                        segments.push(Vec::new());
-                        rounded.push(Vec::new());
-                    }
-                    segments.last_mut().unwrap().push((id, dynamic.get(), ops));
-                    if let Some((x, half)) = lowerer.rounded(graph, id) {
-                        let values = graph.node(x).ty.num_elements();
-                        let copy = (offsets[x as usize], half, values);
-                        let rounded = rounded.last_mut().unwrap();
-                        if !rounded.contains(&copy) {
-                            rounded.push(copy);
+            let mut lowerer = lowering(graph, next_pool, next_weights, &routines, arch, host);
+            let kernels = lowerer.kernels(graph) | load | times;
+            let paired = kernels & bit(core::command::FULL_ATTENTION) != 0;
+            if paired && !core::fits(desc, arch, kernels) {
+                log::info!("Partners take full attention alone, for room");
+                lowerer.unpair();
+            }
+            next_pool = lowerer.pool_size;
+            next_weights = lowerer.weights_size;
+            let mut plan = Vec::new();
+            let mut segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>> = Vec::new();
+            let mut rounded: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+            for id in 0..graph.nodes().len() as NodeId {
+                let dynamic = Cell::new(false);
+                let position = |_| {
+                    dynamic.set(true);
+                    0
+                };
+                match lowerer.lower(graph, offsets, id, &position) {
+                    Lowered::Npu(ops) => {
+                        if !matches!(plan.last(), Some(Step::Npu(_))) {
+                            plan.push(Step::Npu(segments.len()));
+                            segments.push(Vec::new());
+                            rounded.push(Vec::new());
+                        }
+                        segments.last_mut().unwrap().push((id, dynamic.get(), ops));
+                        if let Some((x, half)) = lowerer.rounded(graph, id) {
+                            let values = graph.node(x).ty.num_elements();
+                            let copy = (offsets[x as usize], half, values);
+                            let rounded = rounded.last_mut().unwrap();
+                            if !rounded.contains(&copy) {
+                                rounded.push(copy);
+                            }
                         }
                     }
+                    Lowered::Cpu if graph.node(id).op.computes() => plan.push(Step::Cpu(id)),
+                    Lowered::Cpu | Lowered::Absorbed => {}
                 }
-                Lowered::Cpu if graph.node(id).op.computes() => plan.push(Step::Cpu(id)),
-                Lowered::Cpu | Lowered::Absorbed => {}
             }
+            plans.push(plan);
+            staged.push(Some(Staged {
+                lowerer,
+                segments,
+                rounded,
+            }));
         }
+
         // Vectors are read in whole chunks, past their end, then receipts,
         // then counts of time.
-        let receipt = lowerer.pool_size + core::CHUNK_BYTES;
+        let receipt = next_pool + core::CHUNK_BYTES;
         let timing = desc.timing.then(|| Timing {
             offset: receipt + 64,
             last: vec![0; CORES * core::timing::WORDS],
             cycles: vec![0; CORES * core::timing::WORDS],
         });
         let counts = timing.as_ref().map(|t| (t.offset, t.last.len() * 4));
-        for segment in segments.iter_mut() {
-            let times = counts.map(|(offset, _)| lower::times(offset));
-            segment.extend(times.map(|operation| (0, false, vec![operation])));
+        for entry in staged.iter_mut().flatten() {
+            for segment in entry.segments.iter_mut() {
+                let times = counts.map(|(offset, _)| lower::times(offset));
+                segment.extend(times.map(|operation| (0, false, vec![operation])));
+            }
         }
-        // Values the host writes for a run, and those it reads: inputs, and
-        // what goes in and out of CPU steps. Sessions make other values the
-        // host writes visible as it sets them, and outputs as it reads them.
-        let range = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
-        let cpu_steps = (plan.iter()).filter_map(|step| match *step {
-            Step::Cpu(id) => Some(id),
-            Step::Npu(_) => None,
-        });
-        let inputs = (0..graph.nodes().len() as NodeId)
-            .filter(|&id| matches!(graph.node(id).op, Op::Input { .. }));
-        let host_written: Vec<Range> = inputs.chain(cpu_steps.clone()).map(range).collect();
-        let run_read: Vec<Range> = cpu_steps
-            .flat_map(|id| graph.node(id).inputs.clone())
-            .map(range)
-            .chain(counts)
-            .collect();
-        let outputs = graph.outputs().iter().map(|&id| range(id));
-        let host_read: Vec<Range> = run_read.iter().copied().chain(outputs).collect();
-        // Those of `values` that `ranges` overlap.
+
         let overlapping = |values: &[Range], ranges: &[Range]| {
             let overlap = |a: &Range, b: &Range| a.0 < b.0 + b.1 && b.0 < a.0 + a.1;
             let mut found: Vec<Range> = (values.iter())
@@ -750,21 +787,63 @@ impl Backend {
             found.dedup();
             found
         };
-        let weights_size = lowerer.weights_size;
-        let states: Vec<Range> = (0..graph.nodes().len() as NodeId)
-            .filter(|&id| matches!(graph.node(id).op, Op::State { .. }))
-            .map(range)
-            .collect();
-        let operations: Vec<Vec<&Operation>> = (segments.iter())
-            .map(|nodes| nodes.iter().flat_map(|node| &node.2).collect())
-            .collect();
-        let planned = transport::plan(&operations, &host_read, &states);
-        let loads = (planned.iter().flatten()).flat_map(|p| p.loads.iter().map(|(load, _)| load));
-        let core = core::program(
-            desc,
-            arch,
-            lower::kernels(operations.iter().flatten().copied().chain(loads)),
-        );
+
+        // Plan transport and determine kernel masks per entry.
+        struct PlannedEntry {
+            host_written: Vec<Range>,
+            run_read: Vec<Range>,
+            planned: Vec<Vec<Planned>>,
+            kernels: u32,
+        }
+        let mut planned_entries: Vec<Option<PlannedEntry>> = Vec::with_capacity(graphs.len());
+        for (((graph, offsets), plan), entry) in
+            graphs.iter().zip(all_offsets).zip(&plans).zip(&staged)
+        {
+            let Some(ref entry) = *entry else {
+                planned_entries.push(None);
+                continue;
+            };
+            let range = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
+            let cpu_steps = plan.iter().filter_map(|step| match *step {
+                Step::Cpu(id) => Some(id),
+                Step::Npu(_) => None,
+            });
+            let inputs = (0..graph.nodes().len() as NodeId)
+                .filter(|&id| matches!(graph.node(id).op, Op::Input { .. }));
+            let host_written: Vec<Range> = inputs.chain(cpu_steps.clone()).map(range).collect();
+            let run_read: Vec<Range> = cpu_steps
+                .flat_map(|id| graph.node(id).inputs.clone())
+                .map(range)
+                .chain(counts)
+                .collect();
+            let outputs = graph.outputs().iter().map(|&id| range(id));
+            let host_read: Vec<Range> = run_read.iter().copied().chain(outputs).collect();
+            let states: Vec<Range> = (0..graph.nodes().len() as NodeId)
+                .filter(|&id| matches!(graph.node(id).op, Op::State { .. }))
+                .map(range)
+                .collect();
+            let operations: Vec<Vec<&Operation>> = (entry.segments.iter())
+                .map(|nodes| nodes.iter().flat_map(|node| &node.2).collect())
+                .collect();
+            let planned = transport::plan(&operations, &host_read, &states);
+            let loads =
+                (planned.iter().flatten()).flat_map(|p| p.loads.iter().map(|(load, _)| load));
+            let kernels = lower::kernels(operations.iter().flatten().copied().chain(loads));
+            planned_entries.push(Some(PlannedEntry {
+                host_written,
+                run_read,
+                planned,
+                kernels,
+            }));
+        }
+
+        // Share one core program across all entries when their combined
+        // kernels fit, avoiding reloads when switching between entries.
+        let union_kernels: u32 = planned_entries
+            .iter()
+            .flatten()
+            .fold(0, |acc, e| acc | e.kernels);
+        let shared_program = core::fits(desc, arch, union_kernels);
 
         let mut array = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *array = usize::MAX;
@@ -794,7 +873,7 @@ impl Backend {
         context
             .sync_buffer(pool.into(), pool.size(), SyncDirection::ToDevice)
             .unwrap();
-        let weights = buffer("weights", weights_size, Memory::Shared);
+        let weights = buffer("weights", next_weights, Memory::Shared);
         let host = Host {
             buffers: [pool, weights],
             receipt,
@@ -805,7 +884,27 @@ impl Backend {
             let instructions = context.upload("instructions", Memory::Device, &words);
             (instructions.unwrap(), words.len() as u32)
         };
-        let segments = (segments.iter().zip(rounded).zip(planned))
+        let mut setups = Vec::new();
+        let shared_setup_id = if shared_program {
+            let core = core::program(desc, arch, union_kernels);
+            setups.push(upload(&setup(&core, arch)));
+            Some(SESSIONS.fetch_add(1, Ordering::Relaxed))
+        } else {
+            None
+        };
+
+        let mut entries = Vec::with_capacity(graphs.len());
+        let mut total_segments = 0;
+        for (entry, planned_entry) in staged.into_iter().zip(planned_entries) {
+            let (Some(entry), Some(planned_entry)) = (entry, planned_entry) else {
+                entries.push(None);
+                continue;
+            };
+            let segments: Vec<Segment> = (entry
+                .segments
+                .iter()
+                .zip(entry.rounded)
+                .zip(planned_entry.planned))
             .map(|((nodes, rounded), planned)| {
                 let mut planned = planned.into_iter();
                 let mut p = Program::default();
@@ -842,39 +941,52 @@ impl Backend {
                 Segment {
                     instructions,
                     words,
-                    flushed: overlapping(&host_written, &touched_or_written),
-                    invalidated: overlapping(&run_read, &written),
+                    flushed: overlapping(&planned_entry.host_written, &touched_or_written),
+                    invalidated: overlapping(&planned_entry.run_read, &written),
                     dynamic,
                     rounded,
                     ahead: None,
                 }
             })
             .collect();
+            total_segments += segments.len();
+            let (setup_index, setup_id) = match shared_setup_id {
+                Some(id) => (0, id),
+                None => {
+                    let core = core::program(desc, arch, planned_entry.kernels);
+                    let idx = setups.len();
+                    setups.push(upload(&setup(&core, arch)));
+                    (idx, SESSIONS.fetch_add(1, Ordering::Relaxed))
+                }
+            };
+            entries.push(Some(EntryBackend {
+                setup_index,
+                setup_id,
+                lowerer: entry.lowerer,
+                segments,
+            }));
+        }
 
-        let setup = upload(&setup(&core, arch));
         let backend = Self {
             context,
             arch,
             hw,
-            number: SESSIONS.fetch_add(1, Ordering::Relaxed),
-            setup,
+            setups,
             encoder,
             image,
             pool,
             weights,
             changed: Cell::new((usize::MAX, 0)),
             receipt,
-            lowerer,
-            segments,
+            entries,
             timing,
             running: None,
         };
         log::info!(
-            "NPU runs {} segments, with {} MB of weights",
-            backend.segments.len(),
-            weights_size >> 20
+            "NPU runs {total_segments} segments, with {} MB of weights",
+            next_weights >> 20
         );
-        Some((backend, plan))
+        Some((backend, plans))
     }
 
     /// A DMA-BUF of the pool, for other devices to import.
@@ -904,8 +1016,11 @@ impl Backend {
     }
 
     /// Why the NPU does not take a node.
-    pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
-        self.lowerer.refusal(graph, id)
+    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> String {
+        match self.entries[entry] {
+            Some(ref e) => e.lowerer.refusal(graph, id),
+            None => "faster on the CPU, as estimated".into(),
+        }
     }
 
     /// Updates the NPU's copies of a parameter: blocks of 16 rows, in
@@ -913,8 +1028,11 @@ impl Backend {
     /// and as bytes on AIE2P, see `core2p::products_int8`, with their
     /// scales. Those of GEMMs go a chunk a step, with the scales of `int8`
     /// rows in every step: on AIE2, `int8` ones in `bf16`.
-    pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
-        let Some(placements) = self.lowerer.placements.get(&id) else {
+    pub(crate) fn set_parameter(&self, entry: usize, graph: &Graph, id: NodeId, data: &[u8]) {
+        let Some(ref entry) = self.entries[entry] else {
+            return;
+        };
+        let Some(placements) = entry.lowerer.placements.get(&id) else {
             return;
         };
         let ty = &graph.node(id).ty;
@@ -1034,6 +1152,8 @@ impl Backend {
 
     fn start(
         &mut self,
+        setup_index: usize,
+        setup_id: usize,
         instructions: Buffer,
         words: u32,
     ) -> (SyncPoint, MutexGuard<'static, usize>) {
@@ -1044,12 +1164,12 @@ impl Backend {
             *last = usize::MAX;
             last
         });
-        if *last != self.number {
+        if *last != setup_id {
             *last = usize::MAX;
-            let (setup, setup_words) = self.setup;
+            let (setup, setup_words) = self.setups[setup_index];
             let sync_point = self.transact(setup, setup_words);
             self.wait(&sync_point);
-            *last = self.number;
+            *last = setup_id;
         }
         (self.transact(instructions, words), last)
     }
@@ -1087,11 +1207,13 @@ impl Backend {
     /// gives.
     fn lower_dynamic(
         &self,
+        entry: usize,
         index: usize,
         graph: &Graph,
         offsets: &[usize],
         pos: &dyn Fn(NodeId) -> usize,
     ) -> Ahead {
+        let e = self.entries[entry].as_ref().unwrap();
         let positions = RefCell::new(Vec::new());
         let read = |id: NodeId| {
             let value = pos(id);
@@ -1102,10 +1224,9 @@ impl Backend {
             buffers: [self.pool, self.weights],
             receipt: self.receipt,
         };
-        let words = (self.segments[index].dynamic.iter())
+        let words = (e.segments[index].dynamic.iter())
             .map(|dynamic| {
-                let Lowered::Npu(operations) =
-                    self.lowerer.lower(graph, offsets, dynamic.node, &read)
+                let Lowered::Npu(operations) = e.lowerer.lower(graph, offsets, dynamic.node, &read)
                 else {
                     unreachable!()
                 };
@@ -1124,11 +1245,18 @@ impl Backend {
     /// Starts a segment of the plan, at the positions the pool holds, for
     /// the host to work on what it does not touch until
     /// [`Self::finish_segment`].
-    pub(crate) fn start_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
+    pub(crate) fn start_segment(
+        &mut self,
+        entry: usize,
+        index: usize,
+        graph: &Graph,
+        offsets: &[usize],
+    ) {
         assert!(self.running.is_none(), "A segment is running");
         let pool = self.pool.data();
         let pos = |id: NodeId| unsafe { *(pool.add(offsets[id as usize]) as *const u32) } as usize;
-        for table in &self.lowerer.tables {
+        let e = self.entries[entry].as_ref().unwrap();
+        for table in &e.lowerer.tables {
             let half = table.dim / 2;
             let data = unsafe {
                 std::slice::from_raw_parts_mut(pool.add(table.offset) as *mut f32, table.dim)
@@ -1141,10 +1269,14 @@ impl Backend {
             self.flush(table.offset, table.dim * 4);
         }
         // Lowered as the last run went, if at these positions.
-        let ahead = (self.segments[index].ahead.take())
-            .filter(|a| a.positions.iter().all(|&(id, value)| pos(id) == value));
-        let lowered = ahead.unwrap_or_else(|| self.lower_dynamic(index, graph, offsets, &pos));
-        let segment = &self.segments[index];
+        let ahead = (self.entries[entry].as_mut().unwrap().segments[index]
+            .ahead
+            .take())
+        .filter(|a| a.positions.iter().all(|&(id, value)| pos(id) == value));
+        let lowered =
+            ahead.unwrap_or_else(|| self.lower_dynamic(entry, index, graph, offsets, &pos));
+        let e = self.entries[entry].as_ref().unwrap();
+        let segment = &e.segments[index];
         for (dynamic, new) in segment.dynamic.iter().zip(&lowered.words) {
             let words = &dynamic.words;
             assert_eq!(new.len(), words.len(), "Operations changed shape");
@@ -1179,30 +1311,35 @@ impl Backend {
             }
             sync(&(to.as_ptr() as usize - pool as usize, values * 2));
         }
-        let (instructions, words) = (segment.instructions, segment.words);
-        let (sync_point, array) = self.start(instructions, words);
+        let (setup_index, setup_id, instructions, words, most) = (
+            e.setup_index,
+            e.setup_id,
+            segment.instructions,
+            segment.words,
+            e.lowerer.positions,
+        );
+        let (sync_point, array) = self.start(setup_index, setup_id, instructions, words);
         // The next run is likely at the next positions.
-        let most = self.lowerer.positions;
         if lowered.positions.iter().all(|&(_, value)| value + 1 < most) {
-            let next = self.lower_dynamic(index, graph, offsets, &|id| pos(id) + 1);
-            self.segments[index].ahead = Some(next);
+            let next = self.lower_dynamic(entry, index, graph, offsets, &|id| pos(id) + 1);
+            self.entries[entry].as_mut().unwrap().segments[index].ahead = Some(next);
         }
-        self.running = Some((index, sync_point, array));
+        self.running = Some((entry, index, sync_point, array));
     }
 
     /// Whether no segment is running, or the one running is done.
     pub(crate) fn segment_done(&self) -> bool {
         (self.running.as_ref())
-            .is_none_or(|(_, sync_point, _)| self.context.wait_for(sync_point, 0).unwrap())
+            .is_none_or(|(_, _, sync_point, _)| self.context.wait_for(sync_point, 0).unwrap())
     }
 
     /// Waits for the segment running, and makes what it wrote visible.
     pub(crate) fn finish_segment(&mut self) {
-        let (index, sync_point, array) = self.running.take().expect("No segment running");
+        let (entry, index, sync_point, array) = self.running.take().expect("No segment running");
         self.wait(&sync_point);
         drop(array);
         let pool = self.pool.data();
-        let segment = &self.segments[index];
+        let segment = &self.entries[entry].as_ref().unwrap().segments[index];
         let sync = |&(offset, size): &Range| {
             let piece = self.pool.at(offset as u64);
             (self.context)
@@ -1248,10 +1385,15 @@ impl Drop for Backend {
     fn drop(&mut self) {
         self.context.destroy_command_encoder(&mut self.encoder);
         self.context.destroy_hw_context(self.hw);
-        for segment in self.segments.drain(..) {
-            self.context.destroy_buffer(segment.instructions);
+        for entry in self.entries.drain(..).flatten() {
+            for segment in entry.segments {
+                self.context.destroy_buffer(segment.instructions);
+            }
         }
-        for buffer in [self.pool, self.weights, self.image, self.setup.0] {
+        for (setup, _) in self.setups.drain(..) {
+            self.context.destroy_buffer(setup);
+        }
+        for buffer in [self.pool, self.weights, self.image] {
             self.context.destroy_buffer(buffer);
         }
     }
@@ -1268,7 +1410,7 @@ mod tests {
     /// each segment loads from.
     fn encode(graph: &Graph, arch: Arch, positions: &[usize]) -> (String, Vec<Vec<usize>>) {
         let (offsets, size) = crate::session::layout(graph, &[]);
-        let lowerer = lowering(graph, size, &[0; core::ROUTINES], arch, HashSet::new());
+        let lowerer = lowering(graph, size, 0, &[0; core::ROUTINES], arch, HashSet::new());
         let range = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
         let mut host: Vec<Range> = graph.outputs().iter().copied().map(range).collect();
         let mut plan = String::new();

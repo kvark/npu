@@ -29,34 +29,34 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
 }
 
 impl Backend {
-    pub(crate) fn prepare(graph: &Graph, desc: &SessionDesc) -> (Vec<NodeId>, Prepared) {
+    pub(crate) fn prepare(graphs: &[Graph], desc: &SessionDesc) -> (Vec<Vec<NodeId>>, Prepared) {
         match ivpu::device() {
             Ok(_) => {
-                let (unstored, prepared) = ivpu::Backend::prepare(graph, desc);
+                let (unstored, prepared) = ivpu::Backend::prepare(graphs, desc);
                 (unstored, Prepared::Ivpu(prepared))
             }
             Err(_) => {
-                let (unstored, prepared) = xdna::Backend::prepare(graph, desc);
+                let (unstored, prepared) = xdna::Backend::prepare(graphs, desc);
                 (unstored, Prepared::Xdna(prepared))
             }
         }
     }
 
     pub(crate) fn new(
-        graph: &Graph,
+        graphs: &[Graph],
         prepared: Prepared,
-        offsets: &[usize],
+        offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &SessionDesc,
-    ) -> Option<(Self, Vec<Step>)> {
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
         match prepared {
             Prepared::Ivpu(prepared) => {
-                ivpu::Backend::new(graph, prepared, offsets, pool_size, desc)
-                    .map(|(backend, plan)| (Self::Ivpu(Box::new(backend)), plan))
+                ivpu::Backend::new(graphs, prepared, offsets, pool_size, desc)
+                    .map(|(backend, plans)| (Self::Ivpu(Box::new(backend)), plans))
             }
             Prepared::Xdna(prepared) => {
-                xdna::Backend::new(graph, prepared, offsets, pool_size, desc)
-                    .map(|(backend, plan)| (Self::Xdna(Box::new(backend)), plan))
+                xdna::Backend::new(graphs, prepared, offsets, pool_size, desc)
+                    .map(|(backend, plans)| (Self::Xdna(Box::new(backend)), plans))
             }
         }
     }
@@ -89,24 +89,30 @@ impl Backend {
         }
     }
 
-    pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
+    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> String {
         match *self {
-            Self::Ivpu(ref b) => b.refusal(graph, id),
-            Self::Xdna(ref b) => b.refusal(graph, id),
+            Self::Ivpu(ref b) => b.refusal(entry, graph, id),
+            Self::Xdna(ref b) => b.refusal(entry, graph, id),
         }
     }
 
-    pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
+    pub(crate) fn set_parameter(&self, entry: usize, graph: &Graph, id: NodeId, data: &[u8]) {
         match *self {
-            Self::Ivpu(ref b) => b.set_parameter(graph, id, data),
-            Self::Xdna(ref b) => b.set_parameter(graph, id, data),
+            Self::Ivpu(ref b) => b.set_parameter(entry, graph, id, data),
+            Self::Xdna(ref b) => b.set_parameter(entry, graph, id, data),
         }
     }
 
-    pub(crate) fn start_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
+    pub(crate) fn start_segment(
+        &mut self,
+        entry: usize,
+        index: usize,
+        graph: &Graph,
+        offsets: &[usize],
+    ) {
         match *self {
-            Self::Ivpu(ref mut b) => b.start_segment(index, graph, offsets),
-            Self::Xdna(ref mut b) => b.start_segment(index, graph, offsets),
+            Self::Ivpu(ref mut b) => b.start_segment(entry, index, graph, offsets),
+            Self::Xdna(ref mut b) => b.start_segment(entry, index, graph, offsets),
         }
     }
 
