@@ -150,8 +150,7 @@ fn products() {
     }
 }
 
-/// A block of a transformer's MLP: products on the NPU, in one segment
-/// where they share their input, the rest on the CPU.
+/// A block of a transformer's MLP, in one inference.
 #[test]
 fn mlp() {
     let (t, d, h) = (33, 576, 1536);
@@ -169,7 +168,7 @@ fn mlp() {
     let y = g.matmul_bt(c, down);
     let y = g.add(x, y);
     g.set_outputs(&[y]);
-    compare(g, 4, 1e-2);
+    compare(g, 0, 1e-2);
 }
 
 /// Products of activations the NPU made, in one inference.
@@ -185,11 +184,11 @@ fn chained() {
     compare(g, 0, 2e-2);
 }
 
-/// Sums and products of values between products, on a SHAVE core in `f32`:
-/// of many chunks and of a few values.
+/// Sums and products of values between products: of a few values, of many,
+/// and of more than the memory of the tiles holds.
 #[test]
 fn elementwise() {
-    for [m, k, n] in [[130, 256, 1536], [3, 64, 112]] {
+    for [m, k, n] in [[130, 256, 1536], [3, 64, 112], [2600, 256, 1536]] {
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[m, k]));
         let r = g.input("r", TensorType::f32(&[m, n]));
@@ -202,6 +201,98 @@ fn elementwise() {
         let z = g.matmul_bt(y, v);
         g.set_outputs(&[y, z]);
         compare(g, 0, 2e-2);
+    }
+}
+
+/// Functions of each value, biases, norms and slices of a product's rows, of
+/// widths that fill vectors or do not.
+#[test]
+fn functions() {
+    for [m, n] in [[1, 48], [23, 208], [64, 100], [2600, 1536]] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[m, 64]));
+        let w = g.parameter("w", TensorType::new(&[n, 64], DType::BF16));
+        let bias = g.parameter("bias", TensorType::new(&[n], DType::BF16));
+        let y = g.matmul_bt(x, w);
+        let y = g.add_bias(y, bias);
+        let y = g.affine(y, 0.2, 0.1);
+        let mut outputs = vec![y];
+        for function in [
+            Unary::Neg,
+            Unary::Abs,
+            Unary::Exp,
+            Unary::Tanh,
+            Unary::Sigmoid,
+            Unary::Relu,
+            Unary::Silu,
+            Unary::GeluTanh,
+        ] {
+            outputs.push(g.unary(function, y));
+        }
+        outputs.push(g.slice(y, 0, m / 3, m.div_ceil(2)));
+        outputs.push(g.slice(y, 1, 16, 21));
+        if n % 16 == 0 {
+            let norm = g.parameter("norm", TensorType::f32(&[n]));
+            outputs.push(g.rms_norm(y, norm, 1e-5));
+        }
+        g.set_outputs(&outputs);
+        compare(g, 0, 1e-2);
+    }
+}
+
+/// Graphs at random, of values few and many, narrow and wide: for plans of
+/// all lengths, with units of the NPU idle for parts of them.
+#[test]
+fn random() {
+    for seed in 0..120 {
+        let mut draws = noise(200, 7919 * seed + 1).into_iter();
+        let mut pick = |n: usize| ((draws.next().unwrap() + 1.0) / 2.0 * n as f32) as usize;
+        let mut g = Graph::new();
+        let (mut rows, mut width) = ([1, 6, 65, 300, 1200][pick(5)], 16 * (1 + pick(90)));
+        let mut x = g.input("x", TensorType::f32(&[rows, width]));
+        let mut outputs = Vec::new();
+        for i in 0..5 + pick(10) {
+            let vector = |g: &mut Graph| g.parameter(&format!("v{i}"), TensorType::f32(&[width]));
+            x = match pick(7) {
+                0 => {
+                    let v = vector(&mut g);
+                    g.rms_norm(x, v, 1e-3)
+                }
+                1 => {
+                    let v = vector(&mut g);
+                    g.add_bias(x, v)
+                }
+                2 => {
+                    let y = g.unary(Unary::Sigmoid, x);
+                    g.mul(x, y)
+                }
+                3 if rows % 2 == 0 && width <= 4096 => {
+                    (rows, width) = (rows / 2, width * 2);
+                    g.reshape(x, &[rows, width])
+                }
+                4 => {
+                    let start = pick(rows);
+                    rows = 1 + pick(rows - start);
+                    g.slice(x, 0, start, rows)
+                }
+                _ => {
+                    let n = 16 * (1 + pick(90));
+                    let w = TensorType::new(&[n, width], [DType::BF16, DType::Q8][pick(2)]);
+                    let w = g.parameter(&format!("w{i}"), w);
+                    let y = g.matmul_bt(x, w);
+                    let y = g.affine(y, 1.0 / (width as f32).sqrt(), 0.0);
+                    width = n;
+                    outputs.push(y);
+                    y
+                }
+            };
+        }
+        if !outputs.is_empty() {
+            outputs.push(x);
+            outputs.dedup();
+            g.set_outputs(&outputs);
+            compare(g, 0, 3e-2);
+        }
     }
 }
 
@@ -220,7 +311,112 @@ fn refusals() {
     };
     let refusals = [
         (y, "40 columns, not a multiple of 16 up to 8192".to_string()),
-        (z, "no NPU kernel".to_string()),
+        (z, "not next to a matrix product".to_string()),
     ];
     assert_eq!(session.cpu_operations(), refusals);
+}
+
+/// Layers of a transformer with caches, in one inference: prompts of some
+/// tokens, then more at later positions, against the CPU.
+#[test]
+fn layers() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    const LENGTH: usize = 200;
+    let (d, hidden, heads, kv_heads) = (576, 1536, 9, 3);
+    let width = d / heads;
+    let build = |tokens: usize| {
+        let mut g = Graph::new();
+        let mut x = g.input("x", TensorType::f32(&[tokens, d]));
+        let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+        let mut outputs = Vec::new();
+        for layer in 0..2 {
+            let mut w = |name: &str, shape: &[usize]| {
+                let dtype = [DType::F32, DType::BF16][shape.len() - 1];
+                g.parameter(&format!("{name}{layer}"), TensorType::new(shape, dtype))
+            };
+            let (norm, after) = (w("norm", &[d]), w("after", &[d]));
+            let (q, o) = (w("q", &[d, d]), w("o", &[d, d]));
+            let (k, v) = (
+                w("k", &[kv_heads * width, d]),
+                w("v", &[kv_heads * width, d]),
+            );
+            let (gate, up) = (w("gate", &[hidden, d]), w("up", &[hidden, d]));
+            let down = w("down", &[d, hidden]);
+            let cache = TensorType::f32(&[LENGTH, kv_heads, width]);
+            let [keys, values] = ["keys", "values"].map(|n| format!("{n}{layer}"));
+            let (keys, values) = (g.state(&keys, cache.clone()), g.state(&values, cache));
+            let h = g.rms_norm(x, norm, 1e-5);
+            let [q, k, v] = [(q, heads), (k, kv_heads), (v, kv_heads)].map(|(w, heads)| {
+                let y = g.matmul_bt(h, w);
+                g.reshape(y, &[tokens, heads, width])
+            });
+            let (q, k) = (g.rope(q, pos, 1e4), g.rope(k, pos, 1e4));
+            let (keys, values) = (g.write(keys, k, pos), g.write(values, v, pos));
+            let a = g.attention(q, keys, values, pos);
+            let a = g.reshape(a, &[tokens, d]);
+            let a = g.matmul_bt(a, o);
+            x = g.add(x, a);
+            let h = g.rms_norm(x, after, 1e-5);
+            let (a, b) = (g.matmul_bt(h, gate), g.matmul_bt(h, up));
+            let a = g.unary(Unary::Silu, a);
+            let h = g.mul(a, b);
+            let h = g.matmul_bt(h, down);
+            x = g.add(x, h);
+            outputs.extend([keys, values]);
+        }
+        let last = g.slice(x, 0, tokens - 1, 1);
+        g.set_outputs(&[&[x, last][..], &outputs].concat());
+        g
+    };
+    for (tokens, positions) in [
+        (1, [0, 1, 130, 199]),
+        (23, [0, 23, 100, 177]),
+        (130, [0, 1, 70, 5]),
+    ] {
+        let Some(mut npu) = on_npu(build(tokens)) else {
+            return;
+        };
+        assert_eq!(npu.cpu_operations(), []);
+        let mut cpu = Session::new_cpu(build(tokens));
+        for session in [&mut npu, &mut cpu] {
+            let nodes = session.graph().nodes().to_vec();
+            for (seed, node) in (1..).zip(&nodes) {
+                let values = noise(node.ty.num_elements(), seed);
+                match node.op {
+                    npu::Op::Parameter { ref name } if node.ty.dtype == DType::F32 => {
+                        session.set(name, &values);
+                    }
+                    npu::Op::Parameter { ref name } => {
+                        let scale = 3.0 / (node.ty.shape[1] as f32).sqrt();
+                        let values = values.into_iter().map(|v| Bf16::from_f32(v * scale));
+                        session.set(name, &values.collect::<Vec<_>>());
+                    }
+                    // As if from a prompt.
+                    npu::Op::State { ref name } => session.set(name, &values),
+                    _ => {}
+                }
+            }
+        }
+        for (run, position) in (1..).zip(positions) {
+            for session in [&mut npu, &mut cpu] {
+                session.set("x", &noise(tokens * d, 100 + run));
+                session.set("pos", &[position]);
+                session.run();
+            }
+            for index in 0..cpu.graph().outputs().len() {
+                let (a, b) = (npu.output::<f32>(index), cpu.output::<f32>(index));
+                let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let error = |(a, b): (&f32, &f32)| (a - b).abs() / scale;
+                let worst = a
+                    .iter()
+                    .zip(b)
+                    .map(error)
+                    .fold(0f32, |m, e| if e > m || e.is_nan() { e } else { m });
+                assert!(
+                    worst < 2e-2,
+                    "{tokens} tokens at {position}: output {index} is off by {worst}"
+                );
+            }
+        }
+    }
 }

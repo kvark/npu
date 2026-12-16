@@ -1,18 +1,19 @@
 //! Runs graphs on Intel NPUs of the 40xx family, the NPU 4 of Lunar Lake,
 //! through the `intel_vpu` kernel driver.
 //!
-//! Matrix products by weights run on the NPU, the rest on the host. A run of
-//! consecutive products becomes one [inference](inference), made when the
-//! session is: a [pipeline](pipeline) of the DPUs of the tiles. The DPUs take
-//! `bf16` operands, into `f32` results: activations are rounded to `bf16` as
-//! the NPU reads them, and weights go to `bf16` as they are set, `int8` ones
-//! exactly, with their scales in the weights tables. Sums and products of
-//! values between products, which would break a run, run on the SHAVE cores
-//! in `f32`, by code of the [`shave`] module.
+//! Each run of operations that the NPU takes, such as a transformer whole,
+//! is one inference, [planned](plan) and encoded when the session is made, as
+//! a [schedule] that runs itself. The DPUs of the tiles take matrix products
+//! and attention, of `bf16` operands into `f32` results: activations are
+//! rounded as they read them, and weights as they are set, `int8` ones
+//! exactly, with their scales in the weights tables. The [SHAVE cores](shave)
+//! take the rest, in `f32`, by [kernels] made for the graph.
 
+mod dma;
 mod dpu;
-mod inference;
-mod pipeline;
+mod kernels;
+mod plan;
+mod schedule;
 mod shave;
 mod sys;
 
@@ -34,11 +35,9 @@ use crate::{
 
 /// The NPU 4 of Lunar Lake, of the 40xx family.
 const DEVICE_40XX: u64 = 0x643e;
-/// Major version of the inference interface that [`inference`] follows.
+/// Major version of the inference interface that [`schedule`] follows.
 const INFERENCE_MAJOR: u64 = 11;
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Most columns of the activations of a product.
-const MOST_COLUMNS: usize = 8192;
 /// Places in a command buffer: of its header, past its first 128 bytes the
 /// firmware keeps, and of the commands past it.
 const COMMAND_HEADER: usize = 128;
@@ -285,120 +284,86 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
     })
 }
 
-/// Whether the NPU takes node `id`: a product of `f32` or `bf16`
-/// activations by weights, or why not.
-fn takes(graph: &Graph, id: NodeId) -> Result<(), String> {
-    let node = graph.node(id);
-    let Op::MatMul { transpose_b } = node.op else {
-        return Err("no NPU kernel".into());
-    };
-    let (x, b) = (graph.node(node.inputs[0]), graph.node(node.inputs[1]));
-    if !matches!(b.op, Op::Parameter { .. }) || b.ty.shape.len() != 2 {
-        return Err("weights are not a parameter matrix".into());
+/// Which operations the NPU takes, with why not the others: in runs, each one
+/// inference, that have a product or attention for the DPUs at least.
+fn refusals(graph: &Graph) -> Vec<Option<String>> {
+    let ids: Vec<NodeId> = (0..graph.nodes().len() as NodeId)
+        .filter(|&id| graph.node(id).op.computes())
+        .collect();
+    let mut refusals = vec![None; graph.nodes().len()];
+    for &id in &ids {
+        refusals[id as usize] = plan::takes(graph, id).err();
     }
-    if !matches!(x.ty.dtype, DType::F32 | DType::BF16) {
-        return Err(format!("activations in {:?}", x.ty.dtype));
-    }
-    if !matches!(node.ty.dtype, DType::F32 | DType::BF16) {
-        return Err(format!("output in {:?}", node.ty.dtype));
-    }
-    if !transpose_b && b.ty.dtype == DType::Q8 {
-        return Err("int8 weights not transposed".into());
-    }
-    if b.ty.dtype == DType::Q4 {
-        return Err("4-bit weights".into());
-    }
-    let k = *x.ty.shape.last().unwrap();
-    if k % 16 != 0 || k > MOST_COLUMNS {
-        return Err(format!(
-            "{k} columns, not a multiple of 16 up to {MOST_COLUMNS}"
-        ));
-    }
-    Ok(())
-}
-
-/// The operation of the SHAVE cores that node `id` is, if they take it: a
-/// sum or a product of two `f32` values of one shape.
-fn elementwise(graph: &Graph, id: NodeId) -> Option<shave::Vector> {
-    let node = graph.node(id);
-    let op = match node.op {
-        Op::Add => shave::Vector::Add,
-        Op::Mul => shave::Vector::Mul,
-        _ => return None,
-    };
-    let (a, b) = (
-        &graph.node(node.inputs[0]).ty,
-        &graph.node(node.inputs[1]).ty,
-    );
-    let f32s = a.dtype == DType::F32 && b.dtype == DType::F32;
-    (f32s && a.shape == b.shape).then_some(op)
-}
-
-/// The operations of the SHAVE cores of the graph, by node: those that
-/// products read, through others of them, so that they spare the host a
-/// step between two inferences.
-fn shaved(graph: &Graph) -> Vec<Option<shave::Vector>> {
-    let count = graph.nodes().len();
-    let mut read = vec![false; count];
-    let mut shaved = vec![None; count];
-    for id in (0..count as NodeId).rev() {
-        let inputs = &graph.node(id).inputs;
-        if takes(graph, id).is_ok() {
-            read[graph.storage(inputs[0]) as usize] = true;
-        } else if read[id as usize] {
-            shaved[id as usize] = elementwise(graph, id);
-            for &input in inputs.iter().filter(|_| shaved[id as usize].is_some()) {
-                read[graph.storage(input) as usize] = true;
+    loop {
+        let mut refused = Vec::new();
+        for run in ids.split(|&id| refusals[id as usize].is_some()) {
+            let dense = |&id: &NodeId| {
+                matches!(graph.node(id).op, Op::MatMul { .. } | Op::Attention { .. })
+            };
+            if !run.iter().any(dense) {
+                let why = "not next to a matrix product";
+                refused.extend(run.iter().map(|&id| (id, why)));
             }
         }
+        // The NPU keeps copies of states for attention up to date as it
+        // writes to them.
+        let written = |&id: &NodeId| {
+            matches!(graph.node(id).op, Op::Write) && refusals[id as usize].is_some()
+        };
+        let written: Vec<NodeId> = (ids.iter().filter(|id| written(id)))
+            .map(|&id| graph.storage(id))
+            .collect();
+        for &id in ids.iter().filter(|&&id| refusals[id as usize].is_none()) {
+            let node = graph.node(id);
+            if let Op::Attention { .. } = node.op
+                && (node.inputs[1..3].iter()).any(|&i| written.contains(&graph.storage(i)))
+            {
+                refused.push((id, "the CPU writes the keys or values"));
+            }
+        }
+        if refused.is_empty() {
+            return refusals;
+        }
+        for (id, why) in refused {
+            refusals[id as usize] = Some(why.to_string());
+        }
     }
-    shaved
-}
-
-/// Work of a segment: a product or an elementwise operation, by index.
-#[derive(Clone, Copy)]
-enum Work {
-    Product(usize),
-    Elementwise(usize),
-}
-
-/// An elementwise operation the SHAVE cores take.
-struct Elementwise {
-    node: NodeId,
-    a: NodeId,
-    b: NodeId,
-    op: shave::Vector,
-}
-
-/// A product the NPU takes.
-struct Product {
-    node: NodeId,
-    x: NodeId,
-    weights: NodeId,
-    /// Rows and columns of `x`, and columns of the result.
-    m: usize,
-    k: usize,
-    n: usize,
-    transposed: bool,
-    /// Places of its weights and its weights table in the weights buffer.
-    weights_offset: usize,
-    table_offset: usize,
-    channels: u32,
 }
 
 /// An inference of a run of the plan.
 struct Segment {
     command: Bo,
     inference: Bo,
+    parameters: plan::Parameters,
+    parameters_bo: Bo,
+    /// Transfers to places that follow positions.
+    moved: Vec<schedule::Moved>,
+    /// Positions, by index, with the most each may be.
+    most: Vec<(usize, u32)>,
+}
+
+/// A copy of a state, with the place of that in the pool.
+struct Mirrored {
+    offset: usize,
+    size: usize,
+    mirror: plan::Mirror,
 }
 
 pub(crate) struct Backend {
     npu: Npu,
     pool: Bo,
+    /// Copies of parameters and of states, for the NPU alone.
     weights: Bo,
-    /// The SHAVE runtime and its kernels, if any segment needs them.
-    shave: Option<Bo>,
-    products: Vec<Product>,
+    /// The SHAVE runtime and its kernels.
+    shave: Bo,
+    /// By parameter, and whether transposed.
+    matrices: HashMap<(NodeId, bool), plan::Matrix>,
+    /// Addresses of parameters as `f32` vectors.
+    vectors: HashMap<NodeId, u64>,
+    mirrors: Vec<Mirrored>,
+    /// Whether other devices may write to the pool.
+    exported: std::cell::Cell<bool>,
+    refusals: Vec<Option<String>>,
     segments: Vec<Segment>,
     /// The segment running.
     running: Option<usize>,
@@ -410,14 +375,13 @@ pub(crate) struct Backend {
 pub(crate) struct Prepared {
     npu: Npu,
     plan: Vec<Step>,
-    runs: Vec<Vec<Work>>,
-    products: Vec<Product>,
-    elementwises: Vec<Elementwise>,
+    runs: Vec<Vec<NodeId>>,
+    refusals: Vec<Option<String>>,
 }
 
 impl Backend {
-    /// Plans the graph and finds parameters only products of the NPU read,
-    /// from copies of their own.
+    /// Plans the graph and finds parameters only the NPU reads, from copies
+    /// of their own.
     pub(crate) fn prepare(
         graph: &Graph,
         _desc: &crate::SessionDesc,
@@ -429,64 +393,25 @@ impl Backend {
                 return (Vec::new(), None);
             }
         };
-        let shaved = shaved(graph);
-        // Plan: runs of products and the elementwise operations between
-        // them, broken by steps of the host.
+        let refusals = refusals(graph);
         let mut plan = Vec::new();
-        let mut runs: Vec<Vec<Work>> = Vec::new();
-        let mut products: Vec<Product> = Vec::new();
-        let mut elementwises: Vec<Elementwise> = Vec::new();
+        let mut runs: Vec<Vec<NodeId>> = Vec::new();
         let mut readers: HashMap<NodeId, bool> = HashMap::new();
         for id in 0..graph.nodes().len() as NodeId {
             let node = graph.node(id);
-            let on_npu = takes(graph, id).is_ok();
+            let on_npu = node.op.computes() && refusals[id as usize].is_none();
             for (i, &input) in node.inputs.iter().enumerate() {
                 if matches!(graph.node(input).op, Op::Parameter { .. }) {
                     let only = readers.entry(input).or_insert(true);
-                    *only &= on_npu && i == 1;
+                    *only &= on_npu && plan::copied(graph, id, i).is_some();
                 }
             }
             if on_npu {
-                let x = graph.storage(node.inputs[0]);
                 if !matches!(plan.last(), Some(Step::Npu(_))) {
                     plan.push(Step::Npu(runs.len()));
                     runs.push(Vec::new());
                 }
-                let (xt, bt) = (
-                    &graph.node(node.inputs[0]).ty,
-                    &graph.node(node.inputs[1]).ty,
-                );
-                let k = *xt.shape.last().unwrap();
-                let Op::MatMul { transpose_b } = node.op else {
-                    unreachable!()
-                };
-                runs.last_mut().unwrap().push(Work::Product(products.len()));
-                products.push(Product {
-                    node: id,
-                    x,
-                    weights: node.inputs[1],
-                    m: xt.num_elements() / k,
-                    k,
-                    n: if transpose_b {
-                        bt.shape[0]
-                    } else {
-                        bt.shape[1]
-                    },
-                    transposed: transpose_b,
-                    weights_offset: 0,
-                    table_offset: 0,
-                    channels: 0,
-                });
-            } else if let (Some(op), Some(&Step::Npu(_))) = (shaved[id as usize], plan.last()) {
-                runs.last_mut()
-                    .unwrap()
-                    .push(Work::Elementwise(elementwises.len()));
-                elementwises.push(Elementwise {
-                    node: id,
-                    a: graph.storage(node.inputs[0]),
-                    b: graph.storage(node.inputs[1]),
-                    op,
-                });
+                runs.last_mut().unwrap().push(id);
             } else if node.op.computes() {
                 plan.push(Step::Cpu(id));
             }
@@ -503,8 +428,7 @@ impl Backend {
                 npu,
                 plan,
                 runs,
-                products,
-                elementwises,
+                refusals,
             }),
         )
     }
@@ -520,44 +444,8 @@ impl Backend {
             npu,
             plan,
             runs,
-            mut products,
-            elementwises,
+            refusals,
         } = prepared?;
-
-        // Places: weights and tables of each product.
-        let mut weights_size = 0;
-        let of_products = |run: &[Work]| -> Vec<usize> {
-            let indices = run.iter().map(|&work| match work {
-                Work::Product(p) => Some(p),
-                Work::Elementwise(_) => None,
-            });
-            indices.flatten().collect()
-        };
-        let layouts: Vec<pipeline::Layout> = (runs.iter())
-            .map(|run| {
-                let shapes = of_products(run)
-                    .into_iter()
-                    .map(|p| (products[p].m as u32, products[p].k as u32));
-                pipeline::Layout::new(shapes)
-            })
-            .collect();
-        for (run, layout) in runs.iter().zip(&layouts) {
-            for p in of_products(run) {
-                let product = &mut products[p];
-                let (m, k) = (product.m, product.k);
-                let Some((_, channels)) =
-                    layout.blocks(m as u32, k as u32, product.n as u32, npu.tiles)
-                else {
-                    log::warn!("Product {} does not fit the NPU", product.node);
-                    return None;
-                };
-                product.channels = channels;
-                product.weights_offset = weights_size;
-                weights_size += (product.n.next_multiple_of(16) * k * 2).next_multiple_of(64);
-                product.table_offset = weights_size;
-                weights_size += (product.n.next_multiple_of(16) * 16).next_multiple_of(64);
-            }
-        }
         let buffer = |size| match npu.buffer(size) {
             Ok(bo) => Some(bo),
             Err(e) => {
@@ -565,75 +453,127 @@ impl Backend {
                 None
             }
         };
+
+        // Places, from the start of their buffer until that is there.
+        let mut weights_size = 0;
+        let mut take = |size: usize| {
+            let place = weights_size as u64;
+            weights_size += size.next_multiple_of(64);
+            place
+        };
+        let mut matrices = HashMap::new();
+        let mut vectors = HashMap::new();
+        let mut mirrors = HashMap::new();
+        for &id in runs.iter().flatten() {
+            let node = graph.node(id);
+            for (i, &input) in node.inputs.iter().enumerate() {
+                let ty = &graph.node(input).ty;
+                match plan::copied(graph, id, i) {
+                    Some(plan::Copied::Matrix { transposed }) => {
+                        matrices.entry((input, transposed)).or_insert_with(|| {
+                            let (n, k) = match transposed {
+                                true => (ty.shape[0], ty.shape[1]),
+                                false => (ty.shape[1], ty.shape[0]),
+                            };
+                            let matrix = plan::Matrix::new(0, n as u32, k as u32);
+                            plan::Matrix::new(take(matrix.size()), n as u32, k as u32)
+                        });
+                    }
+                    Some(plan::Copied::Vector) => {
+                        (vectors.entry(input)).or_insert_with(|| take(4 * ty.num_elements()));
+                    }
+                    None => {}
+                }
+            }
+            if let Op::Attention { .. } = node.op {
+                for (i, values) in [(1, false), (2, true)] {
+                    let state = graph.storage(node.inputs[i]);
+                    let shape = &graph.node(state).ty.shape;
+                    mirrors.entry((state, values)).or_insert_with(|| {
+                        let mut mirror = plan::Mirror::new(shape, values);
+                        mirror.address = take(mirror.size());
+                        mirror
+                    });
+                }
+            }
+        }
         let pool = buffer(pool_size)?;
         let weights = buffer(weights_size)?;
-        // The SHAVE runtime, then a kernel of each operation.
-        let mut kernels: HashMap<shave::Vector, u32> = HashMap::new();
-        let mut code = shave::runtime();
-        for e in &elementwises {
-            kernels.entry(e.op).or_insert_with(|| {
-                code.resize(code.len().next_multiple_of(64), 0);
-                let entry = shave::WINDOW + code.len() as u32;
-                code.extend(shave::elementwise(e.op));
-                entry
-            });
+        (matrices.values_mut()).for_each(|matrix| matrix.offset(weights.address));
+        (vectors.values_mut()).for_each(|address| *address += weights.address);
+        for mirror in mirrors.values_mut() {
+            mirror.write_table(&mut weights.bytes()[mirror.address as usize..]);
+            mirror.address += weights.address;
         }
-        let shave = match elementwises.is_empty() {
-            true => None,
-            false => match npu.shave_buffer(code.len()) {
-                Ok(bo) => {
-                    bo.bytes()[..code.len()].copy_from_slice(&code);
-                    Some(bo)
-                }
+        let kernels = runs.iter().flatten();
+        let kernels = plan::Kernels::new(kernels.filter_map(|&id| plan::kernel(graph, id)));
+        let shave = match npu.shave_buffer(kernels.code.len()) {
+            Ok(bo) => bo,
+            Err(e) => {
+                log::warn!("No buffer of SHAVE code: {e}");
+                return None;
+            }
+        };
+        shave.bytes()[..kernels.code.len()].copy_from_slice(&kernels.code);
+
+        // Storage that each node reads or gives.
+        let mut readers = vec![Vec::new(); graph.nodes().len()];
+        for id in (0..graph.nodes().len() as NodeId).filter(|&id| graph.node(id).op.computes()) {
+            for &input in &graph.node(id).inputs {
+                readers[graph.storage(input) as usize].push(id);
+            }
+        }
+        let mut segments = Vec::new();
+        for run in &runs {
+            let parameters = plan::Parameters::new(graph, run, &kernels);
+            if !parameters.fit() {
+                log::warn!("Too many positions for the NPU");
+                return None;
+            }
+            let parameters_bo = buffer(parameters.size)?;
+            parameters.write(&kernels, parameters_bo.bytes());
+            let places = plan::Places {
+                graph,
+                pool: pool.address,
+                offsets,
+                matrices: &matrices,
+                vectors: &vectors,
+                mirrors: &mirrors,
+                kernels: &kernels,
+                runtime: shave.address,
+                parameters: &parameters,
+                parameters_address: parameters_bo.address,
+            };
+            let escapes = |id: NodeId| {
+                let outputs = graph.outputs().iter();
+                let mut read = outputs.map(|&output| graph.storage(output));
+                let mut readers = readers[id as usize].iter();
+                read.any(|output| output == id)
+                    || readers.any(|reader| run.binary_search(reader).is_err())
+            };
+            let schedule = match plan::plan(&places, npu.tiles, run, &escapes) {
+                Ok(schedule) => schedule,
                 Err(e) => {
-                    log::warn!("No buffer of SHAVE code: {e}");
+                    log::warn!("No schedule for the NPU: {e}");
                     return None;
                 }
-            },
-        };
-
-        let mut segments = Vec::new();
-        for (run, &layout) in runs.iter().zip(&layouts) {
-            let mut pipeline = pipeline::Pipeline::new(npu.tiles, layout);
-            for &work in run.iter() {
-                let p = match work {
-                    Work::Product(p) => p,
-                    Work::Elementwise(e) => {
-                        let e = &elementwises[e];
-                        let at = |node: NodeId| pool.address + offsets[node as usize] as u64;
-                        pipeline.elementwise(&pipeline::Elementwise {
-                            a: at(e.a),
-                            b: at(e.b),
-                            output: at(e.node),
-                            count: graph.node(e.node).ty.num_elements() as u32,
-                            window: shave.as_ref().unwrap().address,
-                            entry: kernels[&e.op],
-                        });
-                        continue;
-                    }
-                };
-                let product = &products[p];
-                pipeline.product(&pipeline::Product {
-                    m: product.m as u32,
-                    k: product.k as u32,
-                    n: product.n as u32,
-                    x: pool.address + offsets[product.x as usize] as u64,
-                    in_bf16: graph.node(product.x).ty.dtype == DType::BF16,
-                    out_bf16: graph.node(product.node).ty.dtype == DType::BF16,
-                    weights: weights.address + product.weights_offset as u64,
-                    table: weights.address + product.table_offset as u64,
-                    output: pool.address + offsets[product.node as usize] as u64,
-                });
-            }
-            let (builder, last) = pipeline.finish();
-            let inference = buffer(builder.size())?;
-            builder.encode(inference.address, last, inference.bytes());
+            };
+            let inference = buffer(schedule.size())?;
+            let moved = schedule.encode(inference.address, inference.bytes());
             let command = buffer(4096)?;
             let id = npu
                 .param(sys::PARAM_UNIQUE_INFERENCE_ID, 0)
                 .unwrap_or(segments.len() as u64 + 1);
             encode_command(&command, &inference, id, desc.timing);
-            segments.push(Segment { command, inference });
+            let most = parameters.most(graph, run);
+            segments.push(Segment {
+                command,
+                inference,
+                parameters,
+                parameters_bo,
+                moved,
+                most,
+            });
         }
         log::info!(
             "Intel NPU runs {} segments on {} tiles, with {} MB of weights",
@@ -642,13 +582,23 @@ impl Backend {
             weights_size >> 20
         );
         let timing = desc.timing.then(|| vec![0; segments.len()]);
+        let mirrored = |(&(state, _), &mirror): (&(NodeId, bool), &plan::Mirror)| Mirrored {
+            offset: offsets[state as usize],
+            size: graph.node(state).ty.size(),
+            mirror,
+        };
+        let mirrors = mirrors.iter().map(mirrored).collect();
         Some((
             Self {
                 npu,
                 pool,
                 weights,
                 shave,
-                products,
+                matrices,
+                vectors,
+                mirrors,
+                exported: std::cell::Cell::new(false),
+                refusals,
                 segments,
                 running: None,
                 timing,
@@ -664,90 +614,118 @@ impl Backend {
 
     /// The memory of all values as a DMA-BUF.
     pub(crate) fn export(&self) -> OwnedFd {
+        self.exported.set(true);
         self.npu.export(&self.pool).expect("Exporting the pool")
     }
 
-    /// Buffers are coherent: the NPU snoops the host's caches.
-    pub(crate) fn flush(&self, _offset: usize, _size: usize) {}
+    /// Follows what the host wrote to states in the NPU's copies of them. The
+    /// NPU snoops the host's caches, so there is nothing else to do.
+    pub(crate) fn flush(&self, offset: usize, size: usize) {
+        for mirrored in &self.mirrors {
+            let start = offset.max(mirrored.offset);
+            let end = (offset + size).min(mirrored.offset + mirrored.size);
+            if start < end {
+                let state = &self.pool.bytes()[mirrored.offset..][..mirrored.size];
+                let range = start - mirrored.offset..end - mirrored.offset;
+                let place = (mirrored.mirror.address - self.weights.address) as usize;
+                let copy = &mut self.weights.bytes()[place..];
+                mirrored.mirror.follow(state, range, copy);
+            }
+        }
+    }
 
     pub(crate) fn invalidate(&self, _offset: usize, _size: usize) {}
 
     /// Why the NPU does not take a node.
-    pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
-        match elementwise(graph, id) {
-            Some(_) => "not between products".to_string(),
-            None => takes(graph, id).err().unwrap_or_default(),
-        }
+    pub(crate) fn refusal(&self, _graph: &Graph, id: NodeId) -> String {
+        self.refusals[id as usize].clone().unwrap_or_default()
     }
 
-    /// Writes the NPU's copies of a parameter, for each product by it: rows
-    /// of output channels, in `bf16`, then the weights table.
+    /// Writes the NPU's copies of a parameter: as a matrix, rows of output
+    /// channels in `bf16`, with their weights tables, or as an `f32` vector.
     pub(crate) fn set_parameter(&self, graph: &Graph, id: NodeId, data: &[u8]) {
         let ty = &graph.node(id).ty;
-        let weights = self.weights.bytes();
-        for product in self.products.iter().filter(|p| p.weights == id) {
-            let (k, n) = (product.k, product.n);
-            let rows = n.next_multiple_of(16);
-            let row_bytes = k * 2;
-            let target = &mut weights[product.weights_offset..][..rows * row_bytes];
-            // The index of weight `kk` of output channel `o`, as stored.
-            let index = |o: usize, kk: usize| {
-                if product.transposed {
-                    o * k + kk
-                } else {
-                    kk * n + o
-                }
+        let pair = |i: usize| u16::from_le_bytes([data[2 * i], data[2 * i + 1]]);
+        let float = |i: usize| f32::from_le_bytes(data[4 * i..][..4].try_into().unwrap());
+        let copy =
+            |address: u64| &mut self.weights.bytes()[(address - self.weights.address) as usize..];
+        if let Some(&address) = self.vectors.get(&id) {
+            let words = copy(address).as_chunks_mut::<4>().0;
+            for (i, word) in words[..ty.num_elements()].iter_mut().enumerate() {
+                let value = match ty.dtype {
+                    DType::F32 => float(i),
+                    DType::BF16 => Bf16(pair(i)).to_f32(),
+                    DType::F16 => F16(pair(i)).to_f32(),
+                    other => unreachable!("A vector in {other:?}"),
+                };
+                *word = value.to_le_bytes();
+            }
+        }
+        for transposed in [false, true] {
+            let Some(matrix) = self.matrices.get(&(id, transposed)) else {
+                continue;
             };
+            let n = ty.shape[usize::from(!transposed)];
             let mut scales = vec![1f32; n];
             let value: Box<dyn Fn(usize) -> Bf16> = match ty.dtype {
-                DType::F32 => Box::new(|i| {
-                    Bf16::from_f32(f32::from_le_bytes(data[4 * i..][..4].try_into().unwrap()))
-                }),
-                DType::BF16 => {
-                    Box::new(|i| Bf16(u16::from_le_bytes([data[2 * i], data[2 * i + 1]])))
-                }
-                DType::F16 => Box::new(|i| {
-                    Bf16::from_f32(F16(u16::from_le_bytes([data[2 * i], data[2 * i + 1]])).to_f32())
-                }),
+                DType::F32 => Box::new(|i| Bf16::from_f32(float(i))),
+                DType::BF16 => Box::new(|i| Bf16(pair(i))),
+                DType::F16 => Box::new(|i| Bf16::from_f32(F16(pair(i)).to_f32())),
                 DType::Q8 => {
-                    let scale =
-                        |o: usize| f32::from_le_bytes(data[4 * o..][..4].try_into().unwrap());
-                    scales
-                        .iter_mut()
-                        .enumerate()
-                        .for_each(|(o, s)| *s = scale(o));
+                    scales = (0..n).map(float).collect();
                     let values = &data[4 * n..];
                     Box::new(move |i| Bf16::from_f32(values[i] as i8 as f32))
                 }
-                DType::Q4 => unreachable!("Weights of 4 bits"),
-                DType::U32 => unreachable!("Weights in u32"),
+                DType::Q4 | DType::U32 => unreachable!("Weights in {:?}", ty.dtype),
             };
-            for (o, row) in target.chunks_exact_mut(row_bytes).enumerate() {
-                for (kk, pair) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                    let bits = match o < n {
-                        true => value(index(o, kk)).0,
-                        false => 0,
-                    };
-                    *pair = bits.to_le_bytes();
-                }
-            }
-            let mut table = Vec::new();
-            pipeline::table(k as u32, product.channels, &scales, &mut table);
-            weights[product.table_offset..][..table.len()].copy_from_slice(&table);
+            // Rows past the last channel are zeros, scaled by 0.
+            scales.resize(matrix.n as usize, 0.0);
+            let k = matrix.k as usize;
+            matrix.write(
+                self.weights.address,
+                &scales,
+                self.weights.bytes(),
+                |o, kk| {
+                    let index = if transposed { o * k + kk } else { kk * n + o };
+                    if o < n { value(index) } else { Bf16(0) }
+                },
+            );
         }
     }
 
     /// Starts a segment.
-    pub(crate) fn start_segment(&mut self, index: usize, _graph: &Graph, _offsets: &[usize]) {
+    pub(crate) fn start_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
         assert!(self.running.is_none(), "A segment is running");
+        if self.exported.get() {
+            self.flush(0, self.pool.size);
+        }
         let segment = &self.segments[index];
-        let mut handles = vec![
-            segment.command.handle,
-            segment.inference.handle,
-            self.pool.handle,
-            self.weights.handle,
+        let positions: Vec<u32> = (segment.parameters.positions.iter())
+            .map(|&id| {
+                debug_assert_eq!(graph.node(id).ty.dtype, DType::U32);
+                let bytes = &self.pool.bytes()[offsets[id as usize]..][..4];
+                u32::from_le_bytes(bytes.try_into().unwrap())
+            })
+            .collect();
+        for &(index, most) in &segment.most {
+            let position = positions[index];
+            assert!(position <= most, "Position {position} is past {most}");
+        }
+        (segment.parameters).set(&positions, segment.parameters_bo.bytes());
+        for moved in &segment.moved {
+            let by = positions[moved.moving.position] as u64 * moved.moving.stride as u64;
+            let target = &mut segment.inference.bytes()[moved.place..][..8];
+            target.copy_from_slice(&(moved.target + by).to_le_bytes());
+        }
+        let buffers = [
+            &segment.command,
+            &segment.inference,
+            &segment.parameters_bo,
+            &self.pool,
+            &self.weights,
+            &self.shave,
         ];
-        handles.extend(self.shave.as_ref().map(|bo| bo.handle));
+        let handles = buffers.map(|bo| bo.handle);
         self.npu.submit(&handles).expect("Submitting to the NPU");
         self.running = Some(index);
     }
@@ -810,7 +788,7 @@ fn encode_command(command: &Bo, inference: &Bo, id: u64, timed: bool) {
     if timed {
         put(0x0100, &[timestamp(0)]);
     }
-    let parsed = inference::HOST_PARSED_BYTES as u64;
+    let parsed = schedule::HOST_PARSED_BYTES as u64;
     put(0x0306, &[id, inference.address, parsed]);
     if timed {
         put(0x0100, &[timestamp(1)]);
@@ -834,8 +812,8 @@ impl Drop for Backend {
         let buffers = self
             .segments
             .iter()
-            .flat_map(|s| [&s.command, &s.inference]);
-        let shared = [&self.pool, &self.weights].into_iter().chain(&self.shave);
+            .flat_map(|s| [&s.command, &s.inference, &s.parameters_bo]);
+        let shared = [&self.pool, &self.weights, &self.shave];
         for bo in buffers.chain(shared) {
             self.npu.destroy(bo);
         }

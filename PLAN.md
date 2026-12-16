@@ -466,38 +466,37 @@ the same, the encoder takes 32 ms, and 11.4 s of audio 539 ms, not 710.
 
 ## 8. Intel NPU 4
 
-Numbers of 2026-12-14 on a Core Ultra 5 226V (Lunar Lake, 5 tiles),
-measured. Of SmolLM2, the NPU takes only the matrix products, an inference
-per run of them. Over a prompt of 560 tokens, the NPU is busy for about 90
-ms of 0.44 s, and the CPU's attention and norms take the rest. A token takes
-about 120 inferences, each about 130 µs: a minimal one is 63 µs on the NPU
-and 65 on the host. Since 2026-12-15 the CPU generates faster, at 64
-tokens/s in `bf16` against about 40: until a layer is one inference,
-sessions should leave tokens to it by estimates of both, as on XDNA.
+Numbers of 2026-12-16 on a Core Ultra 5 226V (Lunar Lake, 5 tiles),
+SmolLM2-135M, measured. All of it but the gather of embeddings is one
+inference:
 
-1. **Fewer inferences per token.** Norms, rope, silu and residuals on the
-   NPU, so that a layer is one inference, then the whole model is. The
-   DPU's PPE has only scale, bias, PReLU and clamp, so exp, sigmoid and
-   rsqrt need the SHAVE cores. Intel builds their code with its own
-   closed tools, and their instructions are not documented. The firmware
-   brings no runtime for them either: an inference embeds its own. Ours,
-   and kernels of sums and products in `f32`, are now generated in Rust
-   and run between products of `bf16` activations, on the first core of
-   each tile, whose FIFOs are at the same addresses: as fast as DMA brings
-   their operands, about 0.5 ns a value against the CPU's 0.85, but an
-   inference with them takes about 40 µs more, so only where they spare
-   one. SmolLM2's residuals feed norms, so they stay on the CPU. Next:
-   reductions, rsqrt and the vector unit's exp and sigmoid, which take
-   `fp16`, for norms and silu. This counts most for generating.
-2. **Attention on the NPU**, as products of the cache's rows, for the
-   prompt. Then the prompt is bound by the DPUs.
-3. **Fewer bytes of weights.** Decode reads 39 GB/s of `bf16` weights.
-   The DPU takes integer weights against float activations only through a
-   palette of 16 values, for indices of 1, 2 or 4 bits. So `int8` weights
-   stay `bf16`: tried as `int8` and as `uint8` with a zero point, against
-   `bf16` or `fp16`, they give wrong sums. The IR's `Q4` weights would read
-   a quarter of the bytes, but their scale and zero point for each block of
-   32 columns fit neither the palette nor the weights tables, which hold a
-   scale for each output channel.
-4. **The output in `bf16`** for products whose consumer rounds anyway, and
-   the `16×16` cuboid of the ODU.
+| | Prompt of 575 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
+|---|---|---|
+| NPU `bf16` | 0.18 s | 194-200, 194 |
+| NPU `int8` | 0.17 s | 196-199, 194 |
+| CPU `bf16` | 1.12 s | 63 after that one |
+| CPU `int8` | 1.12 s | 83 after that one |
+
+A token takes about 5 ms, nearly all of it on the NPU. Its 269 MB of weights
+alone take 3.4 ms at the 78-85 GB/s that both DMA engines bring. Logits are
+off by 0.3-2% of their norm: the same rounding of activations on the CPU
+gives 0.3-0.6%, and the rest is that of keys, values and scores in `bf16`
+(estimated). In units of work: a product of one row takes the DPU about 65
+multiply-adds a ns, of 16 rows or more 430-460; a step of the schedule costs
+about 0.4 µs.
+
+1. **Fewer bytes of weights**, as they bound tokens. The DPU takes integer
+   weights against float activations only through a palette of 16 values, for
+   indices of 1, 2 or 4 bits. So `int8` weights stay `bf16`: tried as `int8`
+   and as `uint8` with a zero point, against `bf16` or `fp16`, they give wrong
+   sums. The IR's `Q4` weights would read a quarter of the bytes, but their
+   scale and zero point for each block of 32 columns fit neither the palette
+   nor the weights tables, which hold a scale for each output channel.
+2. **Products of one row over the tiles**: the DPU of one takes about 2 ms of
+   a token, which would matter once its weights stream faster.
+3. **More operations**: layer norms, GELU by `erf`, full attention and
+   windows, and convolutions, for Whisper's encoder; gathers, for the host to
+   have nothing to do.
+4. **Products by the cache** take all of its 1024 rows, however few a token
+   sees, where softmax takes only those. Schedules for some lengths of the
+   cache would spare the rest.
