@@ -275,7 +275,7 @@ fn segments() {
 }
 
 /// Sessions that run in turn, of other code and other products: each takes
-/// the array back from the one before.
+/// the array back from the one before, and from one made in between.
 #[test]
 fn sessions_in_turn() {
     let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,14 +298,19 @@ fn sessions_in_turn() {
         session.set("x", &noise(4 * 576, 2));
         Some(session)
     };
-    let (Some(mut a), Some(mut b)) = (session(64, false), session(192, true)) else {
-        return;
-    };
     let run = |s: &mut Session| {
         s.run();
         s.output::<f32>(0).to_vec()
     };
-    let (first, other) = (run(&mut a), run(&mut b));
+    let Some(mut a) = session(64, false) else {
+        return;
+    };
+    let first = run(&mut a);
+    let Some(mut b) = session(192, true) else {
+        return;
+    };
+    assert_eq!(run(&mut a), first);
+    let other = run(&mut b);
     assert_eq!(run(&mut a), first);
     assert_eq!(run(&mut b), other);
 }
