@@ -56,7 +56,9 @@ pub(super) struct Segment {
 
 /// A `bf16` parameter the DSP reads as `f32`, at `offset`.
 pub(super) struct Widened {
+    pub entry: usize,
     pub id: NodeId,
+    pub name: String,
     pub offset: usize,
 }
 
@@ -64,7 +66,9 @@ pub(super) struct Widened {
 /// [`matmul_hmx::pack`] does, at `offset`, with the scales of the columns
 /// at `scales`.
 pub(super) struct Packed {
+    pub entry: usize,
     pub id: NodeId,
+    pub name: String,
     pub offset: usize,
     pub scales: usize,
     pub n: usize,
@@ -240,9 +244,10 @@ fn per(count: usize, workers: usize) -> u32 {
 }
 
 impl Plan {
-    /// Plans the graph whose values take `size` bytes at `offsets`, for
+    /// Plans a single graph whose values take `size` bytes at `offsets`, for
     /// `workers` workers. `None` if the DSP computes nothing.
     /// HMX computes matrix products that it can, in `hmx` bytes of VTCM.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         graph: &Graph,
         offsets: &[usize],
@@ -250,6 +255,26 @@ impl Plan {
         workers: usize,
         hmx: Option<usize>,
     ) -> Option<Self> {
+        let (mut plan, mut plans) = Self::new_all(
+            std::slice::from_ref(graph),
+            &[offsets.to_vec()],
+            size,
+            workers,
+            hmx,
+        )?;
+        plan.steps = plans.pop().unwrap();
+        Some(plan)
+    }
+
+    /// Plans `graphs` sharing a pool of `size` bytes, deduplicating packed HMX
+    /// weights and widened norm parameters across entries by parameter name.
+    pub fn new_all(
+        graphs: &[Graph],
+        all_offsets: &[Vec<usize>],
+        size: usize,
+        workers: usize,
+        hmx: Option<usize>,
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
         let mut plan = Self {
             steps: Vec::new(),
             segments: Vec::new(),
@@ -260,26 +285,31 @@ impl Plan {
             scratch_size: 0,
             size: size.next_multiple_of(VECTOR),
         };
-        let mut open = false;
-        for (id, node) in graph.nodes().iter().enumerate() {
-            let id = id as NodeId;
-            if !node.op.computes() {
-                continue;
+        let mut all_steps = Vec::with_capacity(graphs.len());
+        for (entry, (graph, offsets)) in graphs.iter().zip(all_offsets).enumerate() {
+            let mut steps = Vec::new();
+            let mut open = false;
+            for (id, node) in graph.nodes().iter().enumerate() {
+                let id = id as NodeId;
+                if !node.op.computes() {
+                    continue;
+                }
+                if !supported(graph, id) && !on_hmx(graph, id, hmx, workers) {
+                    steps.push(Step::Cpu(id));
+                    open = false;
+                    continue;
+                }
+                if !open {
+                    steps.push(Step::Npu(plan.segments.len()));
+                    plan.segments.push(Segment {
+                        commands: Vec::new(),
+                        patches: Vec::new(),
+                    });
+                    open = true;
+                }
+                plan.command(entry, graph, offsets, id, workers);
             }
-            if !supported(graph, id) && !on_hmx(graph, id, hmx, workers) {
-                plan.steps.push(Step::Cpu(id));
-                open = false;
-                continue;
-            }
-            if !open {
-                plan.steps.push(Step::Npu(plan.segments.len()));
-                plan.segments.push(Segment {
-                    commands: Vec::new(),
-                    patches: Vec::new(),
-                });
-                open = true;
-            }
-            plan.command(graph, offsets, id, workers);
+            all_steps.push(steps);
         }
         if plan.segments.is_empty() {
             return None;
@@ -287,7 +317,7 @@ impl Plan {
         plan.scratch = plan.size;
         plan.scratch_size = plan.scratch_size.next_multiple_of(VECTOR);
         plan.size += workers * plan.scratch_size + OVERREAD;
-        Some(plan)
+        Some((plan, all_steps))
     }
 
     /// Space in the pool for `bytes`, past the values.
@@ -298,7 +328,14 @@ impl Plan {
     }
 
     /// Adds the command of node `id` to the last segment.
-    fn command(&mut self, graph: &Graph, offsets: &[usize], id: NodeId, workers: usize) {
+    fn command(
+        &mut self,
+        entry: usize,
+        graph: &Graph,
+        offsets: &[usize],
+        id: NodeId,
+        workers: usize,
+    ) {
         let node = graph.node(id);
         let i = &node.inputs;
         let shape = |id: NodeId| graph.node(id).ty.shape.clone();
@@ -379,20 +416,25 @@ impl Plan {
                 let dtype = graph.node(i[1]).ty.dtype;
                 if on_hmx(graph, id, self.hmx, workers) {
                     let weights = graph.storage(i[1]);
+                    let Op::Parameter { ref name } = graph.node(weights).op else {
+                        unreachable!()
+                    };
                     // int8 weights stay a byte each, half the memory and the
                     // reads of f16; the kernel widens them in VTCM.
                     let int8 = dtype == DType::Q8;
                     let packed = match self
                         .packed
                         .iter()
-                        .find(|p| p.id == weights && p.n == n && p.k == k)
+                        .find(|p| p.name == *name && p.n == n && p.k == k)
                     {
                         Some(p) => (p.offset, p.scales),
                         None => {
                             let offset = self.allocate([2, 1][int8 as usize] * n * k);
                             let scales = self.allocate(4 * n);
                             self.packed.push(Packed {
+                                entry,
                                 id: weights,
+                                name: name.clone(),
                                 offset,
                                 scales,
                                 n,
@@ -473,11 +515,19 @@ impl Plan {
                 let rows = node.ty.num_elements() / d;
                 let weight = graph.storage(i[1]);
                 let weight_at = if graph.node(weight).ty.dtype == DType::BF16 {
-                    match self.widened.iter().find(|w| w.id == weight) {
+                    let Op::Parameter { ref name } = graph.node(weight).op else {
+                        unreachable!()
+                    };
+                    match self.widened.iter().find(|w| w.name == *name) {
                         Some(w) => w.offset as u32,
                         None => {
                             let offset = self.allocate(d * 4);
-                            self.widened.push(Widened { id: weight, offset });
+                            self.widened.push(Widened {
+                                entry,
+                                id: weight,
+                                name: name.clone(),
+                                offset,
+                            });
                             offset as u32
                         }
                     }
@@ -654,5 +704,21 @@ mod tests {
             ],
             [(128, 64), (64, 128)]
         );
+
+        // Two graphs sharing a weight deduplicate packed HMX weights across entries.
+        let build = |rows: usize| {
+            let mut g = Graph::new();
+            let x = g.input("x", TensorType::f32(&[rows, 576]));
+            let w = g.parameter("w", TensorType::new(&[1536, 576], DType::BF16));
+            let y = g.matmul_bt(x, w);
+            g.set_outputs(&[y]);
+            g
+        };
+        let (g0, g1) = (build(64), build(32));
+        let off0: Vec<usize> = (0..g0.nodes().len()).map(|i| i << 20).collect();
+        let off1: Vec<usize> = (0..g1.nodes().len()).map(|i| i << 20).collect();
+        let size = g0.nodes().len() << 20;
+        let (plan, _) = Plan::new_all(&[g0, g1], &[off0, off1], size, 4, Some(1 << 22)).unwrap();
+        assert_eq!(plan.packed.len(), 1);
     }
 }

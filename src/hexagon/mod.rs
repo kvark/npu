@@ -272,27 +272,38 @@ pub(crate) type Prepared = ();
 #[cfg(target_os = "android")]
 impl Backend {
     /// Weights that only HMX reads, from packed copies.
-    pub(crate) fn prepare(graph: &Graph, desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
+    pub(crate) fn prepare(
+        graphs: &[Graph],
+        desc: &crate::SessionDesc,
+    ) -> (Vec<Vec<NodeId>>, Prepared) {
         let unstored = match found() {
-            Some(_) => plan::hmx_only(graph, desc.hmx.then(hmx).flatten(), workers()),
-            None => Vec::new(),
+            Some(_) => {
+                let vtcm = desc.hmx.then(hmx).flatten();
+                let count = workers();
+                graphs
+                    .iter()
+                    .map(|g| plan::hmx_only(g, vtcm, count))
+                    .collect()
+            }
+            None => vec![Vec::new(); graphs.len()],
         };
         (unstored, ())
     }
 
-    /// The backend of `graph`, whose values take `size` bytes at `offsets`,
-    /// and the steps of a run; `None` without a DSP, or if it would run
+    /// The backend of `graphs`, whose values take `size` bytes at `offsets`,
+    /// and the steps of each run; `None` without a DSP, or if it would run
     /// nothing.
     pub(crate) fn new(
-        graph: &Graph,
+        graphs: &[Graph],
         _: Prepared,
-        offsets: &[usize],
+        offsets: &[Vec<usize>],
         size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Step>)> {
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
         found()?;
         let count = workers();
-        let mut plan = Plan::new(graph, offsets, size, count, desc.hmx.then(hmx).flatten())?;
+        let (plan, plans) =
+            Plan::new_all(graphs, offsets, size, count, desc.hmx.then(hmx).flatten())?;
         let module = module()?;
         let pool = match Shared::new(plan.size) {
             Ok(pool) => pool,
@@ -323,7 +334,6 @@ impl Backend {
             return None;
         }
         log::debug!("Hexagon: a pool of {} bytes", pool.size);
-        let steps = std::mem::take(&mut plan.steps);
         let workers = Workers::new(module, count);
         let backend = Self {
             pool,
@@ -332,7 +342,7 @@ impl Backend {
             workers,
             count,
         };
-        Some((backend, steps))
+        Some((backend, plans))
     }
 
     pub(crate) fn pool(&self) -> *mut u8 {
@@ -351,13 +361,18 @@ impl Backend {
     }
 
     /// Why the DSP does not take a node.
-    pub(crate) fn refusal(&self, graph: &Graph, id: NodeId) -> String {
+    pub(crate) fn refusal(&self, _entry: usize, graph: &Graph, id: NodeId) -> String {
         plan::refusal(graph, id).into()
     }
 
     /// Keeps `f32` copies of `bf16` weights that the DSP reads as such.
-    pub(crate) fn set_parameter(&mut self, _graph: &Graph, id: NodeId, data: &[u8]) {
-        for packed in self.plan.packed.iter().filter(|p| p.id == id) {
+    pub(crate) fn set_parameter(&mut self, entry: usize, _graph: &Graph, id: NodeId, data: &[u8]) {
+        for packed in self
+            .plan
+            .packed
+            .iter()
+            .filter(|p| p.entry == entry && p.id == id)
+        {
             let (n, k) = (packed.n, packed.k);
             if packed.int8 {
                 // The codes, in the places of the tiles, and their scales.
@@ -396,7 +411,12 @@ impl Backend {
                 out.copy_from_nonoverlapping(scales.as_ptr(), n);
             }
         }
-        for widened in self.plan.widened.iter().filter(|w| w.id == id) {
+        for widened in self
+            .plan
+            .widened
+            .iter()
+            .filter(|w| w.entry == entry && w.id == id)
+        {
             let values = data
                 .as_chunks::<2>()
                 .0
@@ -414,7 +434,13 @@ impl Backend {
     }
 
     /// Runs a segment of the plan whole: the host waits for it.
-    pub(crate) fn start_segment(&mut self, index: usize, graph: &Graph, offsets: &[usize]) {
+    pub(crate) fn start_segment(
+        &mut self,
+        _entry: usize,
+        index: usize,
+        graph: &Graph,
+        offsets: &[usize],
+    ) {
         self.run_segment(index, graph, offsets);
     }
 

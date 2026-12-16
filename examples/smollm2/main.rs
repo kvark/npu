@@ -53,10 +53,9 @@ impl Config {
 }
 
 /// The Llama architecture, for `tokens` new tokens per run, its matrices
-/// of `matrices` type. Outputs the logits of the last token, then the
-/// caches. The tokens go in `chunks`, each at its own position (`pos`, then
-/// `pos.1` and on), for the NPU to take the products of one while the CPU
-/// attends to another.
+/// of `matrices` type. Outputs the logits of the last token. The tokens go
+/// in `chunks`, each at its own position (`pos`, then `pos.1` and on), for
+/// the NPU to take the products of one while the CPU attends to another.
 /// Weights and states of a layer.
 struct Layer {
     input_norm: NodeId,
@@ -134,7 +133,6 @@ fn build(c: &Config, tokens: usize, chunks: usize, matrices: DType) -> Graph {
         .iter()
         .map(|&(x, _, _)| qkv(&mut g, &layers[0], x))
         .collect();
-    let mut caches = Vec::new();
     for (index, layer) in layers.iter().enumerate() {
         let (mut k_cache, mut v_cache) = (layer.k_cache, layer.v_cache);
         for ((x, pos, rows), head) in parts.iter_mut().zip(&mut heads) {
@@ -163,7 +161,6 @@ fn build(c: &Config, tokens: usize, chunks: usize, matrices: DType) -> Graph {
                 *head = qkv(&mut g, next, *x);
             }
         }
-        caches.extend([k_cache, v_cache]);
     }
     let &(x, _, rows) = parts.last().unwrap();
     let x = g.slice(x, 0, rows - 1, 1);
@@ -175,14 +172,14 @@ fn build(c: &Config, tokens: usize, chunks: usize, matrices: DType) -> Graph {
         weight(&mut g, "lm_head.weight", &[c.vocab, c.hidden])
     };
     let logits = g.matmul_bt(x, head);
-    g.set_outputs(&[&[logits][..], &caches].concat());
+    g.set_outputs(&[logits]);
     g
 }
 
-/// A session of `graph` with the model's weights, on the CPU or wherever it
+/// A multi-entry session with the model's weights, on the CPU or wherever it
 /// runs best.
-fn session(graph: Graph, desc: &SessionDesc, parameters: &[(String, Cow<[u8]>)]) -> Session {
-    let mut session = Session::with_desc(graph, desc);
+fn session(graphs: Vec<Graph>, desc: &SessionDesc, parameters: &[(String, Cow<[u8]>)]) -> Session {
+    let mut session = Session::with_graphs(graphs, desc);
     for (name, bytes) in parameters {
         session.set_bytes(name, bytes);
     }
@@ -275,41 +272,33 @@ fn main() {
         std::process::exit(2);
     }
 
-    // The prompt in one run, then a token at a time, with the caches it
-    // filled. Sessions take the whole NPU, one at a time.
+    // One session with two entry points sharing weights and KV caches:
+    // entry 0 processes the prompt, entry 1 generates one token at a time.
     let tokens = prompt_ids.len();
     let chunks = tokens.div_ceil(CHUNK);
-    let graph = build(&config, tokens, chunks, matrices);
-    let parameters = parameters(&graph, &weights);
-    let mut prefill = session(graph, &desc, &parameters);
-    describe("Prompt", &prefill);
+    let prefill_graph = build(&config, tokens, chunks, matrices);
+    let parameters = parameters(&prefill_graph, &weights);
+    let decode_graph = build(&config, 1, 1, matrices);
+    let mut model = session(vec![prefill_graph, decode_graph], &desc, &parameters);
+    describe("Prompt", &model, 0);
+    describe("Tokens", &model, 1);
     let start = Instant::now();
-    prefill.set("tokens", prompt_ids);
-    prefill.set("pos", &[0u32]);
-    for i in 1..chunks {
-        prefill.set(&format!("pos.{i}"), &[(i * tokens.div_ceil(chunks)) as u32]);
+    {
+        let mut prefill = model.entry(0);
+        prefill.set("tokens", prompt_ids);
+        prefill.set("pos", &[0u32]);
+        for i in 1..chunks {
+            prefill.set(&format!("pos.{i}"), &[(i * tokens.div_ceil(chunks)) as u32]);
+        }
     }
-    let before = prefill.timing();
-    prefill.run();
+    let before = model.timing();
+    model.run_entry(0);
     let prompt_time = start.elapsed();
-    report("Prompt", &prefill, &before);
-    let mut token = argmax(prefill.output(0));
-    // The rows of the caches that the prompt filled.
-    let filled = tokens * config.kv_heads * (config.hidden / config.heads);
-    let caches: Vec<Vec<u8>> = (1..prefill.graph().outputs().len())
-        .map(|i| (prefill.output::<f32>(i)[..filled].iter()).flat_map(|v| v.to_le_bytes()))
-        .map(|bytes| bytes.collect())
-        .collect();
-    drop(prefill);
-    let mut decode = session(build(&config, 1, 1, matrices), &desc, &parameters);
-    describe("Tokens", &decode);
-    for (i, cache) in caches.iter().enumerate() {
-        let name = format!("model.layers.{}.{}_cache", i / 2, ["k", "v"][i % 2]);
-        decode.set_bytes_at(&name, 0, cache);
-    }
+    report("Prompt", &model, &before);
+    let mut token = argmax(model.output_of(0, 0));
 
     print!("{prompt}");
-    let before = decode.timing();
+    let before = model.timing();
     let start = Instant::now();
     let (mut runs, mut pending) = (0, Vec::new()); // bytes of an incomplete character
     for pos in prompt_ids.len()..CONTEXT {
@@ -324,11 +313,14 @@ fn main() {
         if runs + 1 == max_tokens {
             break;
         }
-        decode.set("tokens", &[token]);
-        decode.set("pos", &[pos as u32]);
-        decode.run();
+        {
+            let mut decode = model.entry(1);
+            decode.set("tokens", &[token]);
+            decode.set("pos", &[pos as u32]);
+            decode.run();
+        }
         runs += 1;
-        token = argmax(decode.output(0));
+        token = argmax(model.output_of(1, 0));
         if token == config.eos {
             break;
         }
@@ -339,19 +331,19 @@ fn main() {
         runs + 1,
         runs as f64 / start.elapsed().as_secs_f64()
     );
-    report("Decode", &decode, &before);
+    report("Decode", &model, &before);
 }
 
-/// Where a session runs, and alike operations it leaves to the CPU,
-/// counted.
-fn describe(name: &str, session: &Session) {
+/// Where an entry of a session runs, and alike operations it leaves to the
+/// CPU, counted.
+fn describe(name: &str, session: &Session, entry: usize) {
     if !session.has_npu() {
         eprintln!("{name}: on the CPU");
         return;
     }
     let mut alike = Vec::<(String, usize)>::new();
-    for (id, why) in session.cpu_operations() {
-        let node = session.graph().node(id);
+    for (id, why) in session.cpu_operations_of(entry) {
+        let node = session.graph_of(entry).node(id);
         let line = format!("{:?} {:?}: {why}", node.op, node.ty.shape);
         match alike.iter_mut().find(|(l, _)| *l == line) {
             Some((_, count)) => *count += 1,
