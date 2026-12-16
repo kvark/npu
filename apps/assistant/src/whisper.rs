@@ -33,7 +33,7 @@ impl Config {
             json[key]
                 .as_u64()
                 .map(|v| v as usize)
-                .ok_or(key.to_string())
+                .ok_or(format!("{path:?}: no {key}"))
         };
         let ids = |key: &str| -> Vec<u32> {
             (json[key].as_array().into_iter().flatten())
@@ -271,6 +271,10 @@ impl Whisper {
         let tokenizer = Tokenizer::load(&dir.join("tokenizer.json"))?;
         let mut weights = Weights::open(dir)?;
         let (positions, _) = weights.read(POSITIONS)?;
+        if frames == 0 || frames * config.width > positions.len() {
+            let most = positions.len() / config.width.max(1);
+            return Err(format!("{frames} frames, not 1 to {most}"));
+        }
         let mut sizes = Vec::new();
         for frames in [SHORT.min(frames), frames] {
             if sizes.last().is_some_and(|s: &Size| s.frames == frames) {

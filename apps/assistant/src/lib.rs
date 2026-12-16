@@ -79,8 +79,12 @@ impl Assistant {
     /// loads converting nothing.
     pub fn save(&self, whisper: &Path, chat: &Path, dir: &Path) -> Result<(), String> {
         let named = |path: &Path| dir.join(path.file_name().unwrap_or_default());
-        self.whisper.save(whisper, &named(whisper))?;
-        self.chat.save(chat, &named(chat))
+        let (heard, chatted) = (named(whisper), named(chat));
+        if heard == chatted {
+            return Err(format!("both models would go to {heard:?}"));
+        }
+        self.whisper.save(whisper, &heard)?;
+        self.chat.save(chat, &chatted)
     }
 
     /// The text of `audio`, or none where it is too quiet: Whisper hears

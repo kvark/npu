@@ -270,6 +270,10 @@ fn main() {
     let weights = std::fs::read(dir.join("model.safetensors")).expect("weights");
     let prompt_ids = tokenizer.encode(&prompt);
     let prompt_ids = &prompt_ids[..prompt_ids.len().min(CONTEXT - 1)];
+    if prompt_ids.is_empty() {
+        eprintln!("The prompt is empty");
+        std::process::exit(2);
+    }
 
     // The prompt in one run, then a token at a time, with the caches it
     // filled. Sessions take the whole NPU, one at a time.

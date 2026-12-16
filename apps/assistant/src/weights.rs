@@ -22,6 +22,36 @@ struct Tensor {
     end: u64,
 }
 
+impl Tensor {
+    /// The tensor that `info` of a header tells of, in a file of data from
+    /// byte `data`, if its bytes are those of its shape.
+    fn new(info: &Value, file: usize, data: u64) -> Option<Self> {
+        let dtype = info["dtype"].as_str()?;
+        let shape = (info["shape"].as_array()?.iter())
+            .map(|d| Some(d.as_u64()? as usize))
+            .collect::<Option<Vec<_>>>()?;
+        let range = &info["data_offsets"];
+        let [start, end] = [0, 1].map(|i| range[i].as_u64()?.checked_add(data));
+        let (start, end) = (start?, end?);
+        // Of the types read here: others go as they are.
+        let size = match dtype {
+            "F32" => 4,
+            "BF16" | "F16" => 2,
+            "I8" => 1,
+            _ => 0,
+        };
+        let bytes = (shape.iter()).try_fold(size, |n: u64, &d| n.checked_mul(d as u64))?;
+        let whole = end.checked_sub(start)? == bytes || size == 0;
+        whole.then(|| Self {
+            dtype: dtype.to_string(),
+            shape,
+            file,
+            start,
+            end,
+        })
+    }
+}
+
 /// The tensors of one or more safetensors files.
 pub struct Weights {
     files: Vec<File>,
@@ -45,23 +75,22 @@ impl Weights {
             let mut size = [0; 8];
             file.read_exact(&mut size).map_err(|e| e.to_string())?;
             let size = u64::from_le_bytes(size);
+            let length = file.metadata().map_err(|e| e.to_string())?.len();
+            let data = (size.checked_add(8).filter(|&data| data <= length))
+                .ok_or_else(|| format!("{path:?}: a header of {size} bytes, past its end"))?;
             let mut header = vec![0; size as usize];
             file.read_exact(&mut header).map_err(|e| e.to_string())?;
             let header: Value = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
-            for (name, info) in header.as_object().unwrap() {
+            let header = header
+                .as_object()
+                .ok_or_else(|| format!("{path:?}: a header of no tensors"))?;
+            for (name, info) in header {
                 if name == "__metadata__" {
                     continue;
                 }
-                let range = &info["data_offsets"];
-                let tensor = Tensor {
-                    dtype: info["dtype"].as_str().unwrap().to_string(),
-                    shape: (info["shape"].as_array().unwrap().iter())
-                        .map(|d| d.as_u64().unwrap() as usize)
-                        .collect(),
-                    file: weights.files.len(),
-                    start: 8 + size + range[0].as_u64().unwrap(),
-                    end: 8 + size + range[1].as_u64().unwrap(),
-                };
+                let tensor = Tensor::new(info, weights.files.len(), data)
+                    .filter(|t| t.end <= length)
+                    .ok_or_else(|| format!("{path:?}: {name} is malformed: {info}"))?;
                 weights.tensors.insert(name.clone(), tensor);
             }
             weights.files.push(file);
@@ -100,6 +129,9 @@ impl Weights {
         };
         let count = (tensor.end - tensor.start) as usize / size;
         let columns = tensor.shape.last().copied().unwrap_or(1).max(1);
+        if integers && scales.len() != count / columns {
+            return Err(format!("{name}: {} scales of its rows", scales.len()));
+        }
         let block = BLOCK.next_multiple_of(columns).min(count.max(1));
         let file = &mut self.files[tensor.file];
         file.seek(SeekFrom::Start(tensor.start))
@@ -123,8 +155,9 @@ impl Weights {
                     (bytes.iter().enumerate())
                         .map(|(i, &b)| b as i8 as f32 * scales[(start + i) / columns]),
                 ),
-                _ => values
-                    .extend((bytes.as_chunks::<2>().0.iter()).map(|&b| f16(u16::from_le_bytes(b)))),
+                _ => values.extend(
+                    (bytes.as_chunks::<2>().0.iter()).map(|&b| F16(u16::from_le_bytes(b)).to_f32()),
+                ),
             }
             rows(&values);
         }
@@ -405,9 +438,14 @@ impl Weights {
 
 /// Writes the model of `from` into `to`: the weights that parameters of
 /// `sessions` take, each in the type of its parameter, so that loading
-/// converts nothing; those of `read` as they are; and its other files.
+/// converts nothing; those of `read` as they are; and its other files. Not
+/// onto itself, whose files it reads as it writes.
 pub fn convert(from: &Path, to: &Path, sessions: &[&Session], read: &[&str]) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("{to:?}: {e}"))?;
+    let real = |path: &Path| path.canonicalize().map_err(|e| format!("{path:?}: {e}"));
+    if real(from)? == real(to)? {
+        return Err(format!("{to:?} is the model itself"));
+    }
     for entry in std::fs::read_dir(from).map_err(|e| format!("{from:?}: {e}"))? {
         let path = entry.map_err(|e| e.to_string())?.path();
         if path.is_file() && path.extension().is_none_or(|e| e != "safetensors") {
@@ -416,15 +454,4 @@ pub fn convert(from: &Path, to: &Path, sessions: &[&Session], read: &[&str]) -> 
         }
     }
     Weights::open(from)?.save(sessions, read, &to.join("model.safetensors"))
-}
-
-fn f16(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = ((h >> 10) & 0x1f) as i32;
-    let mantissa = (h & 0x3ff) as f32;
-    sign * match exponent {
-        0 => mantissa * 2f32.powi(-24),
-        31 => f32::INFINITY,
-        e => (1.0 + mantissa / 1024.0) * 2f32.powi(e - 15),
-    }
 }

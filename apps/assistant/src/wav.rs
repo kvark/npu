@@ -18,6 +18,9 @@ pub fn read(bytes: &[u8]) -> Result<Vec<f32>, String> {
         let body = &bytes[at + 8..(at + 8 + size).min(bytes.len())];
         match id {
             b"fmt " => {
+                if body.len() < 16 {
+                    return Err("its format is cut short".into());
+                }
                 let format = u16::from_le_bytes([body[0], body[1]]);
                 if format != 1 {
                     return Err(format!("format {format}, not PCM"));
@@ -27,8 +30,10 @@ pub fn read(bytes: &[u8]) -> Result<Vec<f32>, String> {
                 bits = u16::from_le_bytes([body[14], body[15]]);
             }
             b"data" => {
-                if bits != 16 || channels == 0 {
-                    return Err(format!("{bits}-bit audio of {channels} channels"));
+                if bits != 16 || channels == 0 || rate == 0 {
+                    return Err(format!(
+                        "{bits}-bit audio of {channels} channels at {rate} Hz"
+                    ));
                 }
                 let mono: Vec<f32> = (body.as_chunks::<2>().0.chunks_exact(channels))
                     .map(|frame| {
