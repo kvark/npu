@@ -470,17 +470,17 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
     })
 }
 
-/// The lowering of a graph whose values take `pool_size` bytes, placing
-/// weights from `weights_offset`, with the nodes of `host` on the CPU.
+/// The lowering of a graph whose values take `pool_size` bytes, allocating
+/// weights from `weights`, with the nodes of `host` on the CPU.
 fn lowering(
     graph: &Graph,
     pool_size: usize,
-    weights_offset: usize,
+    weights: &mut lower::WeightPool,
     routines: &[u32],
     arch: Arch,
     host: HashSet<NodeId>,
 ) -> Lowerer {
-    let mut lowerer = Lowerer::new(graph, pool_size, weights_offset, routines, arch, host);
+    let mut lowerer = Lowerer::new(graph, pool_size, weights, routines, arch, host);
     lowerer.take_full_attention(graph);
     let offsets = vec![0; graph.nodes().len()];
     let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
@@ -554,7 +554,16 @@ fn place(graph: &Graph, arch: Arch, desc: &crate::SessionDesc) -> Option<HashSet
     }
     // Where values are and what routines take does not change what goes
     // to the NPU.
-    let lowering = |host| lowering(graph, 0, 0, &[0; core::ROUTINES], arch, host);
+    let lowering = |host| {
+        lowering(
+            graph,
+            0,
+            &mut lower::WeightPool::default(),
+            &[0; core::ROUTINES],
+            arch,
+            host,
+        )
+    };
     let first = lowering(HashSet::new());
     let mut best = estimate(graph, &first, weight);
     let computing = (0..graph.nodes().len() as NodeId).filter(|&id| graph.node(id).op.computes());
@@ -635,7 +644,14 @@ impl Backend {
                 let Some(ref host) = *host else {
                     return Vec::new();
                 };
-                let lowerer = lowering(graph, 0, 0, &[0; core::ROUTINES], arch, host.clone());
+                let lowerer = lowering(
+                    graph,
+                    0,
+                    &mut lower::WeightPool::default(),
+                    &[0; core::ROUTINES],
+                    arch,
+                    host.clone(),
+                );
                 let offsets = vec![0; graph.nodes().len()];
                 let cpu = |&id: &NodeId| {
                     let lowered = lowerer.lower(graph, &offsets, id, &|_| 0);
@@ -694,14 +710,14 @@ impl Backend {
         let (load, times) = (bit(core::command::LOAD), bit(core::command::TIMES));
 
         // First pass: lower each NPU entry, accumulating pool extensions
-        // (tables/halves) and weights offsets sequentially.
+        // (tables/halves) and sharing packed weights in one `WeightPool`.
         struct Staged {
             lowerer: Lowerer,
             segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>>,
             rounded: Vec<Vec<(usize, usize, usize)>>,
         }
         let mut next_pool = pool_size;
-        let mut next_weights = 0usize;
+        let mut weight_pool = lower::WeightPool::default();
         let mut plans: Vec<Vec<Step>> = Vec::with_capacity(graphs.len());
         let mut staged: Vec<Option<Staged>> = Vec::with_capacity(graphs.len());
         for ((graph, offsets), host) in graphs.iter().zip(all_offsets).zip(hosts) {
@@ -714,7 +730,7 @@ impl Backend {
                 staged.push(None);
                 continue;
             };
-            let mut lowerer = lowering(graph, next_pool, next_weights, &routines, arch, host);
+            let mut lowerer = lowering(graph, next_pool, &mut weight_pool, &routines, arch, host);
             let kernels = lowerer.kernels(graph) | load | times;
             let paired = kernels & bit(core::command::FULL_ATTENTION) != 0;
             if paired && !core::fits(desc, arch, kernels) {
@@ -722,7 +738,6 @@ impl Backend {
                 lowerer.unpair();
             }
             next_pool = lowerer.pool_size;
-            next_weights = lowerer.weights_size;
             let mut plan = Vec::new();
             let mut segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>> = Vec::new();
             let mut rounded: Vec<Vec<(usize, usize, usize)>> = Vec::new();
@@ -873,6 +888,7 @@ impl Backend {
         context
             .sync_buffer(pool.into(), pool.size(), SyncDirection::ToDevice)
             .unwrap();
+        let next_weights = weight_pool.size;
         let weights = buffer("weights", next_weights, Memory::Shared);
         let host = Host {
             buffers: [pool, weights],
@@ -1410,7 +1426,14 @@ mod tests {
     /// each segment loads from.
     fn encode(graph: &Graph, arch: Arch, positions: &[usize]) -> (String, Vec<Vec<usize>>) {
         let (offsets, size) = crate::session::layout(graph, &[]);
-        let lowerer = lowering(graph, size, 0, &[0; core::ROUTINES], arch, HashSet::new());
+        let lowerer = lowering(
+            graph,
+            size,
+            &mut lower::WeightPool::default(),
+            &[0; core::ROUTINES],
+            arch,
+            HashSet::new(),
+        );
         let range = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
         let mut host: Vec<Range> = graph.outputs().iter().copied().map(range).collect();
         let mut plan = String::new();

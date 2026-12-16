@@ -794,13 +794,44 @@ pub(super) fn source(graph: &Graph, mut id: NodeId) -> NodeId {
     id
 }
 
+/// Key identifying a laid-out block group in the shared `weights` buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum WeightKey {
+    /// Unified block-major `bf16` layout shared across `MATRIX` and `GEMM`,
+    /// regardless of core/pass/rope/step partitioning.
+    Bf16(Vec<(String, usize)>),
+    /// Exact share layout for `int8`/`q4` (or oversized `bf16`), shared across
+    /// entries or chunks whose share layout matches.
+    Exact {
+        dtype: DType,
+        gemm: bool,
+        steps: Range,
+        blocks: Vec<(String, usize)>,
+    },
+}
+
+/// Allocator for the shared `weights` buffer across all entry points of a
+/// session, deduplicating identical weight layouts.
+#[derive(Default)]
+pub(super) struct WeightPool {
+    pub size: usize,
+    regions: HashMap<WeightKey, Range>,
+}
+
+/// Whether `bf16` weights can use the unified block-major layout: the 20-bit
+/// shim DMA word stride fits `block_bytes` (up to 4 MiB per 16-row block).
+fn unified_bf16(dtype: DType, block_bytes: usize) -> bool {
+    dtype == DType::BF16 && block_bytes <= 4 << 20
+}
+
 impl Lowerer {
     /// Plans the NPU's part in a graph whose values take `pool_size` bytes,
-    /// placing its weights from `weights_offset`.
+    /// allocating weights from `weights` and reusing any matching layout
+    /// already placed there.
     pub fn new(
         graph: &Graph,
         pool_size: usize,
-        weights_offset: usize,
+        weights: &mut WeightPool,
         routines: &[u32],
         arch: Arch,
         host: HashSet<NodeId>,
@@ -824,7 +855,7 @@ impl Lowerer {
             together: HashMap::new(),
             tables: Vec::new(),
             placements: HashMap::new(),
-            weights_size: weights_offset,
+            weights_size: weights.size,
             pool_size,
             halves: HashMap::new(),
             host,
@@ -980,81 +1011,155 @@ impl Lowerer {
             }
             let roped = if linear.ropes.is_empty() { 0 } else { roped };
             lowerer.absorbed.extend(linear.ropes.iter().map(|r| r.1));
-            let size = &mut lowerer.weights_size;
-            for (&steps, shares) in column_parts
-                .iter()
-                .flat_map(|p| layout.iter().map(move |s| (p, s)))
-            {
-                let mut pass = Vec::new();
-                for &(core, first, units) in shares {
-                    let begin = *size;
-                    let mut scales = 0;
-                    let share = &blocks[first * per_unit..][..units * per_unit];
-                    if gemm {
-                        // Steps of the columns, each with a chunk of scales,
-                        // then a chunk of every block; or for 4-bit rows, a
-                        // chunk of entries before every few blocks.
-                        let scales = core::gemm_scales(kind, share.len());
-                        let stride = (scales + share.len()) * core::CHUNK_BYTES;
-                        for (k, &(matrix, block)) in share.iter().enumerate() {
-                            let (offset, scales) = match ty.dtype {
-                                DType::Q4 => {
-                                    let (group, j) = (k / core::Q4_GROUP, k % core::Q4_GROUP);
-                                    let at = begin + (k - j + group) * core::CHUNK_BYTES;
-                                    let entries = j * core::Q4_STEP_ENTRIES;
-                                    (at + (1 + j) * core::CHUNK_BYTES, at + entries)
-                                }
-                                _ => (
-                                    begin + (scales + k) * core::CHUNK_BYTES,
-                                    begin + k * core::BLOCK * 4,
-                                ),
-                            };
+            let param_name = |m: NodeId| match graph.node(m).op {
+                Op::Parameter { ref name } => name.clone(),
+                _ => unreachable!(),
+            };
+            if unified_bf16(ty.dtype, block_bytes) {
+                let key =
+                    WeightKey::Bf16(blocks.iter().map(|&(m, b)| (param_name(m), b)).collect());
+                let base = match weights.regions.get(&key) {
+                    Some(&(begin, _)) => begin,
+                    None => {
+                        let begin = weights.size;
+                        for (k, &(matrix, block)) in blocks.iter().enumerate() {
                             let placement = Placement {
                                 block,
-                                offset,
-                                scales,
-                                steps: Some(Steps {
-                                    stride,
-                                    first: steps.0,
-                                    count: steps.1,
-                                }),
+                                offset: begin + k * block_bytes,
+                                scales: 0,
+                                steps: None,
                             };
-                            let placements = &mut lowerer.placements;
-                            placements.entry(matrix).or_default().push(placement);
+                            lowerer
+                                .placements
+                                .entry(matrix)
+                                .or_default()
+                                .push(placement);
                         }
-                        *size += steps.1 * stride;
+                        let total = blocks.len() * block_bytes;
+                        weights.size += total;
+                        weights.regions.insert(key, (begin, total));
+                        begin
                     }
-                    for (k, &(matrix, block)) in share.iter().enumerate().filter(|_| !gemm) {
-                        if kind == 1 && k.is_multiple_of(core::SCALED_BLOCKS) {
-                            scales = *size;
-                            *size += core::CHUNK_BYTES;
-                        }
-                        let offset = *size;
-                        *size += block_bytes;
-                        let scales = scales + k % core::SCALED_BLOCKS * core::BLOCK * 4;
-                        let placement = Placement {
-                            block,
-                            offset,
-                            scales,
-                            steps: None,
-                        };
-                        lowerer
-                            .placements
-                            .entry(matrix)
-                            .or_default()
-                            .push(placement);
-                    }
-                    pass.push(Share {
-                        core,
-                        first,
-                        units,
-                        weights: (begin, *size - begin),
-                        rope: first < roped,
-                        steps,
-                    });
+                };
+                for (&steps, shares) in column_parts
+                    .iter()
+                    .flat_map(|p| layout.iter().map(move |s| (p, s)))
+                {
+                    let pass = shares
+                        .iter()
+                        .map(|&(core, first, units)| {
+                            let first_block = first * per_unit;
+                            let n_blocks = units * per_unit;
+                            let offset =
+                                base + first_block * block_bytes + steps.0 * core::CHUNK_BYTES;
+                            Share {
+                                core,
+                                first,
+                                units,
+                                weights: (offset, n_blocks * block_bytes),
+                                rope: first < roped,
+                                steps,
+                            }
+                        })
+                        .collect();
+                    linear.passes.push(pass);
                 }
-                linear.passes.push(pass);
+            } else {
+                for (&steps, shares) in column_parts
+                    .iter()
+                    .flat_map(|p| layout.iter().map(move |s| (p, s)))
+                {
+                    let mut pass = Vec::new();
+                    for &(core, first, units) in shares {
+                        let share = &blocks[first * per_unit..][..units * per_unit];
+                        let key = WeightKey::Exact {
+                            dtype: ty.dtype,
+                            gemm,
+                            steps,
+                            blocks: share.iter().map(|&(m, b)| (param_name(m), b)).collect(),
+                        };
+                        let region = match weights.regions.get(&key) {
+                            Some(&region) => region,
+                            None => {
+                                let size = &mut weights.size;
+                                let begin = *size;
+                                let mut scales = 0;
+                                if gemm {
+                                    // Steps of the columns, each with a chunk of scales,
+                                    // then a chunk of every block; or for 4-bit rows, a
+                                    // chunk of entries before every few blocks.
+                                    let scales = core::gemm_scales(kind, share.len());
+                                    let stride = (scales + share.len()) * core::CHUNK_BYTES;
+                                    for (k, &(matrix, block)) in share.iter().enumerate() {
+                                        let (offset, scales) = match ty.dtype {
+                                            DType::Q4 => {
+                                                let (group, j) =
+                                                    (k / core::Q4_GROUP, k % core::Q4_GROUP);
+                                                let at =
+                                                    begin + (k - j + group) * core::CHUNK_BYTES;
+                                                let entries = j * core::Q4_STEP_ENTRIES;
+                                                (at + (1 + j) * core::CHUNK_BYTES, at + entries)
+                                            }
+                                            _ => (
+                                                begin + (scales + k) * core::CHUNK_BYTES,
+                                                begin + k * core::BLOCK * 4,
+                                            ),
+                                        };
+                                        let placement = Placement {
+                                            block,
+                                            offset,
+                                            scales,
+                                            steps: Some(Steps {
+                                                stride,
+                                                first: steps.0,
+                                                count: steps.1,
+                                            }),
+                                        };
+                                        let placements = &mut lowerer.placements;
+                                        placements.entry(matrix).or_default().push(placement);
+                                    }
+                                    *size += steps.1 * stride;
+                                }
+                                for (k, &(matrix, block)) in
+                                    share.iter().enumerate().filter(|_| !gemm)
+                                {
+                                    if kind == 1 && k.is_multiple_of(core::SCALED_BLOCKS) {
+                                        scales = *size;
+                                        *size += core::CHUNK_BYTES;
+                                    }
+                                    let offset = *size;
+                                    *size += block_bytes;
+                                    let scales = scales + k % core::SCALED_BLOCKS * core::BLOCK * 4;
+                                    let placement = Placement {
+                                        block,
+                                        offset,
+                                        scales,
+                                        steps: None,
+                                    };
+                                    lowerer
+                                        .placements
+                                        .entry(matrix)
+                                        .or_default()
+                                        .push(placement);
+                                }
+                                let region = (begin, *size - begin);
+                                weights.regions.insert(key, region);
+                                region
+                            }
+                        };
+                        pass.push(Share {
+                            core,
+                            first,
+                            units,
+                            weights: region,
+                            rope: first < roped,
+                            steps,
+                        });
+                    }
+                    linear.passes.push(pass);
+                }
             }
+            lowerer.weights_size = weights.size;
             let absorbed = &mut lowerer.absorbed;
             absorbed.extend(linear.products.iter().filter(|&p| p != first));
             absorbed.extend(linear.norm);
@@ -1615,20 +1720,31 @@ impl Context<'_> {
                     });
                 }
                 let x_row = shape.step * x_size;
-                let scales = core::gemm_scales(kind, units * blocks);
-                let step = (scales + units * blocks) * core::CHUNK_BYTES;
+                let n_blocks = units * blocks;
+                let scales = core::gemm_scales(kind, n_blocks);
+                let step = (scales + n_blocks) * core::CHUNK_BYTES;
                 let x = x_half.unwrap_or(self.offset(source))
                     + (first_token * columns + first_step * shape.step) * x_size;
+                let block_bytes = core::block_bytes(dtype, columns);
+                let weights_input = if unified_bf16(dtype, block_bytes) {
+                    Input {
+                        rows: (n_blocks > 1).then_some((core::CHUNK_BYTES, block_bytes, n_blocks)),
+                        repeat: Some((core::CHUNK_BYTES, steps)),
+                        ..input(ARG_WEIGHTS, share.weights.0, n_blocks * core::CHUNK_BYTES)
+                    }
+                } else {
+                    Input {
+                        repeat: Some((step, steps)),
+                        ..input(ARG_WEIGHTS, share.weights.0, step)
+                    }
+                };
                 inputs.extend([
                     Input {
                         rows: Some((x_row, columns * x_size, count)),
                         repeat: Some((x_row, steps)),
                         ..input(ARG_POOL, x, 2 * padded * x_row)
                     },
-                    Input {
-                        repeat: Some((step, steps)),
-                        ..input(ARG_WEIGHTS, share.weights.0, step)
-                    },
+                    weights_input,
                 ]);
                 let mut command = vec![
                     command::GEMM,
@@ -2044,7 +2160,14 @@ mod tests {
 
         // Each value apart, so that offsets tell them.
         let offsets: Vec<_> = (0..g.nodes().len()).map(|i| i << 20).collect();
-        let lowerer = Lowerer::new(&g, 1 << 30, 0, &[0; 5], Arch::Aie2, HashSet::new());
+        let lowerer = Lowerer::new(
+            &g,
+            1 << 30,
+            &mut WeightPool::default(),
+            &[0; 5],
+            Arch::Aie2,
+            HashSet::new(),
+        );
         let mut kinds = String::new();
         let mut dynamic = Vec::new();
         for id in 0..g.nodes().len() as NodeId {
@@ -2113,7 +2236,110 @@ mod tests {
         let roped_k = g2.node(k).inputs[1];
         let outputs: Vec<NodeId> = g2.outputs().iter().copied().chain([roped_k]).collect();
         g2.set_outputs(&outputs);
-        let lowerer2 = Lowerer::new(&g2, 1 << 30, 0, &[0; 5], Arch::Aie2, HashSet::new());
+        let lowerer2 = Lowerer::new(
+            &g2,
+            1 << 30,
+            &mut WeightPool::default(),
+            &[0; 5],
+            Arch::Aie2,
+            HashSet::new(),
+        );
         assert!(lowerer2.writes.is_empty());
+
+        // Prefill (GEMM) and decode (MATRIX) sharing BF16 weights occupy
+        // exactly 1x weight memory in one `WeightPool`.
+        let layer_graph = |tokens: usize, dtype: DType| {
+            let mut g = Graph::new();
+            let matrix = |g: &mut Graph, name: &str, rows, cols| {
+                g.parameter(name, TensorType::new(&[rows, cols], dtype))
+            };
+            let x = g.input("x", TensorType::f32(&[tokens, 576]));
+            let n = g.parameter("n", TensorType::new(&[576], DType::BF16));
+            let h = g.rms_norm(x, n, 1e-5);
+            let [q, k, v] = [("q", 576), ("k", 192), ("v", 192)].map(|(name, rows)| {
+                let w = matrix(&mut g, name, rows, 576);
+                g.matmul_bt(h, w)
+            });
+            let wo = matrix(&mut g, "o", 576, 576);
+            let o = g.matmul_bt(q, wo);
+            let x = g.add(x, o);
+            let wg = matrix(&mut g, "gate", 1536, 576);
+            let wu = matrix(&mut g, "up", 1536, 576);
+            let wd = matrix(&mut g, "down", 576, 1536);
+            let gate = g.matmul_bt(x, wg);
+            let gate = g.unary(Unary::Silu, gate);
+            let up = g.matmul_bt(x, wu);
+            let m = g.mul(gate, up);
+            let down = g.matmul_bt(m, wd);
+            let y = g.add(x, down);
+            g.set_outputs(&[y, k, v]);
+            g
+        };
+        let mut pool = WeightPool::default();
+        let prefill = layer_graph(64, DType::BF16);
+        let decode = layer_graph(1, DType::BF16);
+        let l_pre = Lowerer::new(
+            &prefill,
+            1 << 30,
+            &mut pool,
+            &[0; 5],
+            Arch::Aie2,
+            HashSet::new(),
+        );
+        let after_pre = pool.size;
+        let l_dec = Lowerer::new(
+            &decode,
+            1 << 30,
+            &mut pool,
+            &[0; 5],
+            Arch::Aie2,
+            HashSet::new(),
+        );
+        assert_eq!(after_pre, size);
+        assert_eq!(pool.size, size, "decode must reuse prefill's BF16 weights");
+        assert!(
+            l_dec.placements.is_empty(),
+            "decode must not re-pack BF16 weights"
+        );
+        for (graph, lowerer) in [(&prefill, &l_pre), (&decode, &l_dec)] {
+            let (offsets, _) = crate::session::layout(graph, &[]);
+            for id in 0..graph.nodes().len() as NodeId {
+                if let Lowered::Npu(ops) = lowerer.lower(graph, &offsets, id, &|_| 0) {
+                    for task in ops.iter().flat_map(|o| &o.tasks) {
+                        for input in &task.inputs {
+                            if input.arg == ARG_WEIGHTS {
+                                let (off, len) = input.span();
+                                assert!(off + len <= pool.size);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Two Q8 MATRIX entries (e.g. lm_head in prefill + decode) also share
+        // their packed weights with zero duplication.
+        let mut q8_pool = WeightPool::default();
+        let q8_a = layer_graph(1, DType::Q8);
+        let q8_b = layer_graph(1, DType::Q8);
+        Lowerer::new(
+            &q8_a,
+            1 << 30,
+            &mut q8_pool,
+            &[0; 5],
+            Arch::Aie2,
+            HashSet::new(),
+        );
+        let after_a = q8_pool.size;
+        let l_b = Lowerer::new(
+            &q8_b,
+            1 << 30,
+            &mut q8_pool,
+            &[0; 5],
+            Arch::Aie2,
+            HashSet::new(),
+        );
+        assert_eq!(q8_pool.size, after_a);
+        assert!(l_b.placements.is_empty());
     }
 }

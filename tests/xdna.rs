@@ -823,47 +823,58 @@ fn multi_entry_prefill_and_decode() {
     };
 
     let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
-    let g0 = build(5);
-    let g1 = build(1);
-    let mut npu = Session::with_graphs(vec![g0.clone(), g1.clone()], &SessionDesc::default());
-    if !npu.has_npu() {
-        return;
-    }
-    assert_eq!(npu.cpu_nodes_of(1), 0, "decode entry should run on NPU");
-    let cpu_desc = SessionDesc {
-        npu: false,
-        ..SessionDesc::default()
-    };
-    let mut cpu = Session::with_graphs(vec![g0, g1], &cpu_desc);
-    for (seed, node) in cpu.graph_of(0).nodes().to_vec().iter().enumerate() {
-        if let npu::Op::Parameter { ref name } = node.op {
-            let v: Vec<Bf16> = noise(node.ty.num_elements(), seed as u32 + 1)
-                .into_iter()
-                .map(Bf16::from_f32)
-                .collect();
-            npu.set(name, &v);
-            cpu.set(name, &v);
+    // Test both small prefill (5 tokens, CPU prefill -> NPU decode) and larger
+    // prefill (16 tokens, NPU GEMM prefill -> NPU MATRIX decode sharing the
+    // unified block-major BF16 weight buffer).
+    for prefill_tokens in [5usize, 16] {
+        let g0 = build(prefill_tokens);
+        let g1 = build(1);
+        let mut npu = Session::with_graphs(vec![g0.clone(), g1.clone()], &SessionDesc::default());
+        if !npu.has_npu() {
+            return;
         }
-    }
+        assert_eq!(npu.cpu_nodes_of(1), 0, "decode entry should run on NPU");
+        let cpu_desc = SessionDesc {
+            npu: false,
+            ..SessionDesc::default()
+        };
+        let mut cpu = Session::with_graphs(vec![g0, g1], &cpu_desc);
+        for (seed, node) in cpu.graph_of(0).nodes().to_vec().iter().enumerate() {
+            if let npu::Op::Parameter { ref name } = node.op {
+                let v: Vec<Bf16> = noise(node.ty.num_elements(), seed as u32 + 1)
+                    .into_iter()
+                    .map(Bf16::from_f32)
+                    .collect();
+                npu.set(name, &v);
+                cpu.set(name, &v);
+            }
+        }
 
-    // Turn 1 prefill (entry 0, 5 tokens at pos 0) -> decode (entry 1, pos 5 & 6)
-    // -> Turn 2 prefill (entry 0, 5 tokens at pos 7) -> decode (entry 1, pos 12).
-    let steps: &[(usize, usize, u32)] = &[(0, 5, 0), (1, 1, 5), (1, 1, 6), (0, 5, 7), (1, 1, 12)];
-    for (step, &(entry, tokens, pos)) in steps.iter().enumerate() {
-        let x = noise(tokens * 576, 100 + step as u32);
-        for s in [&mut npu, &mut cpu] {
-            let mut e = s.entry(entry);
-            e.set("x", &x);
-            e.set("pos", &[pos]);
-            e.run();
+        // Turn 1 prefill -> decode x 2 -> Turn 2 prefill -> decode.
+        let t = prefill_tokens as u32;
+        let steps: &[(usize, usize, u32)] = &[
+            (0, prefill_tokens, 0),
+            (1, 1, t),
+            (1, 1, t + 1),
+            (0, prefill_tokens, t + 2),
+            (1, 1, 2 * t + 2),
+        ];
+        for (step, &(entry, tokens, pos)) in steps.iter().enumerate() {
+            let x = noise(tokens * 576, 100 + step as u32);
+            for s in [&mut npu, &mut cpu] {
+                let mut e = s.entry(entry);
+                e.set("x", &x);
+                e.set("pos", &[pos]);
+                e.run();
+            }
+            let (_, worst) = common::worst(
+                npu.output_of::<f32>(entry, 0),
+                cpu.output_of::<f32>(entry, 0),
+            );
+            assert!(
+                worst <= 2e-1,
+                "prefill={prefill_tokens} step {step} (entry {entry}, pos {pos}) off by {worst}"
+            );
         }
-        let (_, worst) = common::worst(
-            npu.output_of::<f32>(entry, 0),
-            cpu.output_of::<f32>(entry, 0),
-        );
-        assert!(
-            worst <= 2e-1,
-            "step {step} (entry {entry}, pos {pos}) off by {worst}"
-        );
     }
 }
