@@ -105,6 +105,9 @@ pub(super) struct Transport {
     written: Vec<bool>,
     /// How many operations before is the last that writes what it streams.
     depends: Option<usize>,
+    /// How many operations before is the last that streams or writes what it
+    /// writes to host memory (WAR/WAW).
+    after: Option<usize>,
 }
 
 /// An operation's transport, after the operations that load what it takes.
@@ -318,7 +321,7 @@ fn plan_within(
     };
     let streams: Vec<Range> = entries.iter().flat_map(|e| e.streamed.clone()).collect();
     let mut planned = Vec::with_capacity(operations.len());
-    let (mut loads, mut writes) = (Vec::new(), Vec::new());
+    let (mut loads, mut writes, mut reads) = (Vec::new(), Vec::new(), Vec::new());
     for (index, entry) in entries.into_iter().enumerate() {
         let written: Vec<bool> = (entry.parts.iter())
             .map(|p| {
@@ -331,8 +334,16 @@ fn plan_within(
         let depends = (writes.iter().rev())
             .find(|&&(_, w)| entry.streamed.iter().any(|&r| overlap(whole(r), w)))
             .map(|&(j, _)| index - j);
-        let parts = entry.parts.iter().zip(&written).filter(|p| *p.1);
-        writes.extend(parts.map(|(p, _)| (index, whole(entry.span(p)))));
+        let out_ranges: Vec<Range> = (entry.parts.iter().zip(&written))
+            .filter(|p| *p.1)
+            .map(|(p, _)| whole(entry.span(p)))
+            .collect();
+        let after = (writes.iter().chain(&reads))
+            .filter(|&&(_, r)| out_ranges.iter().any(|&w| overlap(w, r)))
+            .map(|&(j, _)| index - j)
+            .min();
+        writes.extend(out_ranges.into_iter().map(|w| (index, w)));
+        reads.extend(entry.streamed.iter().map(|&r| (index, whole(r))));
         let sources = (entry.sources.iter())
             .map(|&(source, first, words)| Source {
                 slot: slots[source],
@@ -345,6 +356,7 @@ fn plan_within(
             sources,
             written,
             depends,
+            after,
         };
         match entry.load {
             Some(load) => loads.push((load, transport)),
@@ -478,10 +490,13 @@ pub(super) fn encode_all(
             .map(|(load, transport)| (load, transport));
         for (operation, transport) in loads.chain([(operation, &planned.transport)]) {
             let sequence = cursor.encoded;
+            let before = transport
+                .after
+                .map_or(0, |d| (sequence + 1).saturating_sub(d));
             let after = transport
                 .depends
                 .map_or(0, |d| (sequence + 1).saturating_sub(d));
-            cursor.wait(p, (sequence + 1).saturating_sub(DEPTH));
+            cursor.wait(p, (sequence + 1).saturating_sub(DEPTH).max(before));
             // What it streams from the host starts once what it depends on
             // is there, the rest before.
             let streams = encode(p, operation, transport, sequence, host);

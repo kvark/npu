@@ -611,12 +611,6 @@ impl Backend {
         };
         let lowerer = lowering(graph, 0, &[0; core::ROUTINES], arch, host.clone());
         let offsets = vec![0; graph.nodes().len()];
-        let storage = |mut id: NodeId| {
-            while let Some(input) = graph.node(id).op.alias() {
-                id = graph.node(id).inputs[input];
-            }
-            id
-        };
         let cpu = |&id: &NodeId| {
             let lowered = lowerer.lower(graph, &offsets, id, &|_| 0);
             graph.node(id).op.computes() && matches!(lowered, Lowered::Cpu)
@@ -625,7 +619,7 @@ impl Backend {
             .filter(cpu)
             .flat_map(|id| graph.node(id).inputs.iter().copied())
             .chain(graph.outputs().iter().copied())
-            .map(storage)
+            .map(|id| graph.storage(id))
             .collect();
         let placed = lowerer.placements.keys().copied();
         (placed.filter(|id| !read.contains(id)).collect(), Some(host))
@@ -837,10 +831,12 @@ impl Backend {
                 }
                 cursor.finish(&mut p);
                 let (instructions, words) = upload(&p);
+                let touched_or_written: Vec<Range> =
+                    touched.iter().chain(&written).copied().collect();
                 Segment {
                     instructions,
                     words,
-                    flushed: overlapping(&host_written, &touched),
+                    flushed: overlapping(&host_written, &touched_or_written),
                     invalidated: overlapping(&run_read, &written),
                     dynamic,
                     rounded,

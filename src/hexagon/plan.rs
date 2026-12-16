@@ -90,14 +90,6 @@ pub(super) struct Plan {
     pub size: usize,
 }
 
-/// The node whose storage `id` has, through reshapes.
-fn root(graph: &Graph, mut id: NodeId) -> NodeId {
-    while graph.node(id).op == Op::Reshape {
-        id = graph.node(id).inputs[0];
-    }
-    id
-}
-
 /// Whether HMX computes the matrix product `id`, with `vtcm` bytes of VTCM
 /// and `workers`, of which one runs HMX as others feed it.
 fn on_hmx(graph: &Graph, id: NodeId, vtcm: Option<usize>, workers: usize) -> bool {
@@ -109,8 +101,10 @@ fn on_hmx(graph: &Graph, id: NodeId, vtcm: Option<usize>, workers: usize) -> boo
     let (&[m, k], n) = (&graph.node(i[0]).ty.shape[..], node.ty.shape[1]) else {
         return false;
     };
-    let weights = graph.node(root(graph, i[1]));
-    matches!(weights.ty.dtype, DType::BF16 | DType::Q8)
+    let weights = graph.node(graph.storage(i[1]));
+    node.ty.dtype == DType::F32
+        && graph.node(i[0]).ty.dtype == DType::F32
+        && matches!(weights.ty.dtype, DType::BF16 | DType::Q8)
         && matches!(weights.op, Op::Parameter { .. })
         && workers >= 2
         && m >= HMX_ROWS
@@ -121,24 +115,36 @@ fn on_hmx(graph: &Graph, id: NodeId, vtcm: Option<usize>, workers: usize) -> boo
 
 /// Parameters that only matrix products on HMX read, from packed copies.
 pub(super) fn hmx_only(graph: &Graph, vtcm: Option<usize>, workers: usize) -> Vec<NodeId> {
-    let mut users = vec![Vec::new(); graph.nodes().len()];
-    for (id, node) in graph.nodes().iter().enumerate() {
-        for &input in &node.inputs {
-            users[input as usize].push(id as NodeId);
-        }
+    let users = graph.users();
+    let mut outputs = vec![false; graph.nodes().len()];
+    for &id in graph.outputs() {
+        outputs[id as usize] = true;
     }
     (0..graph.nodes().len() as NodeId)
         .filter(|&id| {
-            let node = graph.node(id);
-            let users = &users[id as usize];
-            matches!(node.op, Op::Parameter { .. })
-                && !users.is_empty()
-                && !graph.outputs().contains(&id)
-                && users.iter().all(|&user| {
-                    graph.node(user).inputs[1] == id
-                        && graph.node(user).inputs[0] != id
-                        && on_hmx(graph, user, vtcm, workers)
-                })
+            if !matches!(graph.node(id).op, Op::Parameter { .. }) || outputs[id as usize] {
+                return false;
+            }
+            let mut stack = users[id as usize].clone();
+            let mut used = false;
+            while let Some(user) = stack.pop() {
+                if graph.node(user).op == Op::Reshape {
+                    if outputs[user as usize] {
+                        return false;
+                    }
+                    stack.extend(&users[user as usize]);
+                    continue;
+                }
+                used = true;
+                if !on_hmx(graph, user, vtcm, workers) {
+                    return false;
+                }
+                let inputs = &graph.node(user).inputs;
+                if graph.storage(inputs[1]) != id || graph.storage(inputs[0]) == id {
+                    return false;
+                }
+            }
+            used
         })
         .collect()
 }
@@ -196,7 +202,7 @@ fn supported(graph: &Graph, id: NodeId) -> bool {
         }
         Op::RmsNorm { .. } => {
             let d = *shape(id).last().unwrap();
-            let weight = graph.node(root(graph, i[1]));
+            let weight = graph.node(graph.storage(i[1]));
             d % 32 == 0
                 && match weight.ty.dtype {
                     DType::F32 => true,
@@ -372,11 +378,15 @@ impl Plan {
                 };
                 let dtype = graph.node(i[1]).ty.dtype;
                 if on_hmx(graph, id, self.hmx, workers) {
-                    let weights = root(graph, i[1]);
+                    let weights = graph.storage(i[1]);
                     // int8 weights stay a byte each, half the memory and the
                     // reads of f16; the kernel widens them in VTCM.
                     let int8 = dtype == DType::Q8;
-                    let packed = match self.packed.iter().find(|p| p.id == weights) {
+                    let packed = match self
+                        .packed
+                        .iter()
+                        .find(|p| p.id == weights && p.n == n && p.k == k)
+                    {
                         Some(p) => (p.offset, p.scales),
                         None => {
                             let offset = self.allocate([2, 1][int8 as usize] * n * k);
@@ -461,7 +471,7 @@ impl Plan {
             Op::RmsNorm { eps } => {
                 let d = *node.ty.shape.last().unwrap();
                 let rows = node.ty.num_elements() / d;
-                let weight = root(graph, i[1]);
+                let weight = graph.storage(i[1]);
                 let weight_at = if graph.node(weight).ty.dtype == DType::BF16 {
                     match self.widened.iter().find(|w| w.id == weight) {
                         Some(w) => w.offset as u32,
@@ -616,7 +626,33 @@ mod tests {
         let hmx = super::Kernel::MatMulHmx as u32;
         assert_eq!(kinds, [hmx, hmx, super::Kernel::Add as u32]);
         assert_eq!(plan.packed.len(), 1);
+        assert_eq!(super::hmx_only(&g, Some(1 << 22), 4), [w]);
         let plan = Plan::new(&g, &offsets, size, 4, None).unwrap();
         assert!(plan.packed.is_empty(), "Without HMX");
+
+        // Parameter reshaped to two (N, K) layouts packs twice, and a 1-input
+        // user does not panic in `hmx_only`.
+        let mut g = Graph::new();
+        let x1 = g.input("x1", TensorType::f32(&[64, 64]));
+        let x2 = g.input("x2", TensorType::f32(&[64, 128]));
+        let w = g.parameter("w", TensorType::new(&[128, 64], DType::BF16));
+        let w2 = g.reshape(w, &[64, 128]);
+        let y1 = g.matmul_bt(x1, w);
+        let y2 = g.matmul_bt(x2, w2);
+        let p = g.parameter("p", TensorType::f32(&[64]));
+        let p_act = g.silu(p);
+        g.set_outputs(&[y1, y2, p_act]);
+        let offsets: Vec<usize> = (0..g.nodes().len()).map(|i| i << 20).collect();
+        let size = g.nodes().len() << 20;
+        assert_eq!(super::hmx_only(&g, Some(1 << 22), 4), [w]);
+        let plan = Plan::new(&g, &offsets, size, 4, Some(1 << 22)).unwrap();
+        assert_eq!(plan.packed.len(), 2);
+        assert_eq!(
+            [
+                (plan.packed[0].n, plan.packed[0].k),
+                (plan.packed[1].n, plan.packed[1].k)
+            ],
+            [(128, 64), (64, 128)]
+        );
     }
 }

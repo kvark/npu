@@ -214,18 +214,106 @@ fn waits(graph: &Graph, offsets: &[usize], plan: &[Step]) -> Vec<Vec<usize>> {
 }
 
 /// Offsets of the values of `graph` in a pool, and its size, leaving out
-/// `unstored` parameters.
+/// `unstored` parameters. Dead temporary buffers are reused only by nodes
+/// that transitively depend on every user of the previous occupant, so
+/// independent branches keep disjoint storage and can still run in parallel.
 fn layout(graph: &Graph, unstored: &[NodeId]) -> (Vec<usize>, usize) {
-    let mut offsets = Vec::with_capacity(graph.nodes().len());
+    let nodes = graph.nodes();
+    let count = nodes.len();
+    let storage: Vec<NodeId> = (0..count as NodeId).map(|id| graph.storage(id)).collect();
+    let mut pinned = vec![false; count];
+    for (id, node) in nodes.iter().enumerate() {
+        if !node.op.computes() && node.op.alias().is_none() {
+            pinned[id] = true;
+        }
+    }
+    for &out in graph.outputs() {
+        pinned[storage[out as usize] as usize] = true;
+    }
+
+    // Computing users of each storage root, through aliases.
+    let mut root_users = vec![Vec::new(); count];
+    for (id, node) in nodes.iter().enumerate() {
+        if node.op.computes() {
+            for &input in &node.inputs {
+                let root = storage[input as usize] as usize;
+                let users = &mut root_users[root];
+                if users.last().copied() != Some(id as NodeId) {
+                    users.push(id as NodeId);
+                }
+            }
+        }
+    }
+
+    // Transitive DAG ancestors as a flat bitset: bit `a` in row `b` means `b`
+    // depends on `a`.
+    let words = count.div_ceil(64).max(1);
+    let mut anc = vec![0u64; count * words];
+    for (id, node) in nodes.iter().enumerate() {
+        let row = id * words;
+        for &input in &node.inputs {
+            let input = input as usize;
+            anc[row + input / 64] |= 1u64 << (input % 64);
+            let src = input * words;
+            for w in 0..words {
+                anc[row + w] |= anc[src + w];
+            }
+        }
+    }
+    let is_anc = |node: usize, target: NodeId| -> bool {
+        let t = target as usize;
+        (anc[node * words + t / 64] >> (t % 64)) & 1 != 0
+    };
+
+    struct Slot {
+        offset: usize,
+        size: usize,
+        barriers: Vec<NodeId>,
+    }
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut offsets = Vec::with_capacity(count);
     let mut size = 0;
-    for (id, node) in graph.nodes().iter().enumerate() {
+    for (id, node) in nodes.iter().enumerate() {
         let offset = match node.op.alias() {
             Some(input) => offsets[node.inputs[input] as usize],
             None if unstored.contains(&(id as NodeId)) => 0,
-            None => {
+            None if pinned[id] => {
                 let offset = size;
                 size += node.ty.size().next_multiple_of(ALIGNMENT);
                 offset
+            }
+            None => {
+                let bytes = node.ty.size().next_multiple_of(ALIGNMENT);
+                let barriers = match root_users[id].is_empty() {
+                    true => vec![id as NodeId],
+                    false => root_users[id].clone(),
+                };
+                let best = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| {
+                        slot.size >= bytes
+                            && slot.size <= bytes.saturating_mul(2)
+                            && slot.barriers.iter().all(|&u| is_anc(id, u))
+                    })
+                    .min_by_key(|(_, slot)| (slot.size, slot.offset))
+                    .map(|(index, _)| index);
+                match best {
+                    Some(index) => {
+                        slots[index].barriers = barriers;
+                        slots[index].offset
+                    }
+                    None => {
+                        let offset = size;
+                        size += bytes;
+                        slots.push(Slot {
+                            offset,
+                            size: bytes,
+                            barriers,
+                        });
+                        offset
+                    }
+                }
             }
         };
         offsets.push(offset);
@@ -249,13 +337,15 @@ impl Session {
     }
 
     pub fn with_desc(graph: Graph, desc: &SessionDesc) -> Self {
+        graph
+            .validate()
+            .unwrap_or_else(|e| panic!("Invalid graph: {e}"));
         let mut names = HashMap::new();
         for (id, node) in graph.nodes().iter().enumerate() {
             if let Op::Input { ref name } | Op::Parameter { ref name } | Op::State { ref name } =
                 node.op
             {
-                let previous = names.insert(name.clone(), id as NodeId);
-                assert!(previous.is_none(), "Duplicate name '{name}'");
+                names.insert(name.clone(), id as NodeId);
             }
         }
         let mut session = Self::with_pool(graph, names, desc);
@@ -565,6 +655,44 @@ impl Session {
         {
             for &id in self.graph.outputs() {
                 backend.invalidate(self.offsets[id as usize], self.graph.node(id).ty.size());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::layout;
+    use crate::ir::{Graph, TensorType};
+
+    #[test]
+    fn reuses_dead_temporaries() {
+        // Serial chain reuses temporary buffers instead of growing linearly.
+        let mut g = Graph::new();
+        let mut x = g.input("x", TensorType::f32(&[64, 64]));
+        for _ in 0..10 {
+            x = g.silu(x);
+        }
+        g.set_outputs(&[x]);
+        let (offsets, size) = layout(&g, &[]);
+        let one = TensorType::f32(&[64, 64]).size();
+        assert!(size <= 4 * one, "pool did not reuse temporaries: {size}");
+        assert_ne!(offsets[0], offsets[x as usize]);
+
+        // Independent branches keep disjoint offsets so they stay parallel.
+        let mut g = Graph::new();
+        let a = g.input("a", TensorType::f32(&[64, 64]));
+        let b = g.input("b", TensorType::f32(&[64, 64]));
+        let a1 = g.silu(a);
+        let a2 = g.silu(a1);
+        let b1 = g.silu(b);
+        let b2 = g.silu(b1);
+        let y = g.add(a2, b2);
+        g.set_outputs(&[y]);
+        let (offsets, _) = layout(&g, &[]);
+        for &na in &[a1, a2] {
+            for &nb in &[b1, b2] {
+                assert_ne!(offsets[na as usize], offsets[nb as usize]);
             }
         }
     }
