@@ -32,10 +32,12 @@ use std::{
 };
 
 use crate::{
-    ArrayInfo, Bf16, BufferDesc, CommandEncoderDesc, ComputeUnitDesc, ContextDesc, DType, Device,
-    HwContextDesc, Memory, NotSupportedError, SyncDirection,
+    Bf16, DType, Device, NotSupportedError,
     aie2::{Arch, BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
-    amdxdna::{Buffer, CommandEncoder, Context, HwContext, SyncPoint},
+    amdxdna::{
+        ArrayInfo, Buffer, BufferDesc, CommandEncoder, CommandEncoderDesc, ComputeUnitDesc,
+        Context, ContextDesc, HwContext, HwContextDesc, Memory, SyncDirection, SyncPoint,
+    },
     ir::{Graph, NodeId, Op},
     session::Step,
 };

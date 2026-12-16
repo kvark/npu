@@ -2,7 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
-use npu::{BufferDesc, Context, ContextDesc, HwContextDesc, Memory, SyncDirection};
+use npu::amdxdna::{BufferDesc, Context, ContextDesc, HwContextDesc, Memory, SyncDirection};
 
 fn context() -> Option<Context> {
     match Context::init(ContextDesc::default()) {
