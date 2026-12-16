@@ -41,8 +41,9 @@ impl Config {
         let int = |key: &str| {
             json[key]
                 .as_u64()
+                .filter(|&v| v > 0)
                 .map(|v| v as usize)
-                .ok_or(key.to_string())
+                .ok_or(format!("{path:?}: no {key}"))
         };
         let (hidden, heads) = (int("hidden_size")?, int("num_attention_heads")?);
         Ok(Self {
@@ -219,7 +220,7 @@ impl Chat {
         };
         // The start of every prompt, the system's, read now: questions read
         // only their own tokens.
-        let head = chat.tokenizer.encode(template("").0.as_str());
+        let head = chat.tokenizer.encode(&head());
         chat.cache(&head);
         Ok(chat)
     }
@@ -235,11 +236,13 @@ impl Chat {
     }
 
     /// The tokens of the prompt of `question`, with room in the caches for
-    /// an answer of `max` tokens and the rows past it of a run.
+    /// an answer of `max` tokens and the rows past it of a run. A question
+    /// too long for them loses its end.
     fn prompt(&self, question: &str, max: usize) -> Vec<u32> {
-        let (head, tail) = template(question);
-        let mut ids = self.tokenizer.encode(&format!("{head}{tail}"));
-        ids.truncate(CONTEXT - max - PROMPT);
+        let tail = self.tokenizer.encode(TAIL);
+        let mut ids = self.tokenizer.encode(&format!("{}{question}", head()));
+        ids.truncate(CONTEXT - max - PROMPT - tail.len());
+        ids.extend(tail);
         ids
     }
 
@@ -376,11 +379,11 @@ impl Chat {
     }
 }
 
-/// The chat template around `question`: the part up to the question, which
-/// every prompt starts with, and the rest.
-fn template(question: &str) -> (String, String) {
-    (
-        format!("<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n"),
-        format!("{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
-    )
+/// The chat template up to the question, which every prompt starts with.
+fn head() -> String {
+    format!("<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n")
 }
+
+/// The chat template past the question. It starts with a special token,
+/// so its tokens are the same whatever comes before.
+const TAIL: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";

@@ -21,21 +21,28 @@ pub struct Tokenizer {
 impl Tokenizer {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path:?}: {e}"))?;
-        let json: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let model = &json["model"];
-        if model["type"] != "BPE" {
+        let json: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{path:?}: {e}"))?;
+        if json["model"]["type"] != "BPE" {
             return Err(format!("{path:?}: not BPE"));
         }
+        Self::parse(&json).ok_or_else(|| format!("{path:?}: malformed tokens or merges"))
+    }
+
+    fn parse(json: &Value) -> Option<Self> {
+        // Tokens are in a table by their ids.
+        const MOST: u64 = 1 << 24;
+        let number = |id: &Value| Some(id.as_u64().filter(|&id| id < MOST)? as u32);
+        let model = &json["model"];
         let mut ids = HashMap::new();
-        for (token, id) in model["vocab"].as_object().unwrap() {
-            ids.insert(token.clone(), id.as_u64().unwrap() as u32);
+        for (token, id) in model["vocab"].as_object()? {
+            ids.insert(token.clone(), number(id)?);
         }
         let mut specials = Vec::new();
-        for added in json["added_tokens"].as_array().unwrap() {
-            let content = added["content"].as_str().unwrap().to_string();
-            let id = added["id"].as_u64().unwrap() as u32;
-            ids.insert(content.clone(), id);
-            specials.push((content, id));
+        for added in json["added_tokens"].as_array()? {
+            let content = added["content"].as_str().filter(|s| !s.is_empty())?;
+            let id = number(&added["id"])?;
+            ids.insert(content.to_string(), id);
+            specials.push((content.to_string(), id));
         }
         specials.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
         let count = ids.values().max().map_or(0, |&id| id as usize + 1);
@@ -43,16 +50,16 @@ impl Tokenizer {
         for (token, &id) in ids.iter() {
             tokens[id as usize] = token.clone();
         }
-        let ranks = (model["merges"].as_array().unwrap().iter())
+        let ranks = (model["merges"].as_array()?.iter())
             .enumerate()
             .map(|(rank, merge)| {
                 let pair = match *merge {
-                    Value::String(ref s) => s.split_once(' ').unwrap(),
-                    _ => (merge[0].as_str().unwrap(), merge[1].as_str().unwrap()),
+                    Value::String(ref s) => s.split_once(' ')?,
+                    _ => (merge[0].as_str()?, merge[1].as_str()?),
                 };
-                ((pair.0.to_string(), pair.1.to_string()), rank)
+                Some(((pair.0.to_string(), pair.1.to_string()), rank))
             })
-            .collect();
+            .collect::<Option<_>>()?;
 
         // GPT-2's map: printable bytes stand for themselves, others are moved
         // past 255 in order.
@@ -68,7 +75,7 @@ impl Tokenizer {
             };
         }
         let char_bytes = (0..=255u8).map(|b| (byte_chars[b as usize], b)).collect();
-        Ok(Self {
+        Some(Self {
             ids,
             tokens,
             ranks,
