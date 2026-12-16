@@ -130,6 +130,25 @@ struct Part {
     rows: usize,
 }
 
+impl Part {
+    /// The bytes of the pool that it takes.
+    fn span(&self) -> Range {
+        (self.offset, (self.rows - 1) * self.stride + self.words * 4)
+    }
+
+    /// Whether it takes bytes that `other` takes: of rows of one stride, only
+    /// where their columns overlap too.
+    fn crosses(&self, other: &Part) -> bool {
+        let rows = |p: &Part| p.rows > 1 && p.offset % p.stride + p.words * 4 <= p.stride;
+        let columns = |p: &Part| (p.offset % p.stride, p.words * 4);
+        overlap(self.span(), other.span())
+            && (self.stride != other.stride
+                || !rows(self)
+                || !rows(other)
+                || overlap(columns(self), columns(other)))
+    }
+}
+
 /// Parts of an operation's output, with the words and writers of each half.
 fn parts(operation: &Operation) -> (Vec<Part>, [usize; 2], [u8; 2]) {
     let (mut parts, mut words, mut writers) = (Vec::new(), [0; 2], [0; 2]);
@@ -183,11 +202,6 @@ impl Entry {
             streamed: streamed(operation).collect(),
         }
     }
-
-    /// The bytes of the pool that a part of the output takes.
-    fn span(&self, part: &Part) -> Range {
-        (part.offset, (part.rows - 1) * part.stride + part.words * 4)
-    }
 }
 
 /// Where values of the pool are in the latest output with any of them, of
@@ -202,7 +216,7 @@ fn find(
     let start = entries.len().saturating_sub(window);
     for (index, entry) in entries.iter().enumerate().skip(start).rev() {
         let mut parts: Vec<Part> = (entry.parts.iter())
-            .filter(|p| overlap(entry.span(p), range))
+            .filter(|p| overlap(p.span(), range))
             .copied()
             .collect();
         if parts.is_empty() {
@@ -354,28 +368,40 @@ fn plan_within(
     };
     let streams: Vec<Range> = entries.iter().flat_map(|e| e.streamed.clone()).collect();
     let mut planned = Vec::with_capacity(operations.len());
-    let (mut loads, mut writes, mut reads) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut loads, mut writes, mut reads) = (Vec::new(), Vec::<(usize, Part)>::new(), Vec::new());
     for (index, entry) in entries.into_iter().enumerate() {
         let written: Vec<bool> = (entry.parts.iter())
             .map(|p| {
-                let range = entry.span(p);
+                let range = p.span();
                 let needed = |ranges: &[Range]| ranges.iter().any(|&r| overlap(r, range));
                 entry.load.is_none()
                     && (needed(host) || needed(states) || needed(&loaded) || needed(&streams))
             })
             .collect();
         let depends = (writes.iter().rev())
-            .find(|&&(_, w)| entry.streamed.iter().any(|&r| overlap(whole(r), w)))
+            .find(|(_, w)| entry.streamed.iter().any(|&r| overlap(whole(r), w.span())))
             .map(|&(j, _)| index - j);
-        let out_ranges: Vec<Range> = (entry.parts.iter().zip(&written))
+        // Parts in a state count as the whole state.
+        let outputs: Vec<Part> = (entry.parts.iter().zip(&written))
             .filter(|p| *p.1)
-            .map(|(p, _)| whole(entry.span(p)))
+            .map(|(p, _)| match whole(p.span()) {
+                (offset, bytes) if (offset, bytes) != p.span() => Part {
+                    offset,
+                    words: bytes.div_ceil(4),
+                    rows: 1,
+                    ..*p
+                },
+                _ => *p,
+            })
             .collect();
-        let after = (writes.iter().chain(&reads))
-            .filter(|&&(_, r)| out_ranges.iter().any(|&w| overlap(w, r)))
-            .map(|&(j, _)| index - j)
-            .min();
-        writes.extend(out_ranges.into_iter().map(|w| (index, w)));
+        let rewritten = (writes.iter())
+            .filter(|(_, w)| outputs.iter().any(|o| o.crosses(w)))
+            .map(|&(j, _)| j);
+        let read = (reads.iter())
+            .filter(|&&(_, r)| outputs.iter().any(|o| overlap(o.span(), r)))
+            .map(|&(j, _)| j);
+        let after = rewritten.chain(read).max().map(|j| index - j);
+        writes.extend(outputs.into_iter().map(|o| (index, o)));
         reads.extend(entry.streamed.iter().map(|&r| (index, whole(r))));
         let sources = (entry.sources.iter())
             .map(|&(source, first, words)| Source {
@@ -800,4 +826,27 @@ fn encode(
     p.start_dma(writer, Direction::MM2S, 1, first, 1, false);
     p.start_dma(shim, Direction::S2MM, 0, SHIM_WRITER_BDS[0], 1, true);
     streams
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Part;
+
+    #[test]
+    fn crosses() {
+        // Columns of 64 words of rows of 2 KiB, as products write them.
+        let part = |offset, words, stride, rows| Part {
+            offset,
+            words,
+            position: 0,
+            stride,
+            rows,
+        };
+        let left = part(4096, 64, 2048, 100);
+        assert!(!left.crosses(&part(4096 + 256, 64, 2048, 100)));
+        assert!(left.crosses(&part(4096 + 128, 64, 2048, 100)));
+        assert!(left.crosses(&part(4096 + 256, 64, 1024, 100)));
+        assert!(left.crosses(&part(4096 + 256, 64, 0, 1)));
+        assert!(!left.crosses(&part(4096 + 100 * 2048, 512, 2048, 2)));
+    }
 }
