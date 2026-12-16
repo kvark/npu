@@ -188,12 +188,17 @@ impl Weights {
         session: &mut Session,
         source: impl Fn(&str) -> Option<String>,
     ) -> Result<(), String> {
-        let parameters: Vec<(String, TensorType)> = (session.graph().nodes().iter())
-            .filter_map(|node| match node.op {
-                Op::Parameter { ref name } => Some((name.clone(), node.ty.clone())),
-                _ => None,
-            })
-            .collect();
+        let mut seen = HashSet::new();
+        let mut parameters: Vec<(String, TensorType)> = Vec::new();
+        for entry in 0..session.entry_count() {
+            for node in session.graph_of(entry).nodes() {
+                if let Op::Parameter { ref name } = node.op
+                    && seen.insert(name.clone())
+                {
+                    parameters.push((name.clone(), node.ty.clone()));
+                }
+            }
+        }
         for (name, ty) in parameters {
             let Some(tensor) = source(&name) else {
                 continue;
@@ -295,7 +300,10 @@ impl Weights {
     /// loading converts nothing, and the tensors of `read` as they are.
     fn save(&mut self, sessions: &[&Session], read: &[&str], path: &Path) -> Result<(), String> {
         let mut types = HashMap::new();
-        for node in sessions.iter().flat_map(|s| s.graph().nodes()) {
+        for node in sessions
+            .iter()
+            .flat_map(|s| (0..s.entry_count()).flat_map(|e| s.graph_of(e).nodes()))
+        {
             if let Op::Parameter { ref name } = node.op
                 && types
                     .insert(name.clone(), node.ty.dtype)

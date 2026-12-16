@@ -1,10 +1,10 @@
-//! Qwen3 (and Llama-like models), in the npu IR: a graph of many tokens
-//! that reads the prompt, whose caches a graph of one token then takes
-//! over, generating.
+//! Qwen3 (and Llama-like models), in the npu IR: one multi-entry session
+//! whose prompt entry reads many tokens at a time and whose decode entry
+//! generates one token at a time, sharing weights and KV caches.
 
 use std::path::Path;
 
-use npu::{DType, Graph, NodeId, Session, TensorType};
+use npu::{DType, Graph, NodeId, Session, SessionDesc, TensorType};
 use serde_json::Value;
 
 use crate::{
@@ -63,8 +63,8 @@ impl Config {
 }
 
 /// The model for `tokens` tokens per run, its matrices of `matrices` type:
-/// the logits of the last token if `logits`, otherwise the caches of every
-/// layer, keys then values.
+/// outputs logits if `logits`, otherwise the last hidden states (updating the
+/// shared KV caches in place).
 fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
     let mut g = Graph::new();
     let weight = |g: &mut Graph, name: &str, shape: &[usize]| {
@@ -75,7 +75,6 @@ fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
     let pos = g.input("pos", TensorType::new(&[1], DType::U32));
     let embed = weight(&mut g, "model.embed_tokens.weight", &[c.vocab, c.hidden]);
     let mut x = g.gather(embed, ids);
-    let mut caches = Vec::new();
     for layer in 0..c.layers {
         let p = format!("model.layers.{layer}.");
         let linear = |g: &mut Graph, x, name: &str, outputs: usize, inputs: usize| {
@@ -112,7 +111,6 @@ fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
         let v_cache = g.state(&format!("{p}v_cache"), cache_ty);
         let k = g.write(k_cache, k, pos);
         let v = g.write(v_cache, v, pos);
-        caches.extend([k, v]);
         let a = g.attention(q, k, v, pos);
         let a = g.reshape(a, &[tokens, q_dim]);
         let o = linear(&mut g, a, "self_attn.o_proj", c.hidden, q_dim);
@@ -132,8 +130,7 @@ fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
         x = g.add(x, down);
     }
     if !logits {
-        // The last layer's output is of no use: its caches are.
-        g.set_outputs(&caches);
+        g.set_outputs(&[x]);
         return g;
     }
     let norm = weight(&mut g, "model.norm.weight", &[c.hidden]);
@@ -151,23 +148,19 @@ fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
 /// A model that answers.
 pub struct Chat {
     config: Config,
-    /// Reads the prompt, [`PROMPT`] tokens a run. On the NPU it writes the
-    /// answer too, a token a run: one session keeps one copy of the
-    /// weights, where a second session of one token would take 700 MB more
-    /// of the DSP's memory, more than an app may map, and HMX computes 16
-    /// rows at about the cost of one (with fewer, the matrix products leave
-    /// HMX).
-    prompt: Session,
-    /// Writes the answer, of one token a run, where the CPU runs the model:
-    /// its time grows with the rows.
-    answering: Option<Session>,
+    /// Multi-entry session sharing weights and KV caches: entry 0 reads the
+    /// prompt (`PROMPT` tokens a run), and entry 1 generates one token a run.
+    /// On Android's Hexagon HMX, a single `PROMPT`-token entry is kept because
+    /// 1-token matmuls leave HMX and would require a second copy of weights in
+    /// DSP memory.
+    model: Session,
     pub tokenizer: Tokenizer,
     stops: Vec<u32>,
-    /// The tokens whose caches the session that reads prompts holds, from
-    /// the first row: a prompt that starts with them reads only the rest.
-    /// Answers write only rows past their prompt.
+    /// The tokens whose caches the session holds, from the first row: a prompt
+    /// that starts with them reads only the rest. Answers write only rows past
+    /// their prompt.
     cached: Vec<u32>,
-    /// The token after `cached`, where the NPU read their last row.
+    /// The token after `cached`, where a single-entry session read their last row.
     following: Option<u32>,
 }
 
@@ -179,7 +172,11 @@ pub const SYSTEM: &str = "You are a helpful voice assistant running on a phone. 
 impl Chat {
     /// Whether the NPU runs the model.
     pub fn on_npu(&self) -> bool {
-        self.prompt.has_npu()
+        self.model.has_npu()
+    }
+
+    fn has_decode_entry(&self) -> bool {
+        self.model.entry_count() > 1
     }
 
     /// The model of `dir`, its matrices `int8` if `int8`. On the NPU unless
@@ -188,31 +185,41 @@ impl Chat {
         let config = Config::load(&dir.join("config.json"))?;
         let tokenizer = Tokenizer::load(&dir.join("tokenizer.json"))?;
         let matrices = if int8 { DType::Q8 } else { DType::BF16 };
-        let new = |g: Graph| match cpu {
-            true => Session::new_cpu(g),
-            false => Session::new(g),
+        let desc = SessionDesc {
+            npu: !cpu,
+            ..SessionDesc::default()
         };
-        let mut prompt = new(build(&config, PROMPT, matrices, true));
-        let mut answering = None;
-        if !prompt.has_npu() {
-            // Its caches go to the session that answers.
-            prompt = new(build(&config, PROMPT, matrices, false));
-            answering = Some(new(build(&config, 1, matrices, true)));
-        }
+        let mut model = if cfg!(target_os = "android") && !cpu {
+            let one = Session::try_with_desc(build(&config, PROMPT, matrices, true), &desc)?;
+            if one.has_npu() {
+                one
+            } else {
+                Session::try_with_graphs(
+                    vec![
+                        build(&config, PROMPT, matrices, false),
+                        build(&config, 1, matrices, true),
+                    ],
+                    &desc,
+                )?
+            }
+        } else {
+            Session::try_with_graphs(
+                vec![
+                    build(&config, PROMPT, matrices, false),
+                    build(&config, 1, matrices, true),
+                ],
+                &desc,
+            )?
+        };
         let mut weights = Weights::open(dir)?;
-        let same = |name: &str| Some(name.to_string());
-        weights.bind(&mut prompt, same)?;
-        if let Some(answering) = &mut answering {
-            weights.bind(answering, same)?;
-        }
+        weights.bind(&mut model, |name| Some(name.to_string()))?;
         let stops = ["<|im_end|>", "<|endoftext|>"]
             .iter()
             .filter_map(|s| tokenizer.id(s))
             .collect();
         let mut chat = Self {
             config,
-            prompt,
-            answering,
+            model,
             tokenizer,
             stops,
             cached: Vec::new(),
@@ -226,13 +233,9 @@ impl Chat {
     }
 
     /// Writes the model of `from` into `to`, its weights in the types its
-    /// sessions take; see [`crate::weights::convert`].
+    /// session takes; see [`crate::weights::convert`].
     pub fn save(&self, from: &Path, to: &Path) -> Result<(), String> {
-        let sessions: Vec<&Session> = [Some(&self.prompt), self.answering.as_ref()]
-            .into_iter()
-            .flatten()
-            .collect();
-        crate::weights::convert(from, to, &sessions, &[])
+        crate::weights::convert(from, to, &[&self.model], &[])
     }
 
     /// The tokens of the prompt of `question`, with room in the caches for
@@ -251,9 +254,10 @@ impl Chat {
     /// start reads only the rest.
     pub fn prepare(&mut self, question: &str) {
         let ids = self.prompt(question, ANSWER);
-        match self.answering {
-            None => _ = self.cache(&ids),
-            Some(_) => _ = self.cache(&ids[..ids.len() - 1]),
+        if self.has_decode_entry() {
+            _ = self.cache(&ids[..ids.len() - 1]);
+        } else {
+            _ = self.cache(&ids);
         }
     }
 
@@ -271,8 +275,8 @@ impl Chat {
     }
 
     /// Writes the caches of `ids`, from the first that the caches do not
-    /// hold, or from the last. Returns where it started, and on the NPU,
-    /// the token after the last.
+    /// hold, or from the last. Returns where it started, and for a
+    /// single-entry session, the token after the last.
     fn cache(&mut self, ids: &[u32]) -> (usize, Option<u32>) {
         let same = (self.cached.iter().zip(ids))
             .take_while(|(a, b)| a == b)
@@ -286,13 +290,11 @@ impl Chat {
         let mut token = None;
         for start in (from..ids.len()).step_by(PROMPT) {
             let chunk = &ids[start..ids.len().min(start + PROMPT)];
-            token = match self.answering {
-                None => Some(self.next(chunk, start)),
-                Some(_) => {
-                    self.read(chunk, start);
-                    None
-                }
-            };
+            if self.has_decode_entry() {
+                self.read(chunk, start);
+            } else {
+                token = Some(self.next(chunk, start));
+            }
         }
         self.cached.truncate(from);
         self.cached.extend(&ids[from..]);
@@ -300,13 +302,14 @@ impl Chat {
         (from, token)
     }
 
-    /// Runs the session that reads prompts on `tokens` from `pos`.
+    /// Runs entry 0 on `tokens` from `pos`.
     fn read(&mut self, tokens: &[u32], pos: usize) {
         let mut chunk = tokens.to_vec();
         chunk.resize(PROMPT, 0);
-        self.prompt.set("tokens", &chunk);
-        self.prompt.set("pos", &[pos as u32]);
-        self.prompt.run();
+        let mut prompt = self.model.entry(0);
+        prompt.set("tokens", &chunk);
+        prompt.set("pos", &[pos as u32]);
+        prompt.run();
     }
 
     /// The answer to `question`, of at most `max` tokens, each piece of text
@@ -321,25 +324,14 @@ impl Chat {
         let max = max.min(ANSWER);
         let ids = &self.prompt(question, max);
         // The prompt in runs of many tokens, from what the caches lack.
-        let (from, mut token) = if self.answering.is_none() {
+        let (from, mut token) = if !self.has_decode_entry() {
             let (from, token) = self.cache(ids);
             (from, token.unwrap())
         } else {
-            // All but the last token, whose caches the session that
-            // answers takes; it continues from the last.
+            // All but the last token into the shared KV caches; entry 1 then
+            // reads the last token and continues generating.
             let read = ids.len() - 1;
             let (from, _) = self.cache(&ids[..read]);
-            let answering = self.answering.as_mut().unwrap();
-            let row = self.config.kv_heads * self.config.head_dim * 4;
-            for (i, name) in (0..self.config.layers)
-                .flat_map(|l| ["k", "v"].map(|p| format!("model.layers.{l}.{p}_cache")))
-                .enumerate()
-            {
-                let cache = self.prompt.output::<f32>(i);
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(cache.as_ptr() as *const u8, read * row) };
-                answering.set_bytes_at(&name, 0, bytes);
-            }
             (from, self.next(&ids[read..], read))
         };
         let mut utf8 = Utf8::default();
@@ -359,20 +351,18 @@ impl Chat {
 
     /// Runs `tokens` from `pos`, and returns the token after the last.
     fn next(&mut self, tokens: &[u32], pos: usize) -> u32 {
-        let session = match &mut self.answering {
-            Some(answering) => {
-                answering.set("tokens", tokens);
-                answering.set("pos", &[pos as u32]);
-                answering.run();
-                answering
-            }
-            None => {
-                self.read(tokens, pos);
-                &mut self.prompt
-            }
+        let entry = if self.has_decode_entry() {
+            let mut decode = self.model.entry(1);
+            decode.set("tokens", tokens);
+            decode.set("pos", &[pos as u32]);
+            decode.run();
+            1
+        } else {
+            self.read(tokens, pos);
+            0
         };
         let (vocab, row) = (self.config.vocab, tokens.len() - 1);
-        let logits = &session.output::<f32>(0)[row * vocab..(row + 1) * vocab];
+        let logits = &self.model.output_of::<f32>(entry, 0)[row * vocab..(row + 1) * vocab];
         (0..vocab)
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
             .unwrap() as u32

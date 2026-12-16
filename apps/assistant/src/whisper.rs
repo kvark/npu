@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use npu::{DType, Graph, NodeId, Session, TensorType};
+use npu::{DType, Graph, NodeId, Session, SessionDesc, TensorType};
 use serde_json::Value;
 
 use crate::{mel::Mel, tokenizer::Tokenizer, weights::Weights};
@@ -231,6 +231,9 @@ fn decoder(c: &Config, frames: usize, matrices: DType) -> Graph {
 pub struct Whisper {
     config: Config,
     mel: Mel,
+    /// One multi-entry session holding `(encoder, decoder)` entry pairs for
+    /// each size in [`Self::sizes`], sharing all weights and decoder caches.
+    model: Session,
     /// From the shortest audio to the longest.
     sizes: Vec<Size>,
     pub tokenizer: Tokenizer,
@@ -248,12 +251,10 @@ pub const LANGUAGES: [&str; 2] = ["<|en|>", "<|ru|>"];
 /// The encoder's positions, which the host adds.
 const POSITIONS: &str = "model.encoder.embed_positions.weight";
 
-/// The encoder and the decoder for audio of up to `frames`.
+/// Audio length and positional embeddings for one `(encoder, decoder)` pair.
 struct Size {
     frames: usize,
     positions: Vec<f32>,
-    encoder: Session,
-    decoder: Session,
 }
 
 /// Frames of the shorter size, for questions of up to 5 s: the encoder's
@@ -276,26 +277,24 @@ impl Whisper {
             return Err(format!("{frames} frames, not 1 to {most}"));
         }
         let mut sizes = Vec::new();
+        let mut graphs = Vec::new();
         for frames in [SHORT.min(frames), frames] {
             if sizes.last().is_some_and(|s: &Size| s.frames == frames) {
                 continue;
             }
-            let new = |g: Graph| match cpu {
-                true => Session::new_cpu(g),
-                false => Session::new(g),
-            };
-            let mut encoder = new(self::encoder(&config, frames, DType::BF16));
-            let mut decoder = new(self::decoder(&config, frames, DType::BF16));
-            let same = |name: &str| Some(name.to_string());
-            weights.bind(&mut encoder, same)?;
-            weights.bind(&mut decoder, same)?;
+            graphs.push(self::encoder(&config, frames, DType::BF16));
+            graphs.push(self::decoder(&config, frames, DType::BF16));
             sizes.push(Size {
                 frames,
                 positions: positions[..frames * config.width].to_vec(),
-                encoder,
-                decoder,
             });
         }
+        let desc = SessionDesc {
+            npu: !cpu,
+            ..SessionDesc::default()
+        };
+        let mut model = Session::try_with_graphs(graphs, &desc)?;
+        weights.bind(&mut model, |name| Some(name.to_string()))?;
         // A model of one language forces no language's token.
         let all: Vec<u32> = LANGUAGES.iter().filter_map(|l| tokenizer.id(l)).collect();
         let languages = match config.forced.iter().any(|t| all.contains(t)) {
@@ -305,6 +304,7 @@ impl Whisper {
         Ok(Self {
             mel: Mel::new(config.bands),
             config,
+            model,
             sizes,
             tokenizer,
             languages,
@@ -313,12 +313,9 @@ impl Whisper {
     }
 
     /// Writes the model of `from` into `to`, its weights in the types its
-    /// sessions take; see [`crate::weights::convert`].
+    /// session takes; see [`crate::weights::convert`].
     pub fn save(&self, from: &Path, to: &Path) -> Result<(), String> {
-        let sessions: Vec<&Session> = (self.sizes.iter())
-            .flat_map(|s| [&s.encoder, &s.decoder])
-            .collect();
-        crate::weights::convert(from, to, &sessions, &[POSITIONS])
+        crate::weights::convert(from, to, &[&self.model], &[POSITIONS])
     }
 
     /// Seconds of audio it hears at most.
@@ -326,9 +323,9 @@ impl Whisper {
         self.sizes.last().unwrap().frames as f32 / 50.0
     }
 
-    /// Whether the NPU runs every encoder and decoder.
+    /// Whether the NPU runs the model.
     pub fn on_npu(&self) -> bool {
-        (self.sizes.iter()).all(|s| s.encoder.has_npu() && s.decoder.has_npu())
+        self.model.has_npu()
     }
 
     /// The text of `audio`, at 16 kHz.
@@ -339,29 +336,35 @@ impl Whisper {
         // The shortest size the audio fits, or the longest.
         let frames = audio.len().div_ceil(crate::wav::RATE / 50);
         let last = self.sizes.len() - 1;
-        let size = (self.sizes.iter_mut().position(|s| s.frames >= frames)).unwrap_or(last);
-        let size = &mut self.sizes[size];
+        let size_index = (self.sizes.iter().position(|s| s.frames >= frames)).unwrap_or(last);
+        let (enc, dec) = (2 * size_index, 2 * size_index + 1);
+        let size = &self.sizes[size_index];
         let mel = self.mel.compute(audio, 2 * size.frames);
         let mel_time = start.elapsed();
-        size.encoder.set("mel", &mel);
-        size.encoder.set("positions", &size.positions);
-        size.encoder.run();
+        {
+            let mut encoder = self.model.entry(enc);
+            encoder.set("mel", &mel);
+            encoder.set("positions", &size.positions);
+            encoder.run();
+        }
         log::debug!(
             "mel {mel_time:?}, encoder of {} frames {:?} ({} of its operations on the CPU, decoder {})",
             size.frames,
             start.elapsed() - mel_time,
-            size.encoder.cpu_nodes(),
-            size.decoder.cpu_nodes(),
+            self.model.cpu_nodes_of(enc),
+            self.model.cpu_nodes_of(dec),
         );
         let start = std::time::Instant::now();
         for layer in 0..c.decoder_layers {
             for (i, part) in ["k", "v"].iter().enumerate() {
-                let values = size.encoder.output::<f32>(2 * layer + i);
-                size.decoder.set(&format!("cross.{layer}.{part}"), values);
+                let values = self.model.output_of::<f32>(enc, 2 * layer + i).to_vec();
+                self.model
+                    .entry(dec)
+                    .set(&format!("cross.{layer}.{part}"), &values);
             }
         }
-        let decoder = &mut size.decoder;
-        decoder.reset();
+        self.model.reset();
+        let mut decoder = self.model.entry(dec);
         let mut prompt = vec![c.start];
         prompt.extend(&c.forced);
         // The language's place in the prompt, where the model knows many:
