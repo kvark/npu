@@ -431,9 +431,6 @@ impl Backend {
             plans.push(plan);
             all_refusals.push(refusals);
         }
-        if runs.is_empty() {
-            return (vec![Vec::new(); graphs.len()], None);
-        }
         (
             all_unstored,
             Some(Prepared {
