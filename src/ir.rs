@@ -6,7 +6,7 @@
 //! Values that outlive a run, like a KV cache, are [`Op::State`] nodes,
 //! updated through [`Op::Write`].
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 pub type NodeId = u32;
 
@@ -481,6 +481,407 @@ impl Graph {
 
     pub fn set_outputs(&mut self, outputs: &[NodeId]) {
         self.outputs = outputs.to_vec();
+    }
+
+    /// Root node whose storage `id` aliases (following [`Op::alias`]).
+    pub(crate) fn storage(&self, mut id: NodeId) -> NodeId {
+        while let Some(input) = self.node(id).op.alias() {
+            id = self.node(id).inputs[input];
+        }
+        id
+    }
+
+    /// Consumers of each node, in node order.
+    pub(crate) fn users(&self) -> Vec<Vec<NodeId>> {
+        let mut users = vec![Vec::new(); self.nodes.len()];
+        for (id, node) in self.nodes.iter().enumerate() {
+            for &input in &node.inputs {
+                users[input as usize].push(id as NodeId);
+            }
+        }
+        users
+    }
+
+    /// Checks structural, type, and shape invariants of the graph.
+    pub fn validate(&self) -> Result<(), String> {
+        let count = self.nodes.len();
+        let mut names = HashSet::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            let id = index as NodeId;
+            let err = |msg: String| Err(format!("node %{id}: {msg}"));
+            let shape = &node.ty.shape[..];
+            if shape.contains(&0) {
+                return err(format!("zero dimension in shape {shape:?}"));
+            }
+            if node.ty.dtype == DType::Q8 && shape.is_empty() {
+                return err("Q8 tensor cannot be scalar".into());
+            }
+            if node.ty.dtype == DType::Q4
+                && shape.last().is_none_or(|&d| !d.is_multiple_of(Q4_BLOCK))
+            {
+                return err(format!(
+                    "Q4 last dimension must be a multiple of {Q4_BLOCK}, got {shape:?}"
+                ));
+            }
+            for &input in &node.inputs {
+                if input as usize >= index {
+                    return err(format!("input %{input} is out of topological order"));
+                }
+            }
+            let expect = |n: usize| {
+                if node.inputs.len() == n {
+                    Ok(())
+                } else {
+                    err(format!("expected {n} inputs, got {}", node.inputs.len()))
+                }
+            };
+            let check_pos = |pos: NodeId| {
+                let ty = self.ty(pos);
+                if ty.dtype != DType::U32 || ty.num_elements() == 0 {
+                    err(format!("position %{pos} must be non-empty U32, got {ty}"))
+                } else {
+                    Ok(())
+                }
+            };
+            let check_window = |side: usize, size: usize, stride: usize, pad: usize| {
+                if size == 0 || stride == 0 || size > side + 2 * pad {
+                    Err(format!(
+                        "node %{id}: invalid window {size} stride {stride} padding {pad} for side {side}"
+                    ))
+                } else {
+                    Ok((side + 2 * pad - size) / stride + 1)
+                }
+            };
+            match node.op {
+                Op::Input { ref name } | Op::Parameter { ref name } | Op::State { ref name } => {
+                    expect(0)?;
+                    if !names.insert(name.as_str()) {
+                        return err(format!("duplicate name '{name}'"));
+                    }
+                }
+                Op::Constant { ref data } => {
+                    expect(0)?;
+                    if data.len() != node.ty.size() {
+                        return err(format!("constant has {} bytes for {}", data.len(), node.ty));
+                    }
+                }
+                Op::Reshape => {
+                    expect(1)?;
+                    let x = self.ty(node.inputs[0]);
+                    if x.dtype != node.ty.dtype
+                        || x.num_elements() != node.ty.num_elements()
+                        || x.size() != node.ty.size()
+                    {
+                        return err(format!("cannot reshape {x} to {}", node.ty));
+                    }
+                }
+                Op::Cast => {
+                    expect(1)?;
+                    let x = self.ty(node.inputs[0]);
+                    if !x.dtype.is_float() || !node.ty.dtype.is_float() || x.shape != node.ty.shape
+                    {
+                        return err(format!("cannot cast {x} to {}", node.ty));
+                    }
+                }
+                Op::Broadcast => {
+                    expect(1)?;
+                    let x = self.ty(node.inputs[0]);
+                    let fits = x.dtype.is_float()
+                        && x.dtype == node.ty.dtype
+                        && x.shape.len() == shape.len()
+                        && x.shape.iter().zip(shape).all(|(&a, &b)| a == b || a == 1);
+                    if !fits {
+                        return err(format!("cannot broadcast {x} to {}", node.ty));
+                    }
+                }
+                Op::Permute { ref perm } => {
+                    expect(1)?;
+                    let x = self.ty(node.inputs[0]);
+                    let mut sorted = perm.clone();
+                    sorted.sort_unstable();
+                    let valid = x.dtype.is_float()
+                        && x.dtype == node.ty.dtype
+                        && sorted.iter().copied().eq(0..x.shape.len())
+                        && perm
+                            .iter()
+                            .map(|&axis| x.shape[axis])
+                            .eq(shape.iter().copied());
+                    if !valid {
+                        return err(format!("cannot permute {x} by {perm:?} to {}", node.ty));
+                    }
+                }
+                Op::Concat { axis } => {
+                    if node.inputs.is_empty() {
+                        return err("concat requires at least one input".into());
+                    }
+                    let first = self.ty(node.inputs[0]);
+                    if !first.dtype.is_float()
+                        || first.dtype != node.ty.dtype
+                        || axis >= first.shape.len()
+                    {
+                        return err(format!("invalid concat of {first} along axis {axis}"));
+                    }
+                    let mut expected = first.shape.clone();
+                    expected[axis] = 0;
+                    for &input in &node.inputs {
+                        let ty = self.ty(input);
+                        let same = ty.dtype == first.dtype
+                            && ty.shape.len() == expected.len()
+                            && ty
+                                .shape
+                                .iter()
+                                .zip(&expected)
+                                .enumerate()
+                                .all(|(i, (a, b))| i == axis || a == b);
+                        if !same {
+                            return err(format!("incompatible concat input {ty}"));
+                        }
+                        expected[axis] += ty.shape[axis];
+                    }
+                    if expected != *shape {
+                        return err(format!("concat shape {shape:?}, expected {expected:?}"));
+                    }
+                }
+                Op::Slice { axis, start } => {
+                    expect(1)?;
+                    let x = self.ty(node.inputs[0]);
+                    let valid = x.dtype.is_float()
+                        && x.dtype == node.ty.dtype
+                        && axis < x.shape.len()
+                        && shape.len() == x.shape.len()
+                        && start + shape[axis] <= x.shape[axis]
+                        && x.shape
+                            .iter()
+                            .zip(shape)
+                            .enumerate()
+                            .all(|(i, (a, b))| i == axis || a == b);
+                    if !valid {
+                        return err(format!(
+                            "cannot slice {x} along axis {axis} from {start} to {}",
+                            node.ty
+                        ));
+                    }
+                }
+                Op::Gather => {
+                    expect(2)?;
+                    let (table, ids) = (self.ty(node.inputs[0]), self.ty(node.inputs[1]));
+                    let (&[_, d], &[n]) = (&table.shape[..], &ids.shape[..]) else {
+                        return err(format!("gather of {table} by {ids}"));
+                    };
+                    if ids.dtype != DType::U32 || node.ty.dtype != DType::F32 || shape != [n, d] {
+                        return err(format!("invalid gather output {}", node.ty));
+                    }
+                }
+                Op::MatMul { transpose_b } => {
+                    expect(2)?;
+                    let (a, b) = (self.ty(node.inputs[0]), self.ty(node.inputs[1]));
+                    let rank = a.shape.len();
+                    if !a.dtype.is_float()
+                        || node.ty.dtype != a.dtype
+                        || rank < 2
+                        || b.shape.len() != rank
+                        || a.shape[..rank - 2] != b.shape[..rank - 2]
+                    {
+                        return err(format!("cannot matmul {a} by {b} to {}", node.ty));
+                    }
+                    let (bk, n) = match transpose_b {
+                        true => (b.shape[rank - 1], b.shape[rank - 2]),
+                        false => (b.shape[rank - 2], b.shape[rank - 1]),
+                    };
+                    let mut expected = a.shape.clone();
+                    expected[rank - 1] = n;
+                    if a.shape[rank - 1] != bk || expected != *shape {
+                        return err(format!("matmul shape mismatch: {a} x {b} -> {}", node.ty));
+                    }
+                }
+                Op::Add | Op::Mul => {
+                    expect(2)?;
+                    let (a, b) = (self.ty(node.inputs[0]), self.ty(node.inputs[1]));
+                    if !a.dtype.is_float()
+                        || !b.dtype.is_float()
+                        || node.ty != *a
+                        || !a.shape.ends_with(&b.shape)
+                    {
+                        return err(format!(
+                            "incompatible {:?} inputs {a}, {b} -> {}",
+                            node.op, node.ty
+                        ));
+                    }
+                }
+                Op::Unary(_) | Op::Affine { .. } => {
+                    expect(1)?;
+                    let x = self.ty(node.inputs[0]);
+                    if !x.dtype.is_float() || node.ty != *x {
+                        return err(format!("invalid {:?} of {x} -> {}", node.op, node.ty));
+                    }
+                }
+                Op::Reduce(_) => {
+                    expect(1)?;
+                    let x = self.ty(node.inputs[0]);
+                    if !x.dtype.is_float() || x.shape.is_empty() || node.ty.dtype != x.dtype {
+                        return err(format!("invalid reduce of {x} -> {}", node.ty));
+                    }
+                    let mut expected = x.shape.clone();
+                    *expected.last_mut().unwrap() = 1;
+                    if expected != *shape {
+                        return err(format!("reduce shape {shape:?}, expected {expected:?}"));
+                    }
+                }
+                Op::RmsNorm { .. } => {
+                    expect(2)?;
+                    let (x, w) = (self.ty(node.inputs[0]), self.ty(node.inputs[1]));
+                    if !x.dtype.is_float()
+                        || !w.dtype.is_float()
+                        || node.ty != *x
+                        || x.shape.last().is_none()
+                        || x.shape.last() != w.shape.last()
+                    {
+                        return err(format!("invalid rms_norm of {x}, {w} -> {}", node.ty));
+                    }
+                }
+                Op::LayerNorm { .. } => {
+                    expect(3)?;
+                    let (x, w, b) = (
+                        self.ty(node.inputs[0]),
+                        self.ty(node.inputs[1]),
+                        self.ty(node.inputs[2]),
+                    );
+                    if !x.dtype.is_float()
+                        || !w.dtype.is_float()
+                        || *w != *b
+                        || node.ty != *x
+                        || x.shape.last().is_none()
+                        || x.shape.last() != w.shape.last()
+                    {
+                        return err(format!(
+                            "invalid layer_norm of {x}, {w}, {b} -> {}",
+                            node.ty
+                        ));
+                    }
+                }
+                Op::Im2col { kernel, stride } => {
+                    expect(1)?;
+                    let x = self.ty(node.inputs[0]);
+                    let &[l, c] = &x.shape[..] else {
+                        return err(format!("im2col input must be [L, C], got {x}"));
+                    };
+                    let rows = check_window(l, kernel, stride, kernel / 2)?;
+                    if !x.dtype.is_float()
+                        || node.ty.dtype != x.dtype
+                        || shape != [rows, kernel * c]
+                    {
+                        return err(format!("invalid im2col output {}", node.ty));
+                    }
+                }
+                Op::Rope { .. } => {
+                    expect(2)?;
+                    let x = self.ty(node.inputs[0]);
+                    check_pos(node.inputs[1])?;
+                    if !x.dtype.is_float() || x.shape.len() != 3 || node.ty != *x {
+                        return err(format!("invalid rope of {x} -> {}", node.ty));
+                    }
+                }
+                Op::Write => {
+                    expect(3)?;
+                    let (state, value) = (self.node(node.inputs[0]), self.ty(node.inputs[1]));
+                    check_pos(node.inputs[2])?;
+                    if !matches!(state.op, Op::State { .. } | Op::Write)
+                        || !state.ty.dtype.is_float()
+                        || value.dtype != state.ty.dtype
+                        || state.ty.shape.is_empty()
+                        || value.shape.len() != state.ty.shape.len()
+                        || state.ty.shape[1..] != value.shape[1..]
+                        || value.shape[0] > state.ty.shape[0]
+                        || node.ty != state.ty
+                    {
+                        return err(format!(
+                            "invalid write of {value} into {} -> {}",
+                            state.ty, node.ty
+                        ));
+                    }
+                }
+                Op::Attention { causal, .. } => {
+                    expect(3 + causal as usize)?;
+                    if causal {
+                        check_pos(node.inputs[3])?;
+                    }
+                    let (q, k, v) = (
+                        self.ty(node.inputs[0]),
+                        self.ty(node.inputs[1]),
+                        self.ty(node.inputs[2]),
+                    );
+                    let (&[_, hq, d], &[_, hkv, dk]) = (&q.shape[..], &k.shape[..]) else {
+                        return err(format!("invalid attention inputs {q}, {k}"));
+                    };
+                    if !q.dtype.is_float()
+                        || !k.dtype.is_float()
+                        || v.dtype != k.dtype
+                        || k.shape != v.shape
+                        || d != dk
+                        || !hq.is_multiple_of(hkv)
+                        || node.ty != *q
+                    {
+                        return err(format!("invalid attention {q}, {k}, {v} -> {}", node.ty));
+                    }
+                }
+                Op::Conv {
+                    stride,
+                    padding,
+                    groups,
+                } => {
+                    expect(2)?;
+                    let (x, w) = (self.ty(node.inputs[0]), self.ty(node.inputs[1]));
+                    let (&[n, c, h, wide], &[o, per_group, kh, kw]) = (&x.shape[..], &w.shape[..])
+                    else {
+                        return err(format!("invalid conv inputs {x}, {w}"));
+                    };
+                    if groups == 0
+                        || !c.is_multiple_of(groups)
+                        || !o.is_multiple_of(groups)
+                        || c / groups != per_group
+                        || !x.dtype.is_float()
+                        || !w.dtype.is_float()
+                        || node.ty.dtype != x.dtype
+                    {
+                        return err(format!("invalid conv of {x} by {w} with {groups} groups"));
+                    }
+                    let oh = check_window(h, kh, stride[0], padding[0])?;
+                    let ow = check_window(wide, kw, stride[1], padding[1])?;
+                    if shape != [n, o, oh, ow] {
+                        return err(format!(
+                            "conv shape {shape:?}, expected [{n}, {o}, {oh}, {ow}]"
+                        ));
+                    }
+                }
+                Op::MaxPool {
+                    window,
+                    stride,
+                    padding,
+                } => {
+                    expect(1)?;
+                    let x = self.ty(node.inputs[0]);
+                    let &[n, c, h, w] = &x.shape[..] else {
+                        return err(format!("invalid max_pool input {x}"));
+                    };
+                    if !x.dtype.is_float() || node.ty.dtype != x.dtype {
+                        return err(format!("invalid max_pool of {x} -> {}", node.ty));
+                    }
+                    let oh = check_window(h, window[0], stride[0], padding[0])?;
+                    let ow = check_window(w, window[1], stride[1], padding[1])?;
+                    if shape != [n, c, oh, ow] {
+                        return err(format!(
+                            "max_pool shape {shape:?}, expected [{n}, {c}, {oh}, {ow}]"
+                        ));
+                    }
+                }
+            }
+        }
+        for (i, &out) in self.outputs.iter().enumerate() {
+            if out as usize >= count {
+                return Err(format!("output {i} references missing node %{out}"));
+            }
+        }
+        Ok(())
     }
 
     fn ty(&self, id: NodeId) -> &TensorType {
@@ -1012,5 +1413,52 @@ mod tests {
         let mut some = vec![0.0; 2 * 96];
         super::dequantize_q4(&bytes, 96, 1..3, &mut some);
         assert_eq!(some, all[96..3 * 96]);
+    }
+
+    #[test]
+    fn validates_graphs() {
+        let mut ok = super::Graph::new();
+        let x = ok.input("x", super::TensorType::f32(&[2, 4]));
+        let w = ok.parameter("w", super::TensorType::bf16(&[4, 4]));
+        let y = ok.matmul_bt(x, w);
+        ok.set_outputs(&[y]);
+        assert!(ok.validate().is_ok());
+
+        // Missing output
+        let mut bad = ok.clone();
+        bad.set_outputs(&[99]);
+        assert!(bad.validate().is_err());
+
+        // Out-of-order input
+        let mut bad = super::Graph::new();
+        bad.add_node(super::Op::Reshape, &[1], super::TensorType::f32(&[4]));
+        assert!(bad.validate().is_err());
+
+        // Duplicate name
+        let mut bad = super::Graph::new();
+        bad.input("x", super::TensorType::f32(&[4]));
+        bad.parameter("x", super::TensorType::f32(&[4]));
+        assert!(bad.validate().is_err());
+
+        // Wrong constant size
+        let mut bad = super::Graph::new();
+        bad.add_node(
+            super::Op::Constant { data: vec![0; 2] },
+            &[],
+            super::TensorType::f32(&[4]),
+        );
+        assert!(bad.validate().is_err());
+
+        // Shape mismatch via add_node
+        let mut bad = super::Graph::new();
+        let a = bad.input("a", super::TensorType::f32(&[2, 3]));
+        let b = bad.input("b", super::TensorType::f32(&[2, 4]));
+        bad.add_node(super::Op::Add, &[a, b], super::TensorType::f32(&[2, 3]));
+        assert!(bad.validate().is_err());
+
+        // Zero dimension
+        let mut bad = super::Graph::new();
+        bad.input("z", super::TensorType::f32(&[0, 4]));
+        assert!(bad.validate().is_err());
     }
 }

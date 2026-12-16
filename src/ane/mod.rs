@@ -466,20 +466,39 @@ fn constants(
     (constants, held)
 }
 
-/// What [`Backend::prepare`] finds that [`Backend::new`] takes: nothing.
-pub(crate) type Prepared = ();
+/// What [`Backend::prepare`] plans that [`Backend::new`] builds from.
+pub(crate) struct Prepared {
+    plan: Vec<Step>,
+    segments: Vec<Segment>,
+    constants: HashSet<NodeId>,
+    held: HashSet<NodeId>,
+}
 
 impl Backend {
     /// Parameters that only programs read, which the backend keeps until
     /// it compiles them, rather than the pool.
-    pub(crate) fn prepare(graph: &Graph, _desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
+    pub(crate) fn prepare(
+        graph: &Graph,
+        _desc: &crate::SessionDesc,
+    ) -> (Vec<NodeId>, Option<Prepared>) {
         if !sys::available() {
-            return (Vec::new(), ());
+            log::info!("No Neural Engine");
+            return (Vec::new(), None);
         }
         let (plan, segments) = plan(graph);
+        if segments.is_empty() {
+            return (Vec::new(), None);
+        }
+        let (constants, held) = constants(graph, &plan, &segments);
+        let unstored = held.iter().copied().collect();
         (
-            constants(graph, &plan, &segments).1.into_iter().collect(),
-            (),
+            unstored,
+            Some(Prepared {
+                plan,
+                segments,
+                constants,
+                held,
+            }),
         )
     }
 
@@ -487,20 +506,17 @@ impl Backend {
     /// bytes, or `None` if there is no Neural Engine or nothing for it.
     pub(crate) fn new(
         graph: &Graph,
-        _: Prepared,
+        prepared: Option<Prepared>,
         offsets: &[usize],
         pool_size: usize,
         desc: &crate::SessionDesc,
     ) -> Option<(Self, Vec<Step>)> {
-        if !sys::available() {
-            log::info!("No Neural Engine");
-            return None;
-        }
-        let (plan, segments) = plan(graph);
-        if segments.is_empty() {
-            return None;
-        }
-        let (constants, held) = constants(graph, &plan, &segments);
+        let Prepared {
+            plan,
+            segments,
+            constants,
+            held,
+        } = prepared?;
         let mut states = Vec::new();
         for segment in &segments {
             for &write in &segment.writes {

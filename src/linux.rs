@@ -17,7 +17,7 @@ pub(crate) enum Backend {
 /// What [`Backend::prepare`] finds that [`Backend::new`] takes, of the NPU
 /// it finds.
 pub(crate) enum Prepared {
-    Ivpu(ivpu::Prepared),
+    Ivpu(Option<ivpu::Prepared>),
     Xdna(xdna::Prepared),
 }
 

@@ -804,12 +804,7 @@ impl Lowerer {
         host: HashSet<NodeId>,
     ) -> Self {
         let nodes = graph.nodes();
-        let mut users = vec![Vec::new(); nodes.len()];
-        for (id, node) in nodes.iter().enumerate() {
-            for &input in &node.inputs {
-                users[input as usize].push(id as NodeId);
-            }
-        }
+        let users = graph.users();
         let mut refusals = HashMap::new();
         let mut linears = linears(graph, &users, arch, &host, &mut refusals);
         let mut lowerer = Self {
@@ -1110,6 +1105,9 @@ impl Lowerer {
                 let (state, value) = (w.inputs[0], source(graph, w.inputs[1]));
                 let mut chain = value;
                 while chain != write {
+                    require(!graph.outputs().contains(&chain), || {
+                        "keys or values are graph outputs".into()
+                    })?;
                     chain = only_user(chain).ok_or("keys or values with other users")?;
                 }
                 let on_npu = plain.contains(&value)
@@ -1211,12 +1209,7 @@ impl Lowerer {
     /// results of GEMMs that only GEMMs take, which then go out in `bf16`
     /// alone.
     pub fn place_halves(&mut self, graph: &Graph, host: &dyn Fn(NodeId) -> bool) {
-        let mut users = vec![Vec::new(); graph.nodes().len()];
-        for (id, node) in graph.nodes().iter().enumerate() {
-            for &input in &node.inputs {
-                users[input as usize].push(id as NodeId);
-            }
-        }
+        let users = graph.users();
         let input = |linear: &Linear| graph.node(linear.products[0]).inputs[0];
         // Not those that slice `x` in `f32`.
         let gemms: Vec<&Linear> = (self.linears.values())
@@ -2099,5 +2092,14 @@ mod tests {
         assert_eq!(tasks[7].outputs, [(cache(v_cache) + 96 * 4, 96, row)]);
         let size = (576 + 192 + 192 + 576 + 2 * 1536 + 1536) * 576 * 2;
         assert_eq!(lowerer.weights_size, size);
+
+        // Exposing a pre-write key/value node as a graph output prevents
+        // absorbing its Write into the producer.
+        let mut g2 = g.clone();
+        let roped_k = g2.node(k).inputs[1];
+        let outputs: Vec<NodeId> = g2.outputs().iter().copied().chain([roped_k]).collect();
+        g2.set_outputs(&outputs);
+        let lowerer2 = Lowerer::new(&g2, 1 << 30, &[0; 5], Arch::Aie2, HashSet::new());
+        assert!(lowerer2.writes.is_empty());
     }
 }

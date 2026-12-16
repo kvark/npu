@@ -285,14 +285,6 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
     })
 }
 
-/// The node whose storage `id` shares, through reshapes and the like.
-fn owner(graph: &Graph, mut id: NodeId) -> NodeId {
-    while let Some(input) = graph.node(id).op.alias() {
-        id = graph.node(id).inputs[input];
-    }
-    id
-}
-
 /// Whether the NPU takes node `id`: a product of `f32` or `bf16`
 /// activations by weights, or why not.
 fn takes(graph: &Graph, id: NodeId) -> Result<(), String> {
@@ -352,11 +344,11 @@ fn shaved(graph: &Graph) -> Vec<Option<shave::Vector>> {
     for id in (0..count as NodeId).rev() {
         let inputs = &graph.node(id).inputs;
         if takes(graph, id).is_ok() {
-            read[owner(graph, inputs[0]) as usize] = true;
+            read[graph.storage(inputs[0]) as usize] = true;
         } else if read[id as usize] {
             shaved[id as usize] = elementwise(graph, id);
             for &input in inputs.iter().filter(|_| shaved[id as usize].is_some()) {
-                read[owner(graph, input) as usize] = true;
+                read[graph.storage(input) as usize] = true;
             }
         }
     }
@@ -414,43 +406,27 @@ pub(crate) struct Backend {
     timing: Option<Vec<u64>>,
 }
 
-/// What [`Backend::prepare`] finds that [`Backend::new`] takes: nothing.
-pub(crate) type Prepared = ();
+/// What [`Backend::prepare`] opens and plans that [`Backend::new`] builds from.
+pub(crate) struct Prepared {
+    npu: Npu,
+    plan: Vec<Step>,
+    runs: Vec<Vec<Work>>,
+    products: Vec<Product>,
+    elementwises: Vec<Elementwise>,
+}
 
 impl Backend {
-    /// Parameters only products of the NPU read, from copies of their own.
-    pub(crate) fn prepare(graph: &Graph, _desc: &crate::SessionDesc) -> (Vec<NodeId>, Prepared) {
-        let mut readers: HashMap<NodeId, bool> = HashMap::new();
-        for (id, node) in graph.nodes().iter().enumerate() {
-            let npu = takes(graph, id as NodeId).is_ok();
-            for (i, &input) in node.inputs.iter().enumerate() {
-                if matches!(graph.node(input).op, Op::Parameter { .. }) {
-                    let only = readers.entry(input).or_insert(true);
-                    *only &= npu && i == 1;
-                }
-            }
-        }
-        let outputs = graph.outputs();
-        let mut unstored: Vec<NodeId> = (readers.into_iter())
-            .filter(|&(id, only)| only && !outputs.contains(&id))
-            .map(|(id, _)| id)
-            .collect();
-        unstored.sort();
-        (unstored, ())
-    }
-
-    pub(crate) fn new(
+    /// Plans the graph and finds parameters only products of the NPU read,
+    /// from copies of their own.
+    pub(crate) fn prepare(
         graph: &Graph,
-        _: Prepared,
-        offsets: &[usize],
-        pool_size: usize,
-        desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Step>)> {
+        _desc: &crate::SessionDesc,
+    ) -> (Vec<NodeId>, Option<Prepared>) {
         let npu = match Npu::open() {
             Ok(npu) => npu,
             Err(e) => {
                 log::info!("No Intel NPU: {e}");
-                return None;
+                return (Vec::new(), None);
             }
         };
         let shaved = shaved(graph);
@@ -460,10 +436,18 @@ impl Backend {
         let mut runs: Vec<Vec<Work>> = Vec::new();
         let mut products: Vec<Product> = Vec::new();
         let mut elementwises: Vec<Elementwise> = Vec::new();
+        let mut readers: HashMap<NodeId, bool> = HashMap::new();
         for id in 0..graph.nodes().len() as NodeId {
             let node = graph.node(id);
-            if takes(graph, id).is_ok() {
-                let x = owner(graph, node.inputs[0]);
+            let on_npu = takes(graph, id).is_ok();
+            for (i, &input) in node.inputs.iter().enumerate() {
+                if matches!(graph.node(input).op, Op::Parameter { .. }) {
+                    let only = readers.entry(input).or_insert(true);
+                    *only &= on_npu && i == 1;
+                }
+            }
+            if on_npu {
+                let x = graph.storage(node.inputs[0]);
                 if !matches!(plan.last(), Some(Step::Npu(_))) {
                     plan.push(Step::Npu(runs.len()));
                     runs.push(Vec::new());
@@ -499,14 +483,46 @@ impl Backend {
                     .push(Work::Elementwise(elementwises.len()));
                 elementwises.push(Elementwise {
                     node: id,
-                    a: owner(graph, node.inputs[0]),
-                    b: owner(graph, node.inputs[1]),
+                    a: graph.storage(node.inputs[0]),
+                    b: graph.storage(node.inputs[1]),
                     op,
                 });
             } else if node.op.computes() {
                 plan.push(Step::Cpu(id));
             }
         }
+        let outputs = graph.outputs();
+        let mut unstored: Vec<NodeId> = (readers.into_iter())
+            .filter(|&(id, only)| only && !outputs.contains(&id))
+            .map(|(id, _)| id)
+            .collect();
+        unstored.sort();
+        (
+            unstored,
+            Some(Prepared {
+                npu,
+                plan,
+                runs,
+                products,
+                elementwises,
+            }),
+        )
+    }
+
+    pub(crate) fn new(
+        graph: &Graph,
+        prepared: Option<Prepared>,
+        offsets: &[usize],
+        pool_size: usize,
+        desc: &crate::SessionDesc,
+    ) -> Option<(Self, Vec<Step>)> {
+        let Prepared {
+            npu,
+            plan,
+            runs,
+            mut products,
+            elementwises,
+        } = prepared?;
 
         // Places: weights and tables of each product.
         let mut weights_size = 0;
