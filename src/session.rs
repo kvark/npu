@@ -93,8 +93,6 @@ pub struct Session {
     plan: Vec<Step>,
     /// Steps before each in the plan that it must follow.
     waits: Vec<Vec<usize>>,
-    /// Threads that each step of the CPU takes.
-    widths: Vec<usize>,
     /// Inputs, parameters and states by name.
     names: HashMap<String, NodeId>,
     /// Parameters without space in the pool, which only the NPU reads, from
@@ -350,12 +348,6 @@ impl Session {
         }
         let mut session = Self::with_pool(graph, names, desc);
         session.waits = waits(&session.graph, &session.offsets, &session.plan);
-        session.widths = (session.plan.iter())
-            .map(|step| match *step {
-                Step::Cpu(id) => cpu::width(&session.graph, id),
-                Step::Npu(_) => 1,
-            })
-            .collect();
         for id in 0..session.graph.nodes().len() as NodeId {
             if let Op::Constant { ref data } = session.graph.node(id).op {
                 let data = data.clone();
@@ -382,7 +374,6 @@ impl Session {
                     base,
                     plan,
                     waits: Vec::new(),
-                    widths: Vec::new(),
                     names,
                     unstored,
                     exported: false,
@@ -404,7 +395,6 @@ impl Session {
             base,
             plan,
             waits: Vec::new(),
-            widths: Vec::new(),
             names,
             unstored: Vec::new(),
             exported: false,
@@ -637,15 +627,10 @@ impl Session {
             let Some(i) = running.take() else {
                 break;
             };
-            // Threads stay awake for the host's work after.
-            let width = (first..self.plan.len())
-                .find(|&j| !done[j] && j != i)
-                .map_or(1, |j| self.widths[j]);
             #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
             if let Pool::Npu(ref mut backend) = self.pool {
-                cpu::awake(width, || backend.finish_segment());
+                backend.finish_segment();
             }
-            let _ = width;
             done[i] = true;
         }
         assert!(done.iter().all(|&d| d), "Steps wait for each other");

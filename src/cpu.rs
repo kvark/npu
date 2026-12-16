@@ -593,7 +593,7 @@ fn sum<const N: usize>(mut acc: [f32; N]) -> f32 {
 const MIN_WORK_PER_THREAD: usize = 1 << 20;
 
 /// Threads the machine runs at once. Asking reads files of the system.
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
@@ -738,7 +738,7 @@ pub(crate) fn threads_for(count: usize, work: usize) -> usize {
 }
 
 /// Threads that node `id` takes on the host, at position 0 if it has one.
-pub(crate) fn width(graph: &Graph, id: NodeId) -> usize {
+fn width(graph: &Graph, id: NodeId) -> usize {
     let node = graph.node(id);
     let shape = |i: usize| &graph.node(node.inputs[i]).ty.shape[..];
     let out = node.ty.num_elements();
@@ -853,48 +853,6 @@ pub(crate) fn seconds(graph: &Graph, id: NodeId) -> f64 {
     cost::STEP + work
 }
 
-/// Runs `f` while `count - 1` more threads take short naps, which keeps
-/// their cores in light sleep for the work after it: from deep sleep, a
-/// core wakes slowly, and at a low clock.
-#[cfg_attr(
-    not(any(target_os = "linux", target_vendor = "apple", target_os = "android")),
-    allow(dead_code)
-)]
-pub(crate) fn awake<R>(count: usize, f: impl FnOnce() -> R) -> R {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    const NAP: std::time::Duration = std::time::Duration::from_micros(20);
-    if count <= 1 {
-        return f();
-    }
-    let done = AtomicBool::new(false);
-    let nap = || {
-        while !done.load(Ordering::Relaxed) {
-            std::thread::sleep(NAP);
-        }
-    };
-    // Done when `f` returns or unwinds, for the threads to stop and the
-    // scope to end.
-    struct Done<'a>(&'a AtomicBool);
-    impl Drop for Done<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-    std::thread::scope(|scope| {
-        let _done = Done(&done);
-        // One starts the rest, for `f` to start at once.
-        scope.spawn(|| {
-            std::thread::scope(|inner| {
-                for _ in 2..count {
-                    inner.spawn(nap);
-                }
-                nap();
-            })
-        });
-        f()
-    })
-}
-
 fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3], bt: bool) {
     if !bt {
         out.fill(0.0);
@@ -908,8 +866,8 @@ fn matmul<T: Scalar>(a: &[f32], b: &[T], out: &mut [f32], [m, k, n]: [usize; 3],
         return;
     }
     on_columns(out, n, m * n * k, &|n0, rows| {
-        for (a_row, out) in a.chunks_exact(k).zip(rows.iter_mut()) {
-            for (j, o) in out.iter_mut().enumerate() {
+        for (r, a_row) in a.chunks_exact(k).enumerate() {
+            for (j, o) in rows.row_mut(r).iter_mut().enumerate() {
                 *o = dot(a_row, &b[(n0 + j) * k..][..k]);
             }
         }
@@ -932,16 +890,15 @@ fn matmul_q4(a: &[f32], b: &[u8], first: usize, out: &mut [f32], [m, k, n]: [usi
     let (scales, zeros, integers) = crate::ir::q4_parts(b, k);
     let blocks = k / Q4_BLOCK;
     on_columns(out, n, m * n * k, &|n0, rows| {
-        let count = rows.first().map_or(0, |row| row.len());
-        for j in 0..count {
+        for j in 0..rows.cols {
             let at = (first + n0 + j) * blocks;
             let row = (
                 &scales[at..][..blocks],
                 &zeros[at..][..blocks],
                 &integers[at..][..blocks],
             );
-            for (a, out) in ordered.chunks_exact(k).zip(rows.iter_mut()) {
-                out[j] = dot_q4(a, row);
+            for (r, a) in ordered.chunks_exact(k).enumerate() {
+                rows.row_mut(r)[j] = dot_q4(a, row);
             }
         }
     });
@@ -980,28 +937,53 @@ fn dot_q4_any(a: &[f32], (scales, zeros, integers): Q4Blocks) -> f32 {
     sum(acc)
 }
 
+/// Raw output pointer shared across threads writing disjoint ranges.
+struct SyncPtr(*mut f32);
+unsafe impl Sync for SyncPtr {}
+
+impl SyncPtr {
+    #[inline]
+    fn ptr(&self) -> *mut f32 {
+        self.0
+    }
+}
+
+/// Disjoint column slice of an output matrix owned by one thread.
+struct RowsMut {
+    base: *mut f32,
+    stride: usize,
+    cols: usize,
+    rows: usize,
+}
+
+impl RowsMut {
+    #[inline]
+    fn row_mut(&mut self, row: usize) -> &mut [f32] {
+        debug_assert!(row < self.rows);
+        unsafe { std::slice::from_raw_parts_mut(self.base.add(row * self.stride), self.cols) }
+    }
+}
+
 /// Runs `f` on threads for `work` multiply-adds in all, each on a part of
 /// the `n` columns of the rows of `out`: with the first column of its part,
 /// and its pieces of the rows. Each reads its part of a transposed matrix
 /// once.
-fn on_columns(
-    out: &mut [f32],
-    n: usize,
-    work: usize,
-    f: &(dyn Fn(usize, &mut [&mut [f32]]) + Sync),
-) {
+fn on_columns(out: &mut [f32], n: usize, work: usize, f: &(dyn Fn(usize, &mut RowsMut) + Sync)) {
+    let rows = out.len() / n;
     let threads = threads_for(n, work);
     let bound = |t: usize| t * n / threads;
-    let mut pieces: Vec<Vec<&mut [f32]>> = (0..threads).map(|_| Vec::new()).collect();
-    for mut row in out.chunks_exact_mut(n) {
-        for (t, piece) in pieces.iter_mut().enumerate() {
-            let (first, rest) = std::mem::take(&mut row).split_at_mut(bound(t + 1) - bound(t));
-            piece.push(first);
-            row = rest;
-        }
-    }
-    let pieces: Vec<_> = pieces.into_iter().map(std::sync::Mutex::new).collect();
-    on_threads(threads, &|t| f(bound(t), &mut pieces[t].lock().unwrap()));
+    let base = SyncPtr(out.as_mut_ptr());
+    on_threads(threads, &|t| {
+        let n0 = bound(t);
+        let cols = bound(t + 1) - n0;
+        let mut slice = RowsMut {
+            base: unsafe { base.ptr().add(n0) },
+            stride: n,
+            cols,
+            rows,
+        };
+        f(n0, &mut slice);
+    });
 }
 
 /// Coefficients of Numerical Recipes' approximation of `erfc`, from `t^0`.
@@ -1113,16 +1095,27 @@ impl Windows {
 fn parallel(out: &mut [f32], len: usize, work: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
     let count = out.len().div_ceil(len);
     let threads = threads_for(count, work);
-    let pieces = std::sync::Mutex::new(out.chunks_mut(len).enumerate());
-    let work = || {
-        loop {
-            let Some((i, piece)) = pieces.lock().unwrap().next() else {
-                break;
-            };
+    if threads == 1 {
+        for (i, piece) in out.chunks_mut(len).enumerate() {
             f(i, piece);
         }
-    };
-    on_threads(threads, &|_| work());
+        return;
+    }
+    let total = out.len();
+    let base = SyncPtr(out.as_mut_ptr());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(threads, &|_| {
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let start = i * len;
+            if start >= total {
+                break;
+            }
+            let size = len.min(total - start);
+            let piece = unsafe { std::slice::from_raw_parts_mut(base.ptr().add(start), size) };
+            f(i, piece);
+        }
+    });
 }
 
 /// A convolution, given the channels of the input and of the output, and
@@ -1242,6 +1235,9 @@ fn attention(
     } else {
         length
     };
+    thread_local! {
+        static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     parallel(out, hq * d, 2 * rows * length * hq * d, |t, out_row| {
         // Causal from `pos`, or over everything; of those, the last
         // `window`.
@@ -1254,24 +1250,51 @@ fn attention(
         };
         let queries = &q[t * hq * d..][..hq * d];
         let kv = [k, v].map(|rows| &rows[first * hkv * d..]);
-        attention_row(queries, kv, [hkv, d, len - first], scale, out_row);
+        let need = (hq / hkv) * (len - first);
+        SCORES.with_borrow_mut(|scores| {
+            if scores.len() < need {
+                scores.resize(need, 0.0);
+            }
+            attention_row(
+                queries,
+                kv,
+                [hkv, d, len - first],
+                scale,
+                &mut scores[..need],
+                out_row,
+            );
+        });
     });
 }
 
 /// Attention of a row of queries of all heads.
-fn attention_row(q: &[f32], kv: [&[f32]; 2], dims: [usize; 3], scale: f32, out: &mut [f32]) {
+fn attention_row(
+    q: &[f32],
+    kv: [&[f32]; 2],
+    dims: [usize; 3],
+    scale: f32,
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
     // Inlined whole in wider registers, where the processor has them.
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
-        return unsafe { attention_row_avx2(q, kv, dims, scale, out) };
+        return unsafe { attention_row_avx2(q, kv, dims, scale, scores, out) };
     }
-    attention_row_any(q, kv, dims, scale, out)
+    attention_row_any(q, kv, dims, scale, scores, out)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn attention_row_avx2(q: &[f32], kv: [&[f32]; 2], dims: [usize; 3], scale: f32, out: &mut [f32]) {
-    attention_row_any(q, kv, dims, scale, out)
+fn attention_row_avx2(
+    q: &[f32],
+    kv: [&[f32]; 2],
+    dims: [usize; 3],
+    scale: f32,
+    scores: &mut [f32],
+    out: &mut [f32],
+) {
+    attention_row_any(q, kv, dims, scale, scores, out)
 }
 
 #[inline(always)]
@@ -1280,12 +1303,12 @@ fn attention_row_any(
     [k, v]: [&[f32]; 2],
     [hkv, d, len]: [usize; 3],
     scale: f32,
+    scores: &mut [f32],
     out: &mut [f32],
 ) {
     // The heads of a head of keys and values take each of its rows in turn,
     // for one read of it.
     let group = q.len() / d / hkv;
-    let mut scores = vec![0.0f32; group * len];
     for kv in 0..hkv {
         let queries = &q[kv * group * d..][..group * d];
         for j in 0..len {
@@ -1311,17 +1334,6 @@ fn attention_row_any(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn awake_unwinds() {
-        let (send, receive) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| super::awake(3, || panic!("work")));
-            send.send(result.is_err()).unwrap();
-        });
-        let timeout = std::time::Duration::from_secs(10);
-        assert_eq!(receive.recv_timeout(timeout), Ok(true));
-    }
-
     #[test]
     fn products_of_nibbles() {
         // Two products of three rows, of matrices of enough rows for threads.
