@@ -6,9 +6,21 @@
 //! together and the weights of an output channel together. Its weights table
 //! has a row of 4 words for each output channel: where its weights are, past
 //! the start of the weights, that they are dense, and the scale and bias of
-//! its results: see [`super::pipeline::table`].
+//! its results: see [`super::plan::table`].
 
-use super::inference::Dpu;
+use super::{dma, schedule::Writer};
+
+/// Bytes of a descriptor: an invariant, then a variant.
+pub(crate) const BYTES: u32 = 576;
+/// Place of the variant.
+pub(crate) const VARIANT: u32 = 352;
+
+/// Registers of a task, without what depends on where it goes.
+#[derive(Clone)]
+pub(crate) struct Dpu {
+    invariant: [u32; 72],
+    variant: [u32; 48],
+}
 
 /// A product of `bf16` values in CMX, into `f32` values. Places are offsets in
 /// the tile's CMX.
@@ -19,7 +31,10 @@ pub(crate) struct Product {
     pub x: u32,
     pub weights: u32,
     pub table: u32,
+    /// The whole output, and which of its channels are the first of these.
     pub output: u32,
+    pub channels: u32,
+    pub first: u32,
 }
 
 /// Bytes of a row of the weights table.
@@ -52,7 +67,7 @@ pub(crate) fn product(p: &Product) -> Dpu {
     // odu_cfg: in f32, written whole.
     inv[24] = ODU_32_BIT | 1 << 17 | ODU_CUBOID_8X16 << 25;
     // te_dim0, te_dim1: the output, less one.
-    inv[28] = (p.n - 1) << 13;
+    inv[28] = (p.channels - 1) << 13;
     inv[29] = p.m - 1;
     // PPE: the integer path bypassed, the float one taking the table's
     // scale and bias, without clamping, into f32.
@@ -70,7 +85,8 @@ pub(crate) fn product(p: &Product) -> Dpu {
     var[5] = 0x4000_0000 | 1 << 4;
     // dpu_cfg: start the ODU and IDU, update both after.
     var[40] = 0x143;
-    var[43] = (p.n - 1) << 13;
+    var[41] = p.first << 13;
+    var[43] = (p.first + p.n - 1) << 13;
     var[44] = p.m - 1;
     var[45] = p.k;
     var[46] = p.n;
@@ -79,4 +95,44 @@ pub(crate) fn product(p: &Product) -> Dpu {
         invariant: inv,
         variant: var,
     }
+}
+
+/// Writes the invariant and the variant of a task of a DPU that goes to
+/// `slot` of its tile, linked to the one at `next`.
+pub(crate) fn encode(
+    w: &mut Writer,
+    o: usize,
+    dpu: &Dpu,
+    slot: u32,
+    next: Option<u32>,
+    wait: u128,
+    post: u128,
+) {
+    let variant = |slot: u32| (slot + VARIANT) >> 5;
+    for (r, &value) in dpu.invariant.iter().enumerate() {
+        w.u32(o + 4 * r, value);
+    }
+    let v = o + VARIANT as usize;
+    for (r, &value) in dpu.variant.iter().enumerate() {
+        w.u32(v + 4 * r, value);
+    }
+    // The pad value field of tensor_mode holds the invariant's place.
+    w.u32(o + 52, dpu.invariant[13] & 0xFFFF | (slot >> 5) << 16);
+    w.u32(o + 220, 1);
+    w.u64(o + 288, (wait >> 64) as u64);
+    w.u64(o + 296, wait as u64);
+    w.u64(o + 304, (post >> 64) as u64);
+    w.u64(o + 312, post as u64);
+    w.u16(o + 344, 1);
+    // Variant: its invariant, the next of the list, the barriers again.
+    w.u32(v, slot >> 5 | 1 << 16);
+    let link = next.map_or(0, |slot| 1 << 15 | variant(slot) << 16);
+    w.u32(v + 28, dpu.variant[7] | 1 << 14 | link);
+    w.u64(v + 32, wait as u64);
+    w.u64(v + 40, (wait >> 64) as u64);
+    w.u64(v + 48, post as u64);
+    w.u64(v + 56, (post >> 64) as u64);
+    let s = variant(slot);
+    w.u32(v + 160, dpu.variant[40] | (s & !1) << 16 | (s & 1) << 14);
+    w.u64(v + 192, dma::cmx(0, slot));
 }

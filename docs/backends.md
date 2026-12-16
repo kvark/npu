@@ -96,32 +96,37 @@ Needs read and write access to `/dev/accel/accel0`, usually through the
 
 The `intel_vpu` driver (in Linux since 6.3) runs jobs of the NPU's firmware
 directly: no OpenVINO, no Level Zero, no compiler. A session encodes each run
-of matrix products into an inference ([`inference`](../src/ivpu/inference.rs))
-whose workloads the firmware manages itself: two DMA engines, the DPU of
-each of 5 tiles (one of 6 is fused off), and the barriers between them.
-Products are 1×1 convolutions on the DPUs, whose registers
-([`dpu`](../src/ivpu/dpu.rs)) are set from Rust. The
-[`pipeline`](../src/ivpu/pipeline.rs) spreads output channels over the tiles.
-It broadcasts each block of activations to all of them, and streams weights
-through three buffers per tile, so loads overlap products: about 2 TFLOPS
-on a product of 2048³, and 39 GB/s of weights for a single row.
+of operations that the NPU takes, such as a transformer whole, into one
+inference: a schedule ([`schedule`](../src/ivpu/schedule.rs)) of two DMA
+engines, the DPU and a SHAVE core of each of 5 tiles (one of 6 is fused off),
+and the barriers between them. Schedules run themselves: they program the
+barriers and bring the descriptors of their own tasks, so that a step costs
+about 0.4 µs, where one that the firmware manages costs 17.
 
-The DPUs multiply `bf16` into `f32` sums. Weights become `bf16` as they are
-set, `int8` ones exactly, with their scales in the weights tables, and
-activations are rounded to `bf16` on the fly by the DMA engine.
+The planner ([`plan`](../src/ivpu/plan.rs)) splits values by rows over the
+tiles, and keeps them in the tiles' memory from one operation to the next.
+Weights stream in ahead of the products by them, over both DMA engines, to a
+ring of their own, broadcast to the tiles that take them. What does not fit
+goes through DDR, some rows at a time.
 
-Sums and products of values between products run on
-the first SHAVE core of each tile, in `f32`, so that the products stay in
-one inference. The core runs our own runtime and kernels, generated in Rust
-([`shave`](../src/ivpu/shave.rs)) from an encoding of its instructions found
-by probing it: the runtime takes tasks off the core's FIFO, waits for their
-barriers, calls the kernel and posts. A product, a sum of 512×576 values
-and another product take 0.45 ms so, and 0.92 ms with the sum on the CPU,
-between two inferences.
+The DPUs ([`dpu`](../src/ivpu/dpu.rs)) multiply `bf16` into `f32` sums, as 1×1
+convolutions. Weights become `bf16` as they are set, `int8` ones exactly, with
+their scales in the weights tables, and activations are rounded to `bf16` on
+the fly by the DMA engines. Attention is two such products, by copies of the
+KV cache that each write to it updates, the values transposed.
 
-The rest of the graph runs on the CPU, between inferences. Generating is
-bound by those: each takes about 130 µs, of which about 60 are the
-firmware's. Columns of activations must be a multiple of 16.
+The rest runs on the SHAVE cores in `f32`: sums, products, functions, RMS
+norms, rope and softmax. The cores run our own runtime
+([`shave`](../src/ivpu/shave.rs)) and kernels
+([`kernels`](../src/ivpu/kernels.rs)), generated in Rust from an encoding of
+their instructions found by probing it. An assembler orders the instructions
+of a kernel by when their results are ready, as the cores do not wait for them.
+
+Positions must be inputs of the graph, for the host to read before a run: it
+writes the angles of rope, and moves the targets of writes to the cache.
+Columns of activations must be a multiple of 16. Gathers, 4-bit weights, layer
+norms and attention that is windowed or not causal stay on the CPU, as do
+operations with no product or attention next to them.
 
 Needs read and write access to `/dev/accel/accel0`, usually through the
 `render` group. Tests compare the NPU with the CPU: `cargo test --release

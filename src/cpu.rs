@@ -1168,7 +1168,7 @@ fn rope_work(rows: usize, heads: usize, dim: usize) -> usize {
 /// Rotations of `rows` from position `pos`, each row's cosines then sines,
 /// kept for the next ropes at the same positions: of `q` and `k`, in every
 /// layer, of each chunk of tokens.
-fn rotations(pos: u32, rows: usize, theta: f32, dim: usize) -> std::sync::Arc<[f32]> {
+pub(crate) fn rotations(pos: u32, rows: usize, theta: f32, dim: usize) -> std::sync::Arc<[f32]> {
     type Table = ((u32, usize, u32, usize), std::sync::Arc<[f32]>);
     const KEPT: usize = 8;
     thread_local! {
