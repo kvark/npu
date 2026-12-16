@@ -668,15 +668,25 @@ impl Graph {
                     let (&[_, d], &[n]) = (&table.shape[..], &ids.shape[..]) else {
                         return err(format!("gather of {table} by {ids}"));
                     };
-                    if ids.dtype != DType::U32 || node.ty.dtype != DType::F32 || shape != [n, d] {
-                        return err(format!("invalid gather output {}", node.ty));
+                    if table.dtype == DType::U32
+                        || ids.dtype != DType::U32
+                        || node.ty.dtype != DType::F32
+                        || shape != [n, d]
+                    {
+                        return err(format!("invalid gather of {table} by {ids} -> {}", node.ty));
                     }
                 }
                 Op::MatMul { transpose_b } => {
                     expect(2)?;
                     let (a, b) = (self.ty(node.inputs[0]), self.ty(node.inputs[1]));
                     let rank = a.shape.len();
+                    // Those quantized are by rows, of weights.
+                    let taken = match b.dtype {
+                        DType::Q8 | DType::Q4 => transpose_b,
+                        _ => b.dtype.is_float(),
+                    };
                     if !a.dtype.is_float()
+                        || !taken
                         || node.ty.dtype != a.dtype
                         || rank < 2
                         || b.shape.len() != rank
@@ -733,8 +743,8 @@ impl Graph {
                     if !x.dtype.is_float()
                         || !w.dtype.is_float()
                         || node.ty != *x
-                        || x.shape.last().is_none()
-                        || x.shape.last() != w.shape.last()
+                        || !x.shape.ends_with(&w.shape)
+                        || w.shape.len() != 1
                     {
                         return err(format!("invalid rms_norm of {x}, {w} -> {}", node.ty));
                     }
@@ -750,8 +760,8 @@ impl Graph {
                         || !w.dtype.is_float()
                         || *w != *b
                         || node.ty != *x
-                        || x.shape.last().is_none()
-                        || x.shape.last() != w.shape.last()
+                        || !x.shape.ends_with(&w.shape)
+                        || w.shape.len() != 1
                     {
                         return err(format!(
                             "invalid layer_norm of {x}, {w}, {b} -> {}",
@@ -777,7 +787,8 @@ impl Graph {
                     expect(2)?;
                     let x = self.ty(node.inputs[0]);
                     check_pos(node.inputs[1])?;
-                    if !x.dtype.is_float() || x.shape.len() != 3 || node.ty != *x {
+                    let pairs = x.shape.len() == 3 && x.shape[2].is_multiple_of(2);
+                    if !x.dtype.is_float() || !pairs || node.ty != *x {
                         return err(format!("invalid rope of {x} -> {}", node.ty));
                     }
                 }
@@ -997,6 +1008,7 @@ impl Graph {
             panic!("gather ids must be 1D")
         };
         assert_eq!(self.ty(ids).dtype, DType::U32);
+        assert_ne!(self.ty(table).dtype, DType::U32, "gather of integers");
         self.add_node(Op::Gather, &[table, ids], TensorType::f32(&[n, d]))
     }
 
@@ -1118,6 +1130,14 @@ impl Graph {
         self.add_node(Op::Reduce(f), &[x], TensorType::new(&shape, dtype))
     }
 
+    /// Checks that `weight` is a row of `x`.
+    #[track_caller]
+    fn check_row(&self, x: NodeId, weight: NodeId) {
+        let (x, weight) = (self.shape(x), self.shape(weight));
+        let row = weight.len() == 1 && x.ends_with(weight);
+        assert!(row, "weight {weight:?} of rows of {x:?}");
+    }
+
     #[track_caller]
     pub fn rms_norm(&mut self, x: NodeId, weight: NodeId, eps: f32) -> NodeId {
         let dtype = self.ty(x).dtype;
@@ -1125,7 +1145,7 @@ impl Graph {
             dtype.is_float() && self.ty(weight).dtype.is_float(),
             "rms_norm of float only"
         );
-        assert_eq!(self.shape(x).last(), self.shape(weight).last());
+        self.check_row(x, weight);
         let ty = TensorType::new(self.shape(x), dtype);
         self.add_node(Op::RmsNorm { eps }, &[x, weight], ty)
     }
@@ -1137,7 +1157,7 @@ impl Graph {
             dtype.is_float() && self.ty(weight).dtype.is_float(),
             "layer_norm of float only"
         );
-        assert_eq!(self.shape(x).last(), self.shape(weight).last());
+        self.check_row(x, weight);
         assert_eq!(self.ty(weight), self.ty(bias));
         let ty = TensorType::new(self.shape(x), dtype);
         self.add_node(Op::LayerNorm { eps }, &[x, weight, bias], ty)
@@ -1147,7 +1167,10 @@ impl Graph {
     pub fn rope(&mut self, x: NodeId, pos: NodeId, theta: f32) -> NodeId {
         let dtype = self.ty(x).dtype;
         assert!(dtype.is_float(), "rope of float only, got {dtype:?}");
-        assert_eq!(self.shape(x).len(), 3, "rope input must be [T, H, D]");
+        let &[_, _, dim] = self.shape(x) else {
+            panic!("rope input must be [T, H, D]")
+        };
+        assert!(dim.is_multiple_of(2), "rope of heads of {dim}, not pairs");
         let ty = TensorType::new(self.shape(x), dtype);
         self.add_node(Op::Rope { theta }, &[x, pos], ty)
     }
@@ -1460,5 +1483,27 @@ mod tests {
         let mut bad = super::Graph::new();
         bad.input("z", super::TensorType::f32(&[0, 4]));
         assert!(bad.validate().is_err());
+
+        // What no kernel takes: the type of the second input, and the node.
+        use super::{DType, Op, TensorType};
+        let x = TensorType::f32(&[2, 32]);
+        let eps = 1e-5;
+        let integers = TensorType::new(&[4, 32], DType::U32);
+        let quantized = |rows| TensorType::new(&[rows, 32], DType::Q8);
+        let by_columns = Op::MatMul { transpose_b: false };
+        for (op, weight, ty) in [
+            (Op::RmsNorm { eps }, TensorType::f32(&[3, 32]), x.clone()),
+            (
+                Op::MatMul { transpose_b: true },
+                integers,
+                TensorType::f32(&[2, 4]),
+            ),
+            (by_columns, quantized(32), x.clone()),
+        ] {
+            let mut bad = super::Graph::new();
+            let inputs = [bad.input("x", x.clone()), bad.parameter("w", weight)];
+            bad.add_node(op, &inputs, ty);
+            assert!(bad.validate().is_err(), "{:?}", bad.nodes()[2]);
+        }
     }
 }
