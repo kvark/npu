@@ -1004,27 +1004,24 @@ impl Backend {
         };
         // Blocks go to places of their own, so the CPU's threads share the
         // blocks of a large parameter.
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = crate::cpu::threads().min(placements.len());
         let mut changed = self.changed.get();
-        if data.len() < 1 << 20 || threads == 1 {
+        if data.len() < 1 << 20 || threads <= 1 {
             placements.iter().for_each(|p| place(p, &mut changed));
         } else {
-            let (place, share) = (&place, placements.len().div_ceil(threads));
-            std::thread::scope(|scope| {
-                let parts: Vec<_> = (placements.chunks(share))
-                    .map(|part| {
-                        scope.spawn(move || {
-                            let mut changed = (usize::MAX, 0);
-                            part.iter().for_each(|p| place(p, &mut changed));
-                            changed
-                        })
-                    })
-                    .collect();
-                for part in parts {
-                    let (first, end) = part.join().unwrap();
-                    changed = (changed.0.min(first), changed.1.max(end));
+            let share = placements.len().div_ceil(threads);
+            let first = AtomicUsize::new(changed.0);
+            let end = AtomicUsize::new(changed.1);
+            crate::cpu::on_threads(threads, &|seat| {
+                let start = seat * share;
+                if let Some(part) = placements.get(start..(start + share).min(placements.len())) {
+                    let mut local = (usize::MAX, 0);
+                    part.iter().for_each(|p| place(p, &mut local));
+                    first.fetch_min(local.0, Ordering::Relaxed);
+                    end.fetch_max(local.1, Ordering::Relaxed);
                 }
             });
+            changed = (first.into_inner(), end.into_inner());
         }
         self.changed.set(changed);
     }
@@ -1053,11 +1050,17 @@ impl Backend {
     }
 
     fn wait(&self, sync_point: &SyncPoint) {
-        // Spin rather than sleep: a core that sleeps through the NPU's work
-        // wakes at a low clock for the host's work after it.
+        // Spin briefly for overlapped segments that are nearly done, then take
+        // short naps to stay out of deep sleep without burning a core.
+        const SPIN: std::time::Duration = std::time::Duration::from_micros(250);
+        const NAP: std::time::Duration = std::time::Duration::from_micros(50);
         let start = std::time::Instant::now();
         while !self.context.wait_for(sync_point, 0).unwrap() {
-            assert!(start.elapsed() < TIMEOUT, "NPU timed out");
+            let elapsed = start.elapsed();
+            assert!(elapsed < TIMEOUT, "NPU timed out");
+            if elapsed >= SPIN {
+                std::thread::sleep(NAP);
+            }
         }
     }
 
