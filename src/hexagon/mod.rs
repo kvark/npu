@@ -115,7 +115,8 @@ fn hmx() -> Option<usize> {
             log::warn!("Hexagon: setting HMX up failed: {e:#x}");
             return None;
         }
-        if results[5] == 0 || results[6] == 0 {
+        let imports = results[0] & program::HMX_IMPORTS == program::HMX_IMPORTS;
+        if !imports || results[5] == 0 || results[6] == 0 {
             log::warn!("Hexagon: no HMX: {results:x?}");
             return None;
         }
@@ -198,6 +199,25 @@ struct Workers {
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// Calls the module for a worker of several. One whose call fails may not
+/// have come to the DSP, where the others wait for it: they leave then.
+#[cfg(target_os = "android")]
+fn call_together(module: &Module, job: &Job) -> Result<(), i32> {
+    let result = call(module, job);
+    if result.is_err() {
+        abort(module, true);
+    }
+    result
+}
+
+/// Turns the run off, or runs on again once every worker has left.
+#[cfg(target_os = "android")]
+fn abort(module: &Module, off: bool) {
+    if let Err(e) = module.invoke(program::ABORT, &[&(off as u32).to_le_bytes()], &mut []) {
+        log::error!("Hexagon: stopping workers failed: {e:#x}");
+    }
+}
+
 #[cfg(target_os = "android")]
 impl Workers {
     fn new(module: &'static Module, count: usize) -> Self {
@@ -211,7 +231,7 @@ impl Workers {
                 .name(format!("npu-hexagon-{i}"))
                 .spawn(move || {
                     for job in receive {
-                        let _ = report.send(call(module, &job));
+                        let _ = report.send(call_together(module, &job));
                     }
                 })
                 .expect("worker thread");
@@ -461,12 +481,13 @@ impl Backend {
         for (i, send) in self.workers.jobs.iter().enumerate() {
             send.send(job(i + 1)).expect("worker thread");
         }
-        let mut result = call(self.module, &job(0));
+        let mut result = call_together(self.module, &job(0));
         for _ in 1..self.count {
             let done = self.workers.done.recv().expect("worker thread");
             result = result.and(done);
         }
         if let Err(e) = result {
+            abort(self.module, false);
             panic!("Hexagon: a run failed: {e:#x}");
         }
     }

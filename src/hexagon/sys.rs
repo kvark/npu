@@ -235,12 +235,14 @@ impl Shared {
         unsigned().map_err(|e| format!("unsigned PD: {e:#x}"))?;
         let library = library().ok_or("no FastRPC")?;
         let size = size.max(1).next_multiple_of(4096);
-        let ptr = unsafe { (library.alloc)(HEAP_SYSTEM, RPCMEM_CACHED, size as c_int) };
+        let bytes = c_int::try_from(size)
+            .map_err(|_| format!("{size} bytes, over the 2 GiB that FastRPC maps"))?;
+        let ptr = unsafe { (library.alloc)(HEAP_SYSTEM, RPCMEM_CACHED, bytes) };
         if ptr.is_null() {
             return Err(format!("rpcmem_alloc of {size} bytes failed"));
         }
         let fd = unsafe { (library.to_fd)(ptr) };
-        unsafe { (library.register)(ptr, size as c_int, fd) };
+        unsafe { (library.register)(ptr, bytes, fd) };
         Ok(Self {
             ptr: ptr as *mut u8,
             size,
