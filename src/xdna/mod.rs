@@ -25,7 +25,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     ops::Range as Words,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use crate::{
@@ -91,9 +94,10 @@ use lower::{Lowered, Lowerer, Operation};
 use transport::{Cursor, Host, Planned};
 
 /// Sessions of this process, each told apart by its number, and the one
-/// whose state the array holds.
+/// whose state the array holds. Who runs a segment keeps the lock until it
+/// is done, or another session would take the array from it.
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
-static LAST: AtomicUsize = AtomicUsize::new(usize::MAX);
+static LAST: Mutex<usize> = Mutex::new(usize::MAX);
 
 pub(crate) struct Backend {
     context: Context,
@@ -117,8 +121,8 @@ pub(crate) struct Backend {
     lowerer: Lowerer,
     segments: Vec<Segment>,
     timing: Option<Timing>,
-    /// The segment running, and when it is done.
-    running: Option<(usize, SyncPoint)>,
+    /// The segment running, when it is done, and the array until then.
+    running: Option<(usize, SyncPoint, MutexGuard<'static, usize>)>,
 }
 
 /// Cycles the cores counted, see [`core::timing`].
@@ -750,19 +754,16 @@ impl Backend {
             .filter(|&id| matches!(graph.node(id).op, Op::State { .. }))
             .map(range)
             .collect();
-        let operations: Vec<&Operation> = (segments.iter().flatten())
-            .flat_map(|(_, _, operations)| operations)
+        let operations: Vec<Vec<&Operation>> = (segments.iter())
+            .map(|nodes| nodes.iter().flat_map(|node| &node.2).collect())
             .collect();
         let planned = transport::plan(&operations, &host_read, &states);
-        let loads = planned
-            .iter()
-            .flat_map(|p| p.loads.iter().map(|(load, _)| load));
+        let loads = (planned.iter().flatten()).flat_map(|p| p.loads.iter().map(|(load, _)| load));
         let core = core::program(
             desc,
             arch,
-            lower::kernels(operations.iter().copied().chain(loads)),
+            lower::kernels(operations.iter().flatten().copied().chain(loads)),
         );
-        let mut planned = planned.into_iter();
 
         let hw = context
             .create_hw_context(HwContextDesc {
@@ -800,8 +801,9 @@ impl Backend {
             let instructions = context.upload("instructions", Memory::Device, &words);
             (instructions.unwrap(), words.len() as u32)
         };
-        let segments = (segments.iter().zip(rounded))
-            .map(|(nodes, rounded)| {
+        let segments = (segments.iter().zip(rounded).zip(planned))
+            .map(|((nodes, rounded), planned)| {
+                let mut planned = planned.into_iter();
                 let mut p = Program::default();
                 let (mut touched, mut written, mut dynamic) = (Vec::new(), Vec::new(), Vec::new());
                 let mut cursor = Cursor::default();
@@ -1029,13 +1031,26 @@ impl Backend {
         self.changed.set(changed);
     }
 
-    fn start(&mut self, instructions: Buffer, words: u32) -> SyncPoint {
-        if LAST.swap(self.number, Ordering::Relaxed) != self.number {
+    fn start(
+        &mut self,
+        instructions: Buffer,
+        words: u32,
+    ) -> (SyncPoint, MutexGuard<'static, usize>) {
+        let mut last = LAST.lock().unwrap_or_else(|poisoned| {
+            // A segment failed: whose state the array holds is unknown.
+            LAST.clear_poison();
+            let mut last = poisoned.into_inner();
+            *last = usize::MAX;
+            last
+        });
+        if *last != self.number {
+            *last = usize::MAX;
             let (setup, setup_words) = self.setup;
             let sync_point = self.transact(setup, setup_words);
             self.wait(&sync_point);
+            *last = self.number;
         }
-        self.transact(instructions, words)
+        (self.transact(instructions, words), last)
     }
 
     fn transact(&mut self, instructions: Buffer, words: u32) -> SyncPoint {
@@ -1158,26 +1173,27 @@ impl Backend {
             sync(&(to.as_ptr() as usize - pool as usize, values * 2));
         }
         let (instructions, words) = (segment.instructions, segment.words);
-        let sync_point = self.start(instructions, words);
+        let (sync_point, array) = self.start(instructions, words);
         // The next run is likely at the next positions.
         let most = self.lowerer.positions;
         if lowered.positions.iter().all(|&(_, value)| value + 1 < most) {
             let next = self.lower_dynamic(index, graph, offsets, &|id| pos(id) + 1);
             self.segments[index].ahead = Some(next);
         }
-        self.running = Some((index, sync_point));
+        self.running = Some((index, sync_point, array));
     }
 
     /// Whether no segment is running, or the one running is done.
     pub(crate) fn segment_done(&self) -> bool {
         (self.running.as_ref())
-            .is_none_or(|(_, sync_point)| self.context.wait_for(sync_point, 0).unwrap())
+            .is_none_or(|(_, sync_point, _)| self.context.wait_for(sync_point, 0).unwrap())
     }
 
     /// Waits for the segment running, and makes what it wrote visible.
     pub(crate) fn finish_segment(&mut self) {
-        let (index, sync_point) = self.running.take().expect("No segment running");
+        let (index, sync_point, array) = self.running.take().expect("No segment running");
         self.wait(&sync_point);
+        drop(array);
         let pool = self.pool.data();
         let segment = &self.segments[index];
         let sync = |&(offset, size): &Range| {
@@ -1231,5 +1247,156 @@ impl Drop for Backend {
         for buffer in [self.pool, self.weights, self.image, self.setup.0] {
             self.context.destroy_buffer(buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TensorType, Unary};
+
+    /// Lowers a graph, plans its segments and encodes them at `positions`,
+    /// as sessions do but with no device. Returns the plan, as `n` for each
+    /// node the NPU runs and `c` for each the CPU does, and where in the pool
+    /// each segment loads from.
+    fn encode(graph: &Graph, arch: Arch, positions: &[usize]) -> (String, Vec<Vec<usize>>) {
+        let (offsets, size) = crate::session::layout(graph, &[]);
+        let lowerer = lowering(graph, size, &[0; core::ROUTINES], arch, HashSet::new());
+        let range = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
+        let mut host: Vec<Range> = graph.outputs().iter().copied().map(range).collect();
+        let mut plan = String::new();
+        let mut segments: Vec<Vec<(NodeId, Vec<Operation>)>> = Vec::new();
+        for id in 0..graph.nodes().len() as NodeId {
+            match lowerer.lower(graph, &offsets, id, &|_| positions[0]) {
+                Lowered::Npu(operations) => {
+                    if !plan.ends_with('n') {
+                        segments.push(Vec::new());
+                    }
+                    plan.push('n');
+                    segments.last_mut().unwrap().push((id, operations));
+                }
+                Lowered::Cpu if graph.node(id).op.computes() => {
+                    plan.push('c');
+                    host.extend(graph.node(id).inputs.iter().copied().map(range));
+                }
+                Lowered::Cpu | Lowered::Absorbed => {}
+            }
+        }
+        let states: Vec<Range> = (0..graph.nodes().len() as NodeId)
+            .filter(|&id| matches!(graph.node(id).op, Op::State { .. }))
+            .map(range)
+            .collect();
+        let operations: Vec<Vec<&Operation>> = (segments.iter())
+            .map(|nodes| nodes.iter().flat_map(|node| &node.1).collect())
+            .collect();
+        let planned = transport::plan(&operations, &host, &states);
+        let loads = (planned.iter())
+            .map(|segment| segment.iter().flat_map(|p| &p.loads))
+            .map(|loads| loads.map(|(load, _)| load.tasks[0].outputs[0].0).collect())
+            .collect();
+        let receipt = lowerer.pool_size + core::CHUNK_BYTES;
+        let host = Host {
+            buffers: [receipt + 64, lowerer.weights_size.max(1)].map(Buffer::unbacked),
+            receipt,
+        };
+        for &position in positions {
+            for (nodes, planned) in segments.iter().zip(&planned) {
+                let (mut program, mut cursor) = (Program::default(), Cursor::default());
+                let mut first = 0;
+                for &(id, _) in nodes {
+                    let lowered = lowerer.lower(graph, &offsets, id, &|_| position);
+                    let Lowered::Npu(operations) = lowered else {
+                        unreachable!()
+                    };
+                    let planned = &planned[first..][..operations.len()];
+                    transport::encode_all(&mut program, &operations, planned, &mut cursor, host);
+                    first += operations.len();
+                }
+                cursor.finish(&mut program);
+            }
+        }
+        (plan, loads)
+    }
+
+    #[test]
+    fn takes_products_of_any_shape() {
+        let products = |arch, dtype, tokens: usize, [rows, columns]: [usize; 2], norm| {
+            let value = |width| TensorType::f32(&[tokens, width]);
+            let mut plans = [0; 4].map(|_| String::new());
+            for (end, plan) in plans.iter_mut().enumerate() {
+                let mut g = Graph::new();
+                let mut x = g.input("x", value(columns));
+                if norm {
+                    let w = g.parameter("norm", TensorType::new(&[columns], DType::BF16));
+                    x = g.rms_norm(x, w, 1e-5);
+                }
+                let product = |g: &mut Graph, name| {
+                    let w = g.parameter(name, TensorType::new(&[rows, columns], dtype));
+                    g.matmul_bt(x, w)
+                };
+                let outputs = match end {
+                    0 => ["a", "b"].map(|name| product(&mut g, name)).to_vec(),
+                    1 => {
+                        let residual = g.input("residual", value(rows));
+                        let a = product(&mut g, "a");
+                        vec![g.add(residual, a)]
+                    }
+                    // Either product of a SwiGLU first.
+                    _ => {
+                        let mut pair = ["a", "b"].map(|name| product(&mut g, name));
+                        if end == 3 {
+                            pair.reverse();
+                        }
+                        let gate = g.unary(Unary::Silu, pair[0]);
+                        vec![g.mul(gate, pair[1])]
+                    }
+                };
+                g.set_outputs(&outputs);
+                *plan = encode(&g, arch, &[0]).0;
+            }
+            assert_eq!(plans[2], plans[3], "{arch:?} {dtype:?}, {tokens} tokens");
+        };
+        for arch in [Arch::Aie2, Arch::Aie2p] {
+            for dtype in [DType::BF16, DType::Q8, DType::Q4] {
+                for tokens in [1, 2, 3, 16, 17, 33, 100, 257] {
+                    for shape in [[16, 64], [576, 1536], [1024, 8192]] {
+                        for norm in [false, true] {
+                            products(arch, dtype, tokens, shape, norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn takes_full_attention_of_few_heads() {
+        for heads in 1..=9 {
+            let mut g = Graph::new();
+            let rows = TensorType::f32(&[1500, heads, 64]);
+            let [q, k, v] = ["q", "k", "v"].map(|name| g.input(name, rows.clone()));
+            let y = g.full_attention(q, k, v);
+            g.set_outputs(&[y]);
+            assert_eq!(encode(&g, Arch::Aie2, &[0]).0, "n");
+        }
+    }
+
+    /// The CPU writes the second `t` over the first, which memory tiles
+    /// still hold.
+    #[test]
+    fn segments_load_what_the_host_writes() {
+        let mut g = Graph::new();
+        let [x, z] = ["x", "z"].map(|name| g.input(name, TensorType::f32(&[1, 576])));
+        let t = g.unary(Unary::Erf, x);
+        let y = g.mul(t, z);
+        let t = g.unary(Unary::Erf, y);
+        let mut y = g.mul(t, z);
+        for _ in 0..4 {
+            y = g.mul(y, z);
+        }
+        g.set_outputs(&[y]);
+        let (plan, loads) = encode(&g, Arch::Aie2, &[0]);
+        assert_eq!(plan, "cncnnnnn");
+        assert_eq!(loads[0], loads[1]);
     }
 }

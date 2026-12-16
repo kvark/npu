@@ -64,6 +64,8 @@ const _: () = assert!(core::memory::W.len() + 3 < OUTPUT_BDS[0] as usize);
 /// Shim descriptors of the writes down, in the column of the place's memory
 /// tile.
 const SHIM_WRITER_BDS: [u8; 4] = [6, 7, 14, 15];
+/// Most runs of host memory that an operation writes.
+pub(super) const WRITTEN_RUNS: usize = SHIM_WRITER_BDS.len();
 /// Most steps of a dimension of descriptors: wraps take 10 bits.
 const MAX_WRAP: usize = 1023;
 /// Most runs of inputs that repeat: iterations wrap in 6 bits.
@@ -172,17 +174,13 @@ struct Entry {
 impl Entry {
     fn new(operation: &Operation, sources: Vec<(usize, usize, usize)>) -> Self {
         let (parts, words, writers) = parts(operation);
-        let inputs = operation.tasks.iter().flat_map(|t| &t.inputs);
-        let streamed = (inputs.filter(|i| i.arg == ARG_POOL))
-            .map(|i| i.span())
-            .collect();
         Self {
             load: None,
             sources,
             parts,
             words,
             writers,
-            streamed,
+            streamed: streamed(operation).collect(),
         }
     }
 
@@ -228,12 +226,47 @@ fn find(
     None
 }
 
-/// Plans the transport of operations, in the order they run. The host reads
-/// `host` from host memory.
+/// Plans the transport of the operations of each segment, in the order they
+/// run. The host reads `host` from host memory.
 ///
-/// Values stay on chip for as many operations as memory tiles have slots
-/// for, and come back from host memory after that.
-pub(super) fn plan(operations: &[&Operation], host: &[Range], states: &[Range]) -> Vec<Planned> {
+/// Segments pass values through host memory alone: they may run out of
+/// order, and the host writes values in between, some over what is on chip.
+pub(super) fn plan(
+    segments: &[Vec<&Operation>],
+    host: &[Range],
+    states: &[Range],
+) -> Vec<Vec<Planned>> {
+    let taken: Vec<Vec<Range>> = (segments.iter())
+        .map(|operations| operations.iter().flat_map(|o| taken(o)).collect())
+        .collect();
+    let plan = |(index, operations): (usize, &Vec<&Operation>)| {
+        let others = (taken.iter().enumerate()).filter(|&(other, _)| other != index);
+        let host: Vec<Range> = (host.iter())
+            .chain(others.flat_map(|(_, ranges)| ranges))
+            .copied()
+            .collect();
+        plan_segment(operations, &host, states)
+    };
+    segments.iter().enumerate().map(plan).collect()
+}
+
+/// What an operation takes from the pool.
+fn taken(operation: &Operation) -> impl Iterator<Item = Range> {
+    (operation.broadcasts.iter().copied()).chain(streamed(operation))
+}
+
+/// What an operation streams from the pool.
+fn streamed(operation: &Operation) -> impl Iterator<Item = Range> {
+    (operation.tasks.iter())
+        .flat_map(|task| &task.inputs)
+        .filter(|input| input.arg == ARG_POOL)
+        .map(|input| input.span())
+}
+
+/// Plans the operations of a segment. Values stay on chip for as many of
+/// them as memory tiles have slots for, and come back from host memory after
+/// that.
+fn plan_segment(operations: &[&Operation], host: &[Range], states: &[Range]) -> Vec<Planned> {
     let mut window = operations.len();
     loop {
         if let Some(planned) = plan_within(operations, window, host, states) {
