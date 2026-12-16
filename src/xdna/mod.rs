@@ -95,7 +95,8 @@ use transport::{Cursor, Host, Planned};
 
 /// Sessions of this process, each told apart by its number, and the one
 /// whose state the array holds. Who runs a segment keeps the lock until it
-/// is done, or another session would take the array from it.
+/// is done, or another session would take the array from it. A context
+/// made takes the array too, from whoever held it.
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
 static LAST: Mutex<usize> = Mutex::new(usize::MAX);
 
@@ -765,6 +766,8 @@ impl Backend {
             lower::kernels(operations.iter().flatten().copied().chain(loads)),
         );
 
+        let mut array = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *array = usize::MAX;
         let hw = context
             .create_hw_context(HwContextDesc {
                 name: "session",
@@ -777,6 +780,7 @@ impl Backend {
         context
             .configure_hw_context(hw, &[ComputeUnitDesc { image, function: 0 }])
             .unwrap();
+        drop(array);
         let encoder = context
             .create_command_encoder(CommandEncoderDesc {
                 name: "session",
