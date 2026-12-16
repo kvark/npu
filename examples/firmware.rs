@@ -7,8 +7,11 @@
 #[cfg(target_os = "linux")]
 mod xdna {
     use npu::{
-        CommandEncoderDesc, ComputeUnitDesc, ContextDesc, HwContextDesc, Memory, SyncDirection,
         aie2::{BufferDescriptor, Direction, Lock, Partition, Port, Program, Tile},
+        amdxdna::{
+            CommandEncoderDesc, ComputeUnitDesc, Context, ContextDesc, HwContextDesc, Memory,
+            SyncDirection,
+        },
     };
 
     const WORDS: u32 = 256;
@@ -72,7 +75,7 @@ mod xdna {
     }
 
     pub fn main() {
-        let context = npu::Context::init(ContextDesc::default()).expect("NPU");
+        let context = Context::init(ContextDesc::default()).expect("NPU");
         let image = context.upload("pdi", Memory::Device, &npu::amdxdna::pdi::empty());
         let image = image.unwrap();
         let hw = context

@@ -372,6 +372,60 @@ fn layout_graph(
     (offsets, size)
 }
 
+/// Validates cross-graph sharing invariants before layout/planning.
+fn validate_shared(graphs: &[Graph]) -> Result<(), String> {
+    if graphs.is_empty() {
+        return Err("Session requires at least one graph".into());
+    }
+    for (entry, graph) in graphs.iter().enumerate() {
+        graph.validate().map_err(|e| match graphs.len() {
+            1 => format!("Invalid graph: {e}"),
+            _ => format!("Invalid graph {entry}: {e}"),
+        })?;
+    }
+    let mut shared: HashMap<&str, (bool, usize, NodeId)> = HashMap::new();
+    for (entry, graph) in graphs.iter().enumerate() {
+        for (id, node) in graph.nodes().iter().enumerate() {
+            let (name, is_state) = match node.op {
+                Op::Parameter { ref name } => (name.as_str(), false),
+                Op::State { ref name } => (name.as_str(), true),
+                _ => continue,
+            };
+            match shared.get(name) {
+                Some(&(was_state, first_entry, first_id)) => {
+                    if was_state != is_state {
+                        return Err(format!(
+                            "'{name}' is a parameter in one graph and a state in another"
+                        ));
+                    }
+                    let expected = &graphs[first_entry].node(first_id).ty;
+                    if *expected != node.ty {
+                        return Err(format!(
+                            "Type of shared '{name}' differs across graphs: {expected} vs {}",
+                            node.ty
+                        ));
+                    }
+                }
+                None => {
+                    shared.insert(name, (is_state, entry, id as NodeId));
+                }
+            }
+        }
+    }
+    for graph in graphs {
+        for node in graph.nodes() {
+            if let Op::Input { ref name } = node.op
+                && shared.contains_key(name.as_str())
+            {
+                return Err(format!(
+                    "'{name}' is an input in one graph and a parameter or state in another"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Offsets of the values of `graphs` in a shared pool, its total size, and
 /// shared parameter/state metadata. Parameters and states of the same name
 /// share one offset across all graphs; per-graph temporaries and outputs
@@ -391,16 +445,6 @@ fn layout_all(
             };
             match shared.get_mut(name) {
                 Some(existing) => {
-                    let (first_entry, first_id) = existing.nodes[0];
-                    assert_eq!(
-                        existing.is_state, is_state,
-                        "'{name}' is a parameter in one graph and a state in another"
-                    );
-                    assert_eq!(
-                        graphs[first_entry].node(first_id).ty,
-                        node.ty,
-                        "Type of shared '{name}' differs across graphs"
-                    );
                     existing.nodes.push((entry, id as NodeId));
                 }
                 None => {
@@ -415,17 +459,6 @@ fn layout_all(
                         },
                     );
                 }
-            }
-        }
-    }
-    // Inputs cannot share a name with a parameter or state of another graph.
-    for graph in graphs {
-        for node in graph.nodes() {
-            if let Op::Input { ref name } = node.op {
-                assert!(
-                    !shared.contains_key(name),
-                    "'{name}' is an input in one graph and a parameter or state in another"
-                );
             }
         }
     }
@@ -493,19 +526,27 @@ impl Session {
     }
 
     pub fn with_desc(graph: Graph, desc: &SessionDesc) -> Self {
-        Self::with_graphs(vec![graph], desc)
+        Self::try_with_desc(graph, desc).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Like [`Self::with_desc`], returning an error if `graph` is invalid.
+    pub fn try_with_desc(graph: Graph, desc: &SessionDesc) -> Result<Self, String> {
+        Self::try_with_graphs(vec![graph], desc)
     }
 
     /// Builds one session holding multiple entry-point `graphs` that share
     /// `Parameter` and `State` buffers by name (for example, prompt prefill
     /// and single-token decode sharing weights and KV caches).
     pub fn with_graphs(graphs: Vec<Graph>, desc: &SessionDesc) -> Self {
-        assert!(!graphs.is_empty(), "Session requires at least one graph");
+        Self::try_with_graphs(graphs, desc).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Like [`Self::with_graphs`], returning an error if `graphs` is empty,
+    /// any graph is invalid, or shared parameter/state definitions conflict.
+    pub fn try_with_graphs(graphs: Vec<Graph>, desc: &SessionDesc) -> Result<Self, String> {
+        validate_shared(&graphs)?;
         let mut all_names = Vec::with_capacity(graphs.len());
         for graph in &graphs {
-            graph
-                .validate()
-                .unwrap_or_else(|e| panic!("Invalid graph: {e}"));
             let mut names = HashMap::new();
             for (id, node) in graph.nodes().iter().enumerate() {
                 if let Op::Input { ref name }
@@ -566,7 +607,7 @@ impl Session {
                 }
             }
         }
-        session
+        Ok(session)
     }
 
     fn with_pool(
@@ -1237,5 +1278,15 @@ mod tests {
         ref_single.set("pos", &[0u32]);
         ref_single.run();
         assert_eq!(multi.output_of::<f32>(1, 0), ref_single.output::<f32>(0));
+
+        // Fallible constructors reject empty lists and conflicting shared definitions.
+        assert!(Session::try_with_graphs(vec![], &desc).is_err());
+        let mut a = Graph::new();
+        let wa = a.parameter("w", TensorType::f32(&[4, 4]));
+        a.set_outputs(&[wa]);
+        let mut b = Graph::new();
+        let wb = b.parameter("w", TensorType::f32(&[8, 4]));
+        b.set_outputs(&[wb]);
+        assert!(Session::try_with_graphs(vec![a, b], &desc).is_err());
     }
 }
