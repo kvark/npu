@@ -50,7 +50,25 @@ jobs:
         run: |
           rustup target add aarch64-apple-ios
           cargo clippy --target aarch64-apple-ios --all-targets -- -D warnings
+      - name: Clippy (Android)
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add aarch64-linux-android
+          cargo clippy --target aarch64-linux-android --all-targets -- -D warnings
+      # Its tools read the code generated for Hexagon: without them, the
+      # tests of that code pass vacuously.
+      - name: LLVM
+        if: runner.os == 'Linux'
+        run: rustup component add llvm-tools
       # Runners have no NPU: sessions run on the CPU, and the tests that
       # compare an NPU with the CPU pass vacuously. Examples build too.
       - name: Tests
         run: cargo test
+      # Without the app's window and microphone, which take system libraries.
+      - name: Assistant
+        if: runner.os == 'Linux'
+        working-directory: apps/assistant
+        run: |
+          cargo fmt -- --check
+          cargo clippy --no-default-features --all-targets -- -D warnings
+          cargo test --no-default-features
