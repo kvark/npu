@@ -51,6 +51,11 @@ pub(super) const TILE_PRODUCT: u32 = 4;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) const TILES: usize = 128;
 
+/// The method that sets whether runs are off, a word of input: workers then
+/// leave at their next barrier, as one whose call failed never comes to it.
+/// It also counts none at the barrier, for the next run.
+pub(super) const ABORT: u32 = 5;
+
 /// Functions of the DSP's system that the module calls, from the Hexagon
 /// SDK's `HAP_compute_res.h` and `HAP_power.h`.
 const IMPORTS: [&str; 8] = [
@@ -71,6 +76,9 @@ const VTCM_PTR: usize = 4;
 pub(super) const HMX_LOCK: usize = 5;
 pub(super) const HMX_UNLOCK: usize = 6;
 const POWER_SET: usize = 7;
+/// The imports that HMX takes, as bits of the first result of [`SETUP`].
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(super) const HMX_IMPORTS: u32 = ((1 << IMPORTS.len()) - 1) & !(1 << POWER_SET);
 
 /// `HAP_power_set_HMX`, a type of power request.
 const POWER_HMX: i32 = 13;
@@ -85,6 +93,8 @@ pub(super) const DATA_VTCM: usize = 12;
 const DATA_VTCM_SIZE: usize = 16;
 /// The pool of the run, as worker 0 has it.
 const DATA_POOL: usize = 20;
+/// Whether the run is off, see [`ABORT`].
+const DATA_ABORTED: usize = 24;
 const POWER_CONTEXT: usize = 64;
 
 fn r(n: u8) -> R {
@@ -132,6 +142,7 @@ fn dispatcher(a: &mut Asm, table: Label) {
     let run = a.label();
     let setup_method = a.label();
     let tile_method = a.label();
+    let abort = a.label();
     a.lsri(r(4), r(2), 24).end();
     a.andi(r(4), r(4), 0x1f).end();
     a.cmp_eqi(P0, r(4), 0).end();
@@ -142,6 +153,8 @@ fn dispatcher(a: &mut Asm, table: Label) {
     a.jump_if(P0, setup_method).end();
     a.cmp_eqi(P0, r(4), TILE_PRODUCT as i32).end();
     a.jump_if(P0, tile_method).end();
+    a.cmp_eqi(P0, r(4), ABORT as i32).end();
+    a.jump_if(P0, abort).end();
     // Close, and methods we do not have.
     a.tfri(r(0), 0).jumpr(LR).end();
 
@@ -151,6 +164,15 @@ fn dispatcher(a: &mut Asm, table: Label) {
     a.tfri(r(5), 1).tfri(r(6), 0).end();
     a.memw_st(r(3), 16, r(5)).end();
     a.memw_st(r(3), 20, r(6)).end();
+    a.tfri(r(0), 0).jumpr(LR).end();
+
+    a.bind(abort);
+    a.memw(r(4), r(3), 0).end();
+    a.memw(r(4), r(4), 0).end();
+    a.tfri(r(6), 0).end();
+    a.adr_data(r(5), 0).end();
+    a.memw_st(r(5), 0, r(6)).end();
+    a.memw_st(r(5), DATA_ABORTED as i32, r(4)).end();
     a.tfri(r(0), 0).jumpr(LR).end();
 
     // Run: buffers of 8 bytes each, an address and a size. The first holds
@@ -185,6 +207,9 @@ fn dispatcher(a: &mut Asm, table: Label) {
     a.bind(told);
     a.tfr(r(2), r(5)).end();
     barrier(a, r(2));
+    let next = a.label();
+    let done = a.label();
+    jump_if_aborted(a, done);
     a.adr_data(r(9), DATA_POOL).end();
     a.memw(r(7), r(9), 0).end();
     a.memw_st(SP, STATE + 16, r(7)).end();
@@ -192,8 +217,6 @@ fn dispatcher(a: &mut Asm, table: Label) {
     a.add(r(8), r(8), r(7)).end();
     a.memw_st(SP, STATE + 20, r(8)).end();
 
-    let next = a.label();
-    let done = a.label();
     a.bind(next);
     a.memw(r(6), SP, STATE + 4).end();
     a.cmp_eqi(P0, r(6), 0).end();
@@ -211,6 +234,7 @@ fn dispatcher(a: &mut Asm, table: Label) {
     a.callr(r(28)).end();
     a.memw(r(2), SP, STATE + 12).end();
     barrier(a, r(2));
+    jump_if_aborted(a, done);
     a.memw(r(3), SP, STATE).end();
     a.memw(r(6), SP, STATE + 4).end();
     a.addi(r(3), r(3), 4 * COMMAND_WORDS as i32).end();
@@ -417,7 +441,16 @@ fn tile_product(a: &mut Asm) {
     a.dealloc_return().end();
 }
 
-/// Waits until `workers` threads have come. Changes `r0` to `r5` and `p0`.
+/// Jumps to `target` if the run is off. Changes `r5` and `p0`.
+fn jump_if_aborted(a: &mut Asm, target: Label) {
+    a.adr_data(r(5), DATA_ABORTED).end();
+    a.memw(r(5), r(5), 0).end();
+    a.cmp_eqi(P0, r(5), 0).end();
+    a.jump_unless(P0, target).end();
+}
+
+/// Waits until `workers` threads have come, or the run is off. Changes `r0`
+/// to `r5` and `p0`.
 ///
 /// The count of threads that came is at byte 0 of the data, the number of
 /// barriers passed at byte 4. The last thread to come resets the count and
@@ -445,6 +478,9 @@ pub(super) fn barrier(a: &mut Asm, workers: R) {
     a.bind(wait);
     a.memw(r(5), r(3), 4).end();
     a.cmp_eq(P0, r(5), r(4)).end();
+    a.jump_unless(P0, out).end();
+    a.memw(r(5), r(3), DATA_ABORTED as i32).end();
+    a.cmp_eqi(P0, r(5), 0).end();
     a.jump_if(P0, wait).end();
     a.bind(out);
 }
