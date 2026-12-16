@@ -274,6 +274,20 @@ fn segments() {
     compare(g, 1, 1e-2);
 }
 
+/// Segments that run in another order than planned: the second waits for
+/// nothing, and the first takes `x` too.
+#[test]
+fn segments_out_of_order() {
+    let mut g = Graph::new();
+    let [x, y, z] = ["x", "y", "z"].map(|name| g.input(name, TensorType::f32(&[1, 576])));
+    let a = g.unary(Unary::Erf, y);
+    let first = g.mul(a, x);
+    let b = g.unary(Unary::Erf, first);
+    let second = g.mul(x, z);
+    g.set_outputs(&[b, second]);
+    compare_at(g, 2, 1e-2, &[0, 0, 0]);
+}
+
 /// Sessions that run in turn, of other code and other products: each takes
 /// the array back from the one before, and from one made in between.
 #[test]
