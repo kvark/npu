@@ -312,6 +312,20 @@ pub struct Buffer {
 unsafe impl Send for Buffer {}
 unsafe impl Sync for Buffer {}
 
+#[cfg(test)]
+impl Buffer {
+    /// A buffer of no memory, to encode commands for.
+    pub(crate) fn unbacked(size: usize) -> Self {
+        Self {
+            handle: 0,
+            data: ptr::null_mut(),
+            size: size as u64,
+            device_address: 1 << 32,
+            mapping_size: 0,
+        }
+    }
+}
+
 impl Buffer {
     /// CPU pointer to the start of the buffer.
     pub fn data(&self) -> *mut u8 {

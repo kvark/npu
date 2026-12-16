@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::{
     ARG_POOL, ARG_WEIGHTS, CORES, Range,
     core::{self, GemmShape, Routine, command, input_address, memory},
-    transport::MAX_RUNS,
+    transport::{MAX_RUNS, WRITTEN_RUNS},
 };
 use crate::{
     Bf16, DType, TensorType,
@@ -647,7 +647,7 @@ fn linears(
             // not both. GEMMs take three products, as tokens alone do, and
             // on AIE2 the norm.
             let together = if (single || gemm) && !wide { 3 } else { 1 };
-            if !gemm && !single && matches!(end, Some(End::Residual { .. })) {
+            if !single && matches!(end, Some(End::Residual { .. })) {
                 norm = None;
             }
             if gemm
@@ -832,7 +832,7 @@ impl Lowerer {
         // units of the operation: blocks in turn of the two products of
         // `silu(gate) * up`. `int8` ones take a chunk of scales before every
         // few blocks of a share.
-        for linear in linears.values_mut() {
+        for (first, linear) in linears.iter_mut() {
             let matrices: Vec<_> = (linear.products.iter())
                 .map(|&p| graph.node(p).inputs[1])
                 .collect();
@@ -882,11 +882,11 @@ impl Lowerer {
                 // and its partner take half of each, or of fewer, halving.
                 // An operation takes a group on all cores, or two on half
                 // of them, which then take twice the units. As many units as
-                // fit. Of these, the fewest bytes streamed to a core: `x`
-                // streams again for each operation. Groups that a core and
-                // its partner take, or one that a core takes. Each half
-                // writes a run of each result: two groups take two at most,
-                // of the four runs an operation writes.
+                // fit. Of these, groups that a core and its partner take,
+                // or one that a core takes, if any, then the fewest bytes
+                // streamed to a core: `x` streams again for each operation.
+                // Each half writes a run of each result: two groups take two
+                // at most, of the four runs an operation writes.
                 let residual = matches!(linear.end, End::Residual { .. }) || column_parts.len() > 1;
                 let results = match linear.end {
                     End::Plain => linear.products.len(),
@@ -915,8 +915,9 @@ impl Lowerer {
                     // core and its partner: groups go to cores alone.
                     let alone = shape.paired_tokens() < core::GEMM_GROUP;
                     let paired = paired(least) || groups == 1 || alone;
-                    let runs = split * results <= 4;
-                    (paired && groups >= split && runs).then_some((streamed, tokens, each, split))
+                    let runs = split * results <= WRITTEN_RUNS;
+                    let cost = (!paired, streamed);
+                    (groups >= split && runs).then_some((cost, tokens, each, split))
                 };
                 let most = match shape.paired_tokens() < core::GEMM_GROUP {
                     true => shape.tokens(),
@@ -1053,7 +1054,7 @@ impl Lowerer {
                 linear.passes.push(pass);
             }
             let absorbed = &mut lowerer.absorbed;
-            absorbed.extend(&linear.products[1..]);
+            absorbed.extend(linear.products.iter().filter(|&p| p != first));
             absorbed.extend(linear.norm);
             absorbed.extend(linear.bias.map(|(add, _)| add));
             match linear.end {
@@ -1127,8 +1128,12 @@ impl Lowerer {
             match writes.collect::<Result<Vec<_>, _>>() {
                 Ok(writes) => {
                     for (value, write) in writes {
-                        let rows = graph.node(graph.node(write).inputs[0]).ty.shape[0];
-                        lowerer.positions = lowerer.positions.min(rows);
+                        let rows = |id: NodeId| graph.node(id).ty.shape[0];
+                        let [state, rows_in, _] = graph.node(write).inputs[..] else {
+                            unreachable!()
+                        };
+                        let most = (rows(state) + 1).saturating_sub(rows(rows_in));
+                        lowerer.positions = lowerer.positions.min(most);
                         lowerer.writes.insert(value, write);
                         lowerer.absorbed.insert(write);
                     }
@@ -1397,7 +1402,12 @@ impl Context<'_> {
         let w = self.graph.node(write);
         let value = &self.graph.node(w.inputs[1]).ty;
         let row = value.size() / value.shape[0];
-        self.offset(w.inputs[0]) + (self.pos)(w.inputs[2]) * row
+        let (position, rows) = ((self.pos)(w.inputs[2]), w.ty.shape[0]);
+        assert!(
+            position + value.shape[0] <= rows,
+            "Write at {position} past the end of a state of {rows} rows"
+        );
+        self.offset(w.inputs[0]) + position * row
     }
 
     fn linear(&self, linear: &Linear) -> Vec<Operation> {
@@ -1908,7 +1918,9 @@ impl Context<'_> {
             .step_by(most)
             .flat_map(|first| (0..hq).map(move |head| (head, first)))
             .collect();
-        let operations = shares.chunks(CORES).map(|shares| Operation {
+        // Heads of the same rows go down in a run.
+        let together = CORES.min(WRITTEN_RUNS * hq);
+        let operations = shares.chunks(together).map(|shares| Operation {
             tasks: shares
                 .iter()
                 .enumerate()

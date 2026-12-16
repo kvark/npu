@@ -215,7 +215,7 @@ fn waits(graph: &Graph, offsets: &[usize], plan: &[Step]) -> Vec<Vec<usize>> {
 /// `unstored` parameters. Dead temporary buffers are reused only by nodes
 /// that transitively depend on every user of the previous occupant, so
 /// independent branches keep disjoint storage and can still run in parallel.
-fn layout(graph: &Graph, unstored: &[NodeId]) -> (Vec<usize>, usize) {
+pub(crate) fn layout(graph: &Graph, unstored: &[NodeId]) -> (Vec<usize>, usize) {
     let nodes = graph.nodes();
     let count = nodes.len();
     let storage: Vec<NodeId> = (0..count as NodeId).map(|id| graph.storage(id)).collect();
