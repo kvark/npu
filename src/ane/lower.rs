@@ -238,6 +238,40 @@ impl<W: io::Write> Lowerer<'_, W> {
                 let denominator = self.binary("add", &shape, &exp, &one);
                 self.binary("real_div", &shape, &x, &denominator)
             }
+            Op::Unary(Unary::Gelu | Unary::GeluTanh) => {
+                // `x / (1 + exp(-2 sqrt(2 / pi) * (t + 0.044715 t^3)))`, with
+                // `t` clamped to [-6, 6] so `t^2` never overflows `fp16` while
+                // large positive/negative `x` still map to `x` and `0`.
+                let x = self.value(inputs[0]);
+                let lo = self.b.scalar(-6.0);
+                let hi = self.b.scalar(6.0);
+                let t = self.binary("maximum", &shape, &x, &lo);
+                let t = self.binary("minimum", &shape, &t, &hi);
+                let t2 = self.binary("mul", &shape, &t, &t);
+                let c = self.b.scalar(0.044_715);
+                let ct2 = self.binary("mul", &shape, &t2, &c);
+                let one = self.b.scalar(1.0);
+                let poly = self.binary("add", &shape, &ct2, &one);
+                let scale = self.b.scalar(-2.0 * (2.0 / std::f32::consts::PI).sqrt());
+                let st = self.binary("mul", &shape, &t, &scale);
+                let u = self.binary("mul", &shape, &st, &poly);
+                let exp = self.b.op(&shape, &format!("exp(x = {u})"));
+                let denominator = self.binary("add", &shape, &exp, &one);
+                self.binary("real_div", &shape, &x, &denominator)
+            }
+            Op::LayerNorm { eps } => {
+                let x = self.value(inputs[0]);
+                let axes = self.b.ints(&[-1]);
+                let epsilon = self.b.scalar(eps);
+                let normalized = self.b.op(
+                    &shape,
+                    &format!("layer_norm(axes = {axes}, epsilon = {epsilon}, x = {x})"),
+                );
+                let weight = self.value(inputs[1]);
+                let scaled = self.binary("mul", &shape, &normalized, &weight);
+                let bias = self.value(inputs[2]);
+                self.binary("add", &shape, &scaled, &bias)
+            }
             Op::RmsNorm { eps } => {
                 // `x / sqrt(mean(x²) + eps)` is a layer norm of `x` next to
                 // `-x`, whose mean is zero.
@@ -310,10 +344,14 @@ impl<W: io::Write> Lowerer<'_, W> {
         self.vars.insert(id, var);
     }
 
-    /// Scores of each head of a group against the keys, masked, softmax,
-    /// then the weighted values.
+    /// Scores of each head of a group against the keys, masked if causal,
+    /// softmax, then the weighted values.
     fn attention(&mut self, id: NodeId, writes: &[NodeId]) -> String {
-        let inputs = self.graph.node(id).inputs.clone();
+        let node = self.graph.node(id);
+        let Op::Attention { causal, .. } = node.op else {
+            unreachable!()
+        };
+        let inputs = node.inputs.clone();
         let &[tokens, heads, dim] = &self.shape(inputs[0])[..] else {
             unreachable!()
         };
@@ -321,7 +359,7 @@ impl<W: io::Write> Lowerer<'_, W> {
             unreachable!()
         };
         let group = heads / kv_heads;
-        let fresh = writes.contains(&inputs[1]);
+        let fresh = causal && writes.contains(&inputs[1]);
         // Keys and values: the cache, then the rows written by the program.
         let cached = |this: &mut Self, input: NodeId| {
             if !fresh {
@@ -350,17 +388,21 @@ impl<W: io::Write> Lowerer<'_, W> {
         let q = self.transpose(&q, &[tokens, heads, dim], &[1, 0, 2]);
         let q = self.reshape(&q, &[kv_heads, group * tokens, dim]);
         let scores = self.matmul(&[kv_heads, group * tokens, length], &q, &k, true);
-        let scores = self.reshape(&scores, &[kv_heads, group, tokens, length]);
-        let pos = root(self.graph, inputs[3]);
-        let mask = Source::Mask {
-            pos,
-            tokens,
-            rows,
-            fresh,
-        };
-        let mask = self.input(mask, vec![tokens, length]);
         let shape = [kv_heads, group, tokens, length];
-        let scores = self.binary("add", &shape, &scores, &mask);
+        let scores = self.reshape(&scores, &shape);
+        let scores = if causal {
+            let pos = root(self.graph, inputs[3]);
+            let mask = Source::Mask {
+                pos,
+                tokens,
+                rows,
+                fresh,
+            };
+            let mask = self.input(mask, vec![tokens, length]);
+            self.binary("add", &shape, &scores, &mask)
+        } else {
+            scores
+        };
         let axis = self.b.int(3);
         let weights = (self.b).op(&shape, &format!("softmax(axis = {axis}, x = {scores})"));
         let weights = self.reshape(&weights, &[kv_heads, group * tokens, length]);

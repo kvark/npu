@@ -168,10 +168,11 @@ fn module() -> Option<&'static Module> {
 #[cfg(target_os = "android")]
 static RUN: Mutex<()> = Mutex::new(());
 
-/// A call of the module for a worker: its arguments and the pool.
+/// A call of the module for a worker: its arguments and the pool. Both
+/// pointers stay alive and unmoved until every worker reports done.
 #[cfg(target_os = "android")]
 struct Job {
-    args: Vec<u8>,
+    args: (*const u8, usize),
     /// The pool, for worker 0.
     pool: Option<(*mut u8, usize)>,
 }
@@ -181,13 +182,14 @@ unsafe impl Send for Job {}
 
 #[cfg(target_os = "android")]
 fn call(module: &Module, job: &Job) -> Result<(), i32> {
+    let args = unsafe { std::slice::from_raw_parts(job.args.0, job.args.1) };
     match job.pool {
         // The pool stays alive and unmoved until every worker is done.
         Some((ptr, size)) => {
             let pool = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
-            module.invoke(program::RUN, &[&job.args], &mut [pool])
+            module.invoke(program::RUN, &[args], &mut [pool])
         }
-        None => module.invoke(program::RUN, &[&job.args], &mut []),
+        None => module.invoke(program::RUN, &[args], &mut []),
     }
 }
 
@@ -256,10 +258,20 @@ impl Drop for Workers {
     }
 }
 
+/// Pre-serialized argument buffers for one segment's workers, patched in place
+/// at each run so [`Backend::run_segment`] allocates nothing.
+#[cfg(target_os = "android")]
+struct Payloads {
+    workers: Vec<Vec<u8>>,
+    /// Byte offset of command `i`'s first word in each worker buffer.
+    offsets: Vec<usize>,
+}
+
 #[cfg(target_os = "android")]
 pub(crate) struct Backend {
     pool: Shared,
     plan: Plan,
+    payloads: Vec<Payloads>,
     module: &'static Module,
     workers: Workers,
     count: usize,
@@ -315,11 +327,10 @@ impl Backend {
         unsafe { pool.ptr.write_bytes(0, plan.size) };
         // A run of nothing, by one worker, tells whether the DSP takes the
         // pool, before workers wait for one another on it.
+        let mut probe_args = [0u8; 16];
+        probe_args[4..8].copy_from_slice(&1u32.to_le_bytes());
         let probe = Job {
-            args: [0, 1, 0, 0]
-                .iter()
-                .flat_map(|w: &u32| w.to_le_bytes())
-                .collect(),
+            args: (probe_args.as_ptr(), probe_args.len()),
             pool: Some((pool.ptr, pool.size)),
         };
         let probed = {
@@ -334,10 +345,39 @@ impl Backend {
             return None;
         }
         log::debug!("Hexagon: a pool of {} bytes", pool.size);
+        let payloads: Vec<Payloads> = plan
+            .segments
+            .iter()
+            .map(|segment| {
+                let mut offsets = Vec::with_capacity(segment.commands.len());
+                let mut at = 16usize;
+                for cmd in &segment.commands {
+                    offsets.push(at);
+                    at += cmd.len() * 4;
+                }
+                let workers = (0..count)
+                    .map(|worker| {
+                        let scratch = plan.scratch + worker * plan.scratch_size;
+                        let header =
+                            [worker, count, segment.commands.len(), scratch].map(|w| w as u32);
+                        let mut bytes = Vec::with_capacity(at);
+                        for word in header
+                            .into_iter()
+                            .chain(segment.commands.iter().flatten().copied())
+                        {
+                            bytes.extend_from_slice(&word.to_le_bytes());
+                        }
+                        bytes
+                    })
+                    .collect();
+                Payloads { workers, offsets }
+            })
+            .collect();
         let workers = Workers::new(module, count);
         let backend = Self {
             pool,
             plan,
+            payloads,
             module,
             workers,
             count,
@@ -429,10 +469,6 @@ impl Backend {
         }
     }
 
-    fn read_u32(&self, offset: usize) -> u32 {
-        unsafe { (self.pool.ptr.add(offset) as *const u32).read() }
-    }
-
     /// Runs a segment of the plan whole: the host waits for it.
     pub(crate) fn start_segment(
         &mut self,
@@ -453,7 +489,7 @@ impl Backend {
 
     pub(crate) fn run_segment(&mut self, index: usize, _graph: &Graph, _offsets: &[usize]) {
         let segment = &self.plan.segments[index];
-        let mut commands = segment.commands.clone();
+        let payloads = &mut self.payloads[index];
         for patch in &segment.patches {
             match *patch {
                 Patch::Word {
@@ -464,12 +500,16 @@ impl Backend {
                     scale,
                     limit,
                 } => {
-                    let position = self.read_u32(position);
+                    let position = unsafe { (self.pool.ptr.add(position) as *const u32).read() };
                     assert!(
                         position <= limit,
                         "Position {position} past the end of a state"
                     );
-                    commands[command][word] = base + position * scale;
+                    let bytes = (base + position * scale).to_le_bytes();
+                    let at = payloads.offsets[command] + 4 * word;
+                    for args in &mut payloads.workers {
+                        args[at..at + 4].copy_from_slice(&bytes);
+                    }
                 }
                 Patch::Rope {
                     table,
@@ -478,7 +518,8 @@ impl Backend {
                     half,
                     theta,
                 } => {
-                    let position = self.read_u32(position) as usize;
+                    let position =
+                        unsafe { (self.pool.ptr.add(position) as *const u32).read() } as usize;
                     let out = unsafe { self.pool.ptr.add(table) } as *mut f32;
                     for row in 0..rows {
                         for i in 0..half {
@@ -495,11 +536,9 @@ impl Backend {
             }
         }
         let job = |worker: usize| {
-            let scratch = self.plan.scratch + worker * self.plan.scratch_size;
-            let header = [worker, self.count, commands.len(), scratch].map(|w| w as u32);
-            let words = header.into_iter().chain(commands.iter().flatten().copied());
+            let args = &payloads.workers[worker];
             Job {
-                args: words.flat_map(|w| w.to_le_bytes()).collect(),
+                args: (args.as_ptr(), args.len()),
                 pool: (worker == 0).then_some((self.pool.ptr, self.pool.size)),
             }
         };
