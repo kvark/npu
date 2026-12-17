@@ -434,3 +434,26 @@ fn states() {
     }
     assert!(close(npu.output(0), cpu.output(0)), "After a reset");
 }
+
+#[test]
+fn whisper_ops() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[16, 64]));
+    let w = g.parameter("ln_w", TensorType::f32(&[64]));
+    let b = g.parameter("ln_b", TensorType::f32(&[64]));
+    let h = g.layer_norm(x, w, b, 1e-5);
+    let wq = g.parameter("wq", TensorType::new(&[64, 64], DType::BF16));
+    let bq = g.parameter("bq", TensorType::f32(&[64]));
+    let q = g.matmul_bt(h, wq);
+    let q = g.add_bias(q, bq);
+    let k = g.matmul_bt(h, wq);
+    let v = g.matmul_bt(h, wq);
+    let v = g.add_bias(v, bq);
+    let [qh, kh, vh] = [q, k, v].map(|t| g.reshape(t, &[16, 2, 32]));
+    let a = g.full_attention(qh, kh, vh);
+    let a = g.reshape(a, &[16, 64]);
+    let y = g.add(x, a);
+    let y = g.gelu(y);
+    g.set_outputs(&[y]);
+    compare(g, 0, 5e-3);
+}

@@ -10,7 +10,8 @@
 pub mod aie2;
 #[cfg(target_os = "linux")]
 pub mod amdxdna;
-#[cfg(target_vendor = "apple")]
+// Plans and lowers MIL everywhere; runs it on Apple platforms.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod ane;
 mod cpu;
 // Generates code everywhere; runs it on Android.

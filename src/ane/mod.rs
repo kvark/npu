@@ -16,10 +16,13 @@
 
 mod lower;
 mod mil;
+#[cfg(target_vendor = "apple")]
 mod sys;
 
+use std::collections::HashSet;
+#[cfg(target_vendor = "apple")]
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::File,
     hash::{DefaultHasher, Hash as _, Hasher as _},
     io,
@@ -27,13 +30,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(target_vendor = "apple")]
+use crate::{Bf16, Device, F16, NotSupportedError, session::Line};
 use crate::{
-    Bf16, Device, F16, NotSupportedError,
     ir::{DType, Graph, NodeId, Op, Unary},
-    session::{Line, Step},
+    session::Step,
 };
-use lower::{MASKED, MAX_WIDTH, Program, Segment, Source, root, split};
+#[cfg(target_vendor = "apple")]
+use lower::{MASKED, Program, Source};
+use lower::{MAX_WIDTH, Segment, root, split};
+#[cfg(target_vendor = "apple")]
 pub(crate) use sys::temporary;
+#[cfg(target_vendor = "apple")]
 use sys::{Layout, Model, Request, Surface};
 
 /// Bytes of `fp16` weights past which a run of operations is cut into
@@ -43,10 +51,12 @@ use sys::{Layout, Model, Request, Surface};
 const MAX_WEIGHTS: usize = 128 << 20;
 
 /// Values are aligned to cache lines, as in the session's own pool.
+#[cfg(target_vendor = "apple")]
 const ALIGNMENT: usize = 64;
 
 /// A copy of a state for the Neural Engine to read, keyed by its shared pool
 /// `offset` across all entry points.
+#[cfg(target_vendor = "apple")]
 struct State {
     /// Where the state is in the pool, its element type, and element count.
     offset: usize,
@@ -57,6 +67,7 @@ struct State {
 }
 
 /// A segment's program, ready to run.
+#[cfg(target_vendor = "apple")]
 struct Compiled {
     model: Model,
     request: Request,
@@ -67,6 +78,7 @@ struct Compiled {
     outputs: Vec<(NodeId, Range<usize>, Surface, Layout)>,
 }
 
+#[cfg(target_vendor = "apple")]
 pub(crate) struct Backend {
     /// Owned, written through pointers the session holds.
     pool: *mut [Line],
@@ -85,6 +97,7 @@ pub(crate) struct Backend {
 }
 
 /// The Neural Engine that sessions run on.
+#[cfg(target_vendor = "apple")]
 pub(crate) fn device() -> Result<Device, NotSupportedError> {
     let info = sys::info().ok_or(NotSupportedError::NoSupportedDeviceFound)?;
     let name = match info.chip.is_empty() {
@@ -129,6 +142,7 @@ fn supported(graph: &Graph, id: NodeId, absorbed: &[bool]) -> bool {
         matches!(node.op, Op::Parameter { .. }) && node.ty.dtype != DType::U32
     };
     let value = |id| activation(graph, id);
+    let operand = |id| value(id) || parameter(id);
     let node = graph.node(id);
     let i = &node.inputs;
     match node.op {
@@ -138,23 +152,27 @@ fn supported(graph: &Graph, id: NodeId, absorbed: &[bool]) -> bool {
             plain && value(i[0]) && (parameter(i[1]) || value(i[1]) && fits(graph, id))
         }
         Op::Add | Op::Mul => {
-            let operand = |id| value(id) || parameter(id);
+            let broadcast = |a: &[usize], b: &[usize]| {
+                a.iter()
+                    .rev()
+                    .zip(b.iter().rev())
+                    .all(|(&x, &y)| x == y || x == 1 || y == 1)
+            };
             operand(i[0])
                 && operand(i[1])
                 && (value(i[0]) || value(i[1]))
-                && shape(i[0]) == shape(i[1])
+                && fits(graph, id)
+                && broadcast(shape(i[0]), shape(i[1]))
         }
-        Op::Unary(Unary::Silu) => value(i[0]),
+        Op::Unary(Unary::Silu | Unary::Gelu | Unary::GeluTanh) => value(i[0]),
         Op::RmsNorm { .. } => value(i[0]) && parameter(i[1]),
+        Op::LayerNorm { .. } => value(i[0]) && operand(i[1]) && operand(i[2]),
         Op::Rope { .. } => value(i[0]) && shape(id)[2] % 2 == 0,
-        Op::Attention {
-            causal: true,
-            window: 0,
-        } => {
-            let fresh = absorbed[i[1] as usize];
+        Op::Attention { causal, window: 0 } => {
+            let fresh = causal && absorbed[i[1] as usize];
             let rows = shape(i[1])[0] + if fresh { shape(i[0])[0] } else { 0 };
             value(i[0])
-                && fresh == absorbed[i[2] as usize]
+                && fresh == (causal && absorbed[i[2] as usize])
                 && (fresh || value(i[1]) && value(i[2]))
                 && rows <= MAX_WIDTH
         }
@@ -308,6 +326,7 @@ fn plan(graph: &Graph) -> (Vec<Step>, Vec<Segment>) {
 
 /// Copies rows of float values (`f32`, `bf16`, or `f16`) to an `fp16`
 /// surface, from row `first`. `f16` rows copy directly without conversion.
+#[cfg(target_vendor = "apple")]
 fn upload(surface: &Surface, layout: &Layout, data: &[u8], dtype: DType, first: usize) {
     let row_bytes = layout.width * dtype.size();
     surface.access(|bytes| {
@@ -333,14 +352,9 @@ fn upload(surface: &Surface, layout: &Layout, data: &[u8], dtype: DType, first: 
     });
 }
 
-/// Copies rows of `f32` values to an `fp16` surface.
-fn upload_f32(surface: &Surface, layout: &Layout, data: &[f32]) {
-    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-    upload(surface, layout, bytes, DType::F32, 0);
-}
-
 /// Copies an `fp16` surface to `columns` of the rows of `data` (`f32`,
 /// `bf16`, or `f16`). `f16` columns copy directly without conversion.
+#[cfg(target_vendor = "apple")]
 fn download(
     surface: &Surface,
     layout: &Layout,
@@ -374,8 +388,10 @@ fn download(
 }
 
 /// Hashes what is written to it.
+#[cfg(target_vendor = "apple")]
 struct Hashing(DefaultHasher);
 
+#[cfg(target_vendor = "apple")]
 impl io::Write for Hashing {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.write(bytes);
@@ -388,6 +404,7 @@ impl io::Write for Hashing {
 }
 
 /// A segment to lower, with the values of its parameters.
+#[cfg(target_vendor = "apple")]
 struct Lowering<'a> {
     graph: &'a Graph,
     segment: &'a Segment,
@@ -396,6 +413,7 @@ struct Lowering<'a> {
 
 /// Lowers a program to name it by its content: the directory of `base`
 /// where the daemon reads it. The constants are only hashed, not kept.
+#[cfg(target_vendor = "apple")]
 fn name(base: &Path, source: &Lowering) -> (PathBuf, Program) {
     let blobs = Hashing(DefaultHasher::new());
     let (program, Hashing(mut hasher)) =
@@ -406,6 +424,7 @@ fn name(base: &Path, source: &Lowering) -> (PathBuf, Program) {
 
 /// Writes the text of a program into its directory, unless it is there.
 /// Files are written aside first, so that one is complete once there.
+#[cfg(target_vendor = "apple")]
 fn write(dir: &Path, program: &Program) {
     let path = dir.join("model.mil");
     if path.exists() {
@@ -419,6 +438,7 @@ fn write(dir: &Path, program: &Program) {
 
 /// Writes the weights of a program into its directory, unless they are
 /// there, lowering it again: they never sit in memory all at once.
+#[cfg(target_vendor = "apple")]
 fn write_weights(dir: &Path, program: &Program, source: &Lowering) {
     let path = dir.join(mil::WEIGHTS);
     if path.exists() {
@@ -467,6 +487,7 @@ fn constants(
 }
 
 /// What [`Backend::prepare`] plans that [`Backend::new`] builds from.
+#[cfg(target_vendor = "apple")]
 pub(crate) struct Prepared {
     plans: Vec<Vec<Step>>,
     segments: Vec<Vec<Segment>>,
@@ -474,6 +495,7 @@ pub(crate) struct Prepared {
     held: HashSet<String>,
 }
 
+#[cfg(target_vendor = "apple")]
 impl Backend {
     /// Parameters that only programs read, which the backend keeps until
     /// it compiles them, rather than the pool.
@@ -588,15 +610,24 @@ impl Backend {
         self.pool as *mut u8
     }
 
-    /// Takes what the host wrote to bytes of the pool: states the Neural
-    /// Engine keeps a copy of are copied again.
+    /// Takes what the host wrote to bytes of the pool: uploads only the
+    /// overlapping surface rows of each Neural Engine state copy.
     pub(crate) fn flush(&self, offset: usize, size: usize) {
+        let end = offset + size;
         for state in &self.states {
             let bytes = state.count * state.dtype.size();
-            if state.offset < offset + size && offset < state.offset + bytes {
-                let data =
-                    unsafe { std::slice::from_raw_parts(self.pool().add(state.offset), bytes) };
-                upload(&state.surface, &state.layout, data, state.dtype, 0);
+            let state_end = state.offset + bytes;
+            if state.offset < end && offset < state_end {
+                let row_bytes = state.layout.width * state.dtype.size();
+                let first_row = offset.saturating_sub(state.offset) / row_bytes;
+                let end_row = (end.min(state_end) - state.offset).div_ceil(row_bytes);
+                let data = unsafe {
+                    std::slice::from_raw_parts(
+                        self.pool().add(state.offset + first_row * row_bytes),
+                        (end_row - first_row) * row_bytes,
+                    )
+                };
+                upload(&state.surface, &state.layout, data, state.dtype, first_row);
             }
         }
     }
@@ -616,13 +647,11 @@ impl Backend {
             | Op::MatMul { .. }
             | Op::Add
             | Op::Mul
-            | Op::Unary(Unary::Silu)
+            | Op::Unary(Unary::Silu | Unary::Gelu | Unary::GeluTanh)
             | Op::RmsNorm { .. }
+            | Op::LayerNorm { .. }
             | Op::Rope { .. }
-            | Op::Attention {
-                causal: true,
-                window: 0,
-            } => "shapes or types the Neural Engine does not take",
+            | Op::Attention { window: 0, .. } => "shapes or types the Neural Engine does not take",
             Op::Write => "a write no attention on the Neural Engine takes in",
             _ => "no Neural Engine operation",
         };
@@ -855,15 +884,18 @@ impl Backend {
                 } => {
                     let start = position(pos);
                     let half = dim / 2;
-                    let data: Vec<f32> = (0..tokens * half)
-                        .map(|i| {
-                            let at = (start + i / half) as f32;
-                            let frequency = crate::cpu::frequency(i % half, theta, dim);
-                            let (cos, sin) = crate::cpu::rotation(at, frequency);
-                            if sine { sin } else { cos }
-                        })
-                        .collect();
-                    upload_f32(surface, layout, &data);
+                    debug_assert_eq!(layout.width, half);
+                    surface.access(|bytes| {
+                        for (t, offset) in layout.rows().take(tokens).enumerate() {
+                            let at = (start + t) as f32;
+                            let target = &mut bytes[offset..offset + 2 * half];
+                            for (i, dst) in target.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                                let frequency = crate::cpu::frequency(i, theta, dim);
+                                let (cos, sin) = crate::cpu::rotation(at, frequency);
+                                *dst = mil::f16_bits(if sine { sin } else { cos }).to_le_bytes();
+                            }
+                        }
+                    });
                 }
                 Source::Mask {
                     pos,
@@ -877,18 +909,22 @@ impl Backend {
                         "attention past the end of the cache"
                     );
                     let length = rows + if fresh { tokens } else { 0 };
-                    let data: Vec<f32> = (0..tokens * length)
-                        .map(|i| {
-                            let (t, j) = (i / length, i % length);
-                            let visible = match fresh {
-                                true if j < rows => j < start,
-                                true => j - rows <= t,
-                                false => j <= start + t,
-                            };
-                            if visible { 0.0 } else { MASKED }
-                        })
-                        .collect();
-                    upload_f32(surface, layout, &data);
+                    debug_assert_eq!(layout.width, length);
+                    let zero = mil::f16_bits(0.0).to_le_bytes();
+                    let masked = mil::f16_bits(MASKED).to_le_bytes();
+                    surface.access(|bytes| {
+                        for (t, offset) in layout.rows().take(tokens).enumerate() {
+                            let target = &mut bytes[offset..offset + 2 * length];
+                            for (j, dst) in target.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                                let visible = match fresh {
+                                    true if j < rows => j < start,
+                                    true => j - rows <= t,
+                                    false => j <= start + t,
+                                };
+                                *dst = if visible { zero } else { masked };
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -919,11 +955,17 @@ impl Backend {
                 start + rows <= state_ty.shape[0],
                 "write past the end of the state"
             );
-            let data = self.bytes(offsets, value, value_ty.size()).to_vec();
+            let value_bytes = value_ty.size();
             let state_offset = offsets[state as usize];
-            let target =
-                unsafe { std::slice::from_raw_parts_mut(pool.add(state_offset), state_ty.size()) };
-            target[start * row * elem..][..data.len()].copy_from_slice(&data);
+            let dst_offset = state_offset + start * row * elem;
+            let written = unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pool.add(offsets[value as usize]),
+                    pool.add(dst_offset),
+                    value_bytes,
+                );
+                std::slice::from_raw_parts(pool.add(dst_offset), value_bytes)
+            };
             let copy = self
                 .states
                 .iter()
@@ -934,7 +976,7 @@ impl Backend {
             upload(
                 &copy.surface,
                 &copy.layout,
-                &data,
+                written,
                 copy.dtype,
                 start * per_row,
             );
@@ -942,8 +984,57 @@ impl Backend {
     }
 }
 
+#[cfg(target_vendor = "apple")]
 impl Drop for Backend {
     fn drop(&mut self) {
         drop(unsafe { Box::from_raw(self.pool) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lower, plan};
+    use crate::{
+        ir::{DType, Graph, TensorType},
+        session::Step,
+    };
+
+    #[test]
+    fn plans_and_lowers_whisper_ops() {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[16, 64]));
+        let w = g.parameter("ln_w", TensorType::f32(&[64]));
+        let b = g.parameter("ln_b", TensorType::f32(&[64]));
+        let h = g.layer_norm(x, w, b, 1e-5);
+        let wq = g.parameter("wq", TensorType::new(&[64, 64], DType::BF16));
+        let bq = g.parameter("bq", TensorType::f32(&[64]));
+        let q = g.matmul_bt(h, wq);
+        let q = g.add_bias(q, bq);
+        let k = g.matmul_bt(h, wq);
+        let v = g.matmul_bt(h, wq);
+        let v = g.add_bias(v, bq);
+        let [qh, kh, vh] = [q, k, v].map(|t| g.reshape(t, &[16, 2, 32]));
+        let a = g.full_attention(qh, kh, vh);
+        let a = g.reshape(a, &[16, 64]);
+        let y = g.add(x, a);
+        let y = g.gelu(y);
+        g.set_outputs(&[y]);
+
+        let (steps, segments) = plan(&g);
+        assert!(steps.iter().all(|s| matches!(s, Step::Npu(_))));
+        assert_eq!(segments.len(), 1);
+
+        let zeros = |id: crate::NodeId, range: std::ops::Range<usize>| {
+            let _ = id;
+            vec![0.0f32; range.len()]
+        };
+        let (program, _) = lower::lower(&g, &segments[0], &zeros, std::io::sink(), 0);
+        assert!(program.text.contains("layer_norm("));
+        assert!(program.text.contains("softmax("));
+        assert!(program.text.contains("maximum("));
+        assert!(program.text.contains("minimum("));
+        assert!(program.text.contains("exp("));
+        // Full attention needs no mask input, only `x`.
+        assert_eq!(program.inputs.len(), 1);
     }
 }
