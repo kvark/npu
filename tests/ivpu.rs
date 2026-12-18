@@ -120,13 +120,15 @@ fn compare(g: Graph, cpu_nodes: usize, tolerance: f32) {
 }
 
 /// Products by weights of each type, transposed or not, of shapes that do
-/// and do not fill chunks of 16 channels. Activations and `f32` weights
-/// round to `bf16`.
+/// and do not fill chunks of 16 channels, and whose `int8` weights do and do
+/// not go as halves. Activations and `f32` weights round to `bf16`.
 #[test]
 fn products() {
     let shapes = [
         [1, 64, 32],
+        [5, 48, 96],
         [7, 576, 1536],
+        [5, 1536, 80],
         [130, 1536, 100],
         [1, 2048, 8200],
     ];

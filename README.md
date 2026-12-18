@@ -68,7 +68,8 @@ producing the same text as the CPU:
 | Device | Backend | Weights | Prompt | Decode (NPU vs CPU) |
 |---|---|---|---|---|
 | Ryzen 7 7840HS | AMD XDNA | `int8` | 0.19 s vs 0.58 s (512 tok) | 133 vs 135 tok/s |
-| Core Ultra 5 226V | Intel NPU 4 | `bf16` | 0.18 s vs 1.12 s (575 tok) | 195 vs 63 tok/s |
+| Core Ultra 5 226V | Intel NPU 4 | `bf16` | 0.17 s vs 1.12 s (575 tok) | 220 vs 63 tok/s |
+| Core Ultra 5 226V | Intel NPU 4 | `int8` | 0.21 s vs 1.12 s (575 tok) | 320 vs 83 tok/s |
 | Apple M3 | Apple Neural Engine | `bf16` | — | 179 vs 124 tok/s |
 | iPhone SE (A15) | Apple Neural Engine | `bf16` | — | 83 vs 82 tok/s |
 | OnePlus 9 (SD 888) | Qualcomm Hexagon | `bf16` | — | 33 vs 11 tok/s |

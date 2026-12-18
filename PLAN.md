@@ -466,34 +466,44 @@ the same, the encoder takes 32 ms, and 11.4 s of audio 539 ms, not 710.
 
 ## 8. Intel NPU 4
 
-Numbers of 2026-12-16 on a Core Ultra 5 226V (Lunar Lake, 5 tiles),
-SmolLM2-135M, measured. All of it but the gather of embeddings is one
-inference:
+Numbers of 2026-12-18 on a Core Ultra 5 226V (Lunar Lake, 5 tiles), measured.
+All of a model but the gather of embeddings is one inference.
 
-| | Prompt of 575 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
+| SmolLM2-135M | Prompt of 575 tokens | Tokens/s over 300 tokens: from a short prompt, after that one |
 |---|---|---|
-| NPU `bf16` | 0.18 s | 194-200, 194 |
-| NPU `int8` | 0.17 s | 196-199, 194 |
+| NPU `bf16` | 0.17 s | 215-221, 220-224 |
+| NPU `int8` | 0.21 s | 325, 311-324 |
 | CPU `bf16` | 1.12 s | 63 after that one |
 | CPU `int8` | 1.12 s | 83 after that one |
 
-A token takes about 5 ms, nearly all of it on the NPU. Its 269 MB of weights
-alone take 3.4 ms at the 78-85 GB/s that both DMA engines bring. Logits are
-off by 0.3-2% of their norm: the same rounding of activations on the CPU
-gives 0.3-0.6%, and the rest is that of keys, values and scores in `bf16`
-(estimated). In units of work: a product of one row takes the DPU about 65
-multiply-adds a ns, of 16 rows or more 430-460; a step of the schedule costs
-about 0.4 µs.
+Qwen3 1.7B, as graphs of the same kind with norms of queries and keys, after
+a prompt of 11 tokens: 22.8 tokens/s in `bf16` and 41.1 in `int8`, where the
+CPU makes 13.4 and 21.2.
 
-1. **Fewer bytes of weights**, as they bound tokens. The DPU takes integer
-   weights against float activations only through a palette of 16 values, for
-   indices of 1, 2 or 4 bits. So `int8` weights stay `bf16`: tried as `int8`
-   and as `uint8` with a zero point, against `bf16` or `fp16`, they give wrong
-   sums. The IR's `Q4` weights would read a quarter of the bytes, but their
-   scale and zero point for each block of 32 columns fit neither the palette
-   nor the weights tables, which hold a scale for each output channel.
-2. **Products of one row over the tiles**: the DPU of one takes about 2 ms of
-   a token, which would matter once its weights stream faster.
+Weights bound tokens: both DMA engines bring 85 GB/s, so the 269 MB of
+SmolLM2 in `bf16` take 3.2 ms of the 4.5 of a token, and the 3.4 GB of Qwen3
+take 40 of 44. In `int8`, half of that. Logits are off by 0.3-2% of their
+norm: the same rounding of activations on the CPU gives 0.3-0.6%, and the
+rest is that of keys, values and scores in `bf16` (estimated). A product of 16
+rows or more takes the DPU of a tile 430-460 multiply-adds a ns; a step of
+the schedule costs about 0.4 µs.
+
+1. **Weights of 4 bits.** The DPU takes integer weights against float
+   activations only through a palette of 16 values for each task, with a
+   scale for each output channel. Rounded to that by GPTQ, with a palette for
+   up to 256 channels, all matrices of Qwen3 1.7B cost 2.8% ± 2.5 of
+   perplexity (wikitext-2, 4096 tokens; divergence of 0.14 from `bf16`, where
+   `int8` has 0.005), and would read in a quarter of the bytes of `bf16`. A
+   second product by 2 bits more costs nothing measurable (divergence 0.03),
+   at three eighths. SmolLM2-135M loses 17-22% at 4 bits and 1-3% at 6.
+   Rounding without GPTQ loses several times more, as does the IR's `Q4`,
+   whose scale and zero point for each block of 32 columns fit neither the
+   palette nor the weights tables. So it takes a type of weights of its own,
+   made ahead of time from text to calibrate on.
+2. **Products of several rows by `int8`** take the DPU twice, which makes
+   prompts a fifth slower than with `bf16` weights. One pass over the input
+   next to 16 times itself would do, by one palette for both halves, but that
+   covers -136 to 119.
 3. **More operations**: layer norms, GELU by `erf`, full attention and
    windows, and convolutions, for Whisper's encoder; gathers, for the host to
    have nothing to do.

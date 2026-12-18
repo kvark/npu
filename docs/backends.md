@@ -106,13 +106,19 @@ about 0.4 µs, where one that the firmware manages costs 17.
 The planner ([`plan`](../src/ivpu/plan.rs)) splits values by rows over the
 tiles, and keeps them in the tiles' memory from one operation to the next.
 Weights stream in ahead of the products by them, over both DMA engines, to a
-ring of their own, broadcast to the tiles that take them. What does not fit
-goes through DDR, some rows at a time.
+ring of their own, broadcast to the tiles that take them. Of a single row,
+each tile takes a part of the output channels, so tokens are generated as
+fast as their weights are read. What does not fit goes through DDR, some rows
+at a time.
 
 The DPUs ([`dpu`](../src/ivpu/dpu.rs)) multiply `bf16` into `f32` sums, as 1×1
-convolutions. Weights become `bf16` as they are set, `int8` ones exactly, with
-their scales in the weights tables, and activations are rounded to `bf16` on
-the fly by the DMA engines. Attention is two such products, by copies of the
+convolutions. Float weights become `bf16` as they are set, and activations
+are rounded to `bf16` on the fly by the DMA engines. Weights in `int8` stay
+integers, at half the bytes: their high and low 4 bits are multiplied by one
+after the other, each through a palette of the 16 values it stands for, and
+the sums added, with their scales in the weights tables. The results are
+those of `int8` weights as `bf16`, but products of several rows take twice as
+long. Attention is two such products, by copies of the
 KV cache that each write to it updates, the values transposed.
 
 The rest runs on the SHAVE cores in `f32`: sums, products, functions, RMS
