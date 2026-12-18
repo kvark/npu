@@ -87,6 +87,12 @@ impl Assistant {
         self.chat.save(chat, &chatted)
     }
 
+    /// Writes only Whisper of `whisper` into `dir`, as [`Self::save`] does.
+    pub fn save_whisper(&self, whisper: &Path, dir: &Path) -> Result<(), String> {
+        self.whisper
+            .save(whisper, &dir.join(whisper.file_name().unwrap_or_default()))
+    }
+
     /// The text of `audio`, or none where it is too quiet: Whisper hears
     /// words in silence ("you").
     fn hear(&mut self, audio: &[f32]) -> String {

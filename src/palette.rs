@@ -53,12 +53,51 @@ pub fn dequantize_p4(data: &[u8], columns: usize, rows: Range<usize>, out: &mut 
     }
 }
 
+/// Adds the moments of rows of `columns` inputs to `moments`, of `[columns,
+/// columns]`: the products of each two inputs of a row, for
+/// [`quantize_p4`].
+pub fn add_moments(moments: &mut [f32], inputs: &[f32], columns: usize) {
+    /// Rows that stay in the caches while each sum takes them.
+    const ROWS: usize = 64;
+    let k = columns;
+    assert!(
+        moments.len() == k * k && inputs.len().is_multiple_of(k),
+        "moments of {} for rows of {k} in {}",
+        moments.len(),
+        inputs.len()
+    );
+    // Each sum with those of later inputs, then the same the other way.
+    let threads = cpu::threads_for(k, inputs.len() * k / 2);
+    let share = k.div_ceil(threads);
+    let shares = Mutex::new(moments.chunks_mut(share * k).enumerate());
+    cpu::on_threads(threads, &|_| {
+        let Some((index, sums)) = shares.lock().unwrap().next() else {
+            return;
+        };
+        for rows in inputs.chunks(ROWS * k) {
+            for (i, sums) in (index * share..).zip(sums.chunks_exact_mut(k)) {
+                for row in rows.chunks_exact(k) {
+                    let by = row[i];
+                    for (sum, value) in sums[i..].iter_mut().zip(&row[i..]) {
+                        *sum += by * value;
+                    }
+                }
+            }
+        }
+    });
+    for i in 0..k {
+        for j in 0..i {
+            moments[i * k + j] = moments[j * k + i];
+        }
+    }
+}
+
 /// Rows of `columns` values as [`DType::P4`](crate::DType::P4).
 ///
 /// `moments`, of `[columns, columns]`, are the sums of the products of each
 /// two of the inputs that the rows are to multiply, over inputs like those
-/// of their use. Without them each value is rounded alone, which costs a
-/// model far more.
+/// of their use: see [`add_moments`]. Without them each value is rounded
+/// alone, which costs a model far more.
 pub fn quantize_p4(values: &[f32], columns: usize, moments: Option<&[f32]>) -> Vec<u8> {
     assert!(
         columns > 0 && columns.is_multiple_of(2) && values.len().is_multiple_of(columns),
@@ -233,17 +272,6 @@ fn factor(moments: &[f32], k: usize) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    /// Sums of products of the columns of `x`.
-    fn moments(x: &[f32], k: usize) -> Vec<f32> {
-        let mut sums = vec![0.0; k * k];
-        for row in x.chunks_exact(k) {
-            for (i, sums) in sums.chunks_exact_mut(k).enumerate() {
-                sums.iter_mut().zip(row).for_each(|(s, v)| *s += row[i] * v);
-            }
-        }
-        sums
-    }
-
     /// With the moments of inputs that depend on each other, results are
     /// closer than those of values rounded alone.
     #[test]
@@ -275,7 +303,12 @@ mod tests {
         };
         let alone = super::quantize_p4(&w, k, None);
         assert_eq!(alone.len(), 32 + 4 * n + n * k / 2);
-        let informed = super::quantize_p4(&w, k, Some(&moments(&x, k)));
+        let mut moments = vec![0.0; k * k];
+        super::add_moments(&mut moments, &x, k);
+        assert_eq!(moments[k + 3], moments[3 * k + 1]);
+        let first: f32 = x.chunks_exact(k).map(|row| row[0] * row[1]).sum();
+        assert!((moments[1] - first).abs() < 1e-3 * first.abs());
+        let informed = super::quantize_p4(&w, k, Some(&moments));
         let (alone, informed) = (error(&alone), error(&informed));
         assert!(informed < 0.7 * alone, "{informed} against {alone}");
     }
