@@ -243,17 +243,41 @@ fn waits(graph: &Graph, offsets: &[usize], plan: &[Step]) -> Vec<Vec<usize>> {
             )
         })
         .collect();
-    (0..plan.len())
-        .map(|j| {
-            (0..j)
-                .filter(|&i| {
-                    meet(&writes[i], &reads[j])
-                        || meet(&writes[i], &writes[j])
-                        || meet(&reads[i], &writes[j])
-                })
-                .collect()
-        })
-        .collect()
+    let all = (0..plan.len()).map(|j| {
+        (0..j)
+            .filter(|&i| {
+                meet(&writes[i], &reads[j])
+                    || meet(&writes[i], &writes[j])
+                    || meet(&reads[i], &writes[j])
+            })
+            .collect()
+    });
+    reduced(all)
+}
+
+/// Waits of steps in order without those that others imply: a step waits
+/// for what the steps that it waits for wait for. Where values share the
+/// pool, steps meet many before them, and the run checks the lists often.
+fn reduced(waits: impl Iterator<Item = Vec<usize>>) -> Vec<Vec<usize>> {
+    // Bits of the steps that each must follow, one row a step.
+    let mut before: Vec<Vec<u64>> = Vec::new();
+    let mut lists = Vec::new();
+    for (j, mut list) in waits.enumerate() {
+        let mut row = vec![0u64; j.div_ceil(64)];
+        list.sort_unstable_by(|a, b| b.cmp(a));
+        list.retain(|&i| {
+            let implied = row[i / 64] >> (i % 64) & 1 == 1;
+            if !implied {
+                row[i / 64] |= 1 << (i % 64);
+                row.iter_mut().zip(&before[i]).for_each(|(r, &b)| *r |= b);
+            }
+            !implied
+        });
+        list.reverse();
+        before.push(row);
+        lists.push(list);
+    }
+    lists
 }
 
 /// Offsets of the values of `graph` in a pool starting from `base_offset`,
@@ -1155,8 +1179,20 @@ impl Entry<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Session, SessionDesc, layout, layout_all};
+    use super::{Session, SessionDesc, layout, layout_all, reduced};
     use crate::ir::{DType, Graph, TensorType};
+
+    #[test]
+    fn waits_reduced() {
+        // 2 waits for 0 and 1, 1 for 0, 3 for all: 3 needs only 2.
+        let all = [vec![], vec![0], vec![0, 1], vec![0, 1, 2]];
+        let lists = reduced(all.into_iter());
+        assert_eq!(lists, [vec![], vec![0], vec![1], vec![2]]);
+        // Apart: 2 waits for 0 alone, 3 for 1 and 2.
+        let all = [vec![], vec![], vec![0], vec![0, 1, 2]];
+        let lists = reduced(all.into_iter());
+        assert_eq!(lists, [vec![], vec![], vec![0], vec![1, 2]]);
+    }
 
     #[test]
     fn reuses_dead_temporaries() {
