@@ -306,6 +306,14 @@ pub(super) fn times(offset: usize) -> Operation {
     }
 }
 
+/// Columns of a product as the NPU takes them: a multiple of two chunks.
+/// Rows of `bf16` weights past their columns are zeros, as are those of the
+/// copies of `x` in `bf16` that the host makes for them; other products
+/// take no more columns than they have.
+pub(super) fn padded(columns: usize) -> usize {
+    columns.next_multiple_of(2 * core::CHUNK)
+}
+
 /// Whether products of `tokens` take a GEMM: past two tokens, or past one
 /// for 4-bit rows.
 fn gemm(tokens: usize, dtype: DType) -> bool {
@@ -402,13 +410,17 @@ fn takes_product(arch: Arch, graph: &Graph, id: NodeId) -> Result<(), String> {
         format!("{rows} rows, not a multiple of {block}")
     })?;
     let chunk = if q4 { core::Q4_CHUNK } else { 2 * core::CHUNK };
-    require(columns.is_multiple_of(chunk), || {
-        format!("{columns} columns, not a multiple of {chunk}")
-    })?;
     let tokens = x.ty.num_elements() / columns;
     let is_gemm = gemm(tokens, w_dtype);
-    let shape = GemmShape::new(arch, w_dtype);
     let x_dtype = x.ty.dtype;
+    // GEMMs of `bf16` weights take a copy of `x` in `bf16` that pads its
+    // rows, see `padded`.
+    let pads = is_gemm && w_dtype == DType::BF16 && x_dtype == DType::F32;
+    require(columns.is_multiple_of(chunk) || pads, || {
+        format!("{columns} columns, not a multiple of {chunk}")
+    })?;
+    let columns = padded(columns);
+    let shape = GemmShape::new(arch, w_dtype);
     let ok_dtype = match x_dtype {
         DType::F32 => true,
         DType::BF16 => is_gemm && !shape.slices && columns / shape.step <= MAX_RUNS,
@@ -596,6 +608,7 @@ fn linears(
     host: &HashSet<NodeId>,
     refusals: &mut HashMap<NodeId, String>,
 ) -> BTreeMap<NodeId, Linear> {
+    let refused: HashSet<NodeId> = refusals.keys().copied().collect();
     let outputs: HashSet<NodeId> = graph.outputs().iter().copied().collect();
     let only_user = |id: NodeId| match users[id as usize][..] {
         [user] if !outputs.contains(&id) && !host.contains(&user) => Some(user),
@@ -603,7 +616,7 @@ fn linears(
     };
     let mut groups = BTreeMap::<(NodeId, u8), Vec<NodeId>>::new();
     for id in 0..graph.nodes().len() as NodeId {
-        if takes_product(arch, graph, id).is_ok() && !host.contains(&id) {
+        if takes_product(arch, graph, id).is_ok() && !host.contains(&id) && !refused.contains(&id) {
             let [x, w] = graph.node(id).inputs[..] else {
                 unreachable!()
             };
@@ -658,7 +671,10 @@ fn linears(
             let w = graph.node(graph.node(products[0]).inputs[1]);
             let tokens = graph.node(x).ty.num_elements() / w.ty.shape[1];
             let single = tokens == 1;
-            let mut norm = (takes_norm(graph, x).is_ok()
+            // A norm streams `x` in `f32`, not the padded copy.
+            let unpadded = padded(w.ty.shape[1]) == w.ty.shape[1];
+            let mut norm = (unpadded
+                && takes_norm(graph, x).is_ok()
                 && !host.contains(&x)
                 && !outputs.contains(&x)
                 && users[x as usize].iter().all(|u| products.contains(u)))
@@ -666,7 +682,7 @@ fn linears(
             // Those of parts of the columns take one product, and add to it.
             let step = GemmShape::new(arch, w.ty.dtype).step;
             let gemm = gemm(tokens, w.ty.dtype);
-            let wide = gemm && w.ty.shape[1] / step > MAX_RUNS;
+            let wide = gemm && padded(w.ty.shape[1]) / step > MAX_RUNS;
             let end = match products[..] {
                 [product] => residual(product),
                 [a, b] if !wide => [(a, b), (b, a)].into_iter().find_map(|(gate, up)| {
@@ -797,6 +813,9 @@ pub(super) struct Lowerer {
     paired: bool,
     /// Why the NPU does not take attention, the writes it reads, or norms.
     refusals: HashMap<NodeId, String>,
+    /// Nodes that the CPU runs, as a lowering before found, see
+    /// [`Lowerer::unpadded`].
+    refused: HashSet<NodeId>,
     /// Offset of the table of each rope node.
     ropes: HashMap<NodeId, usize>,
     /// Rope nodes that run in the operation of the first, by it.
@@ -820,6 +839,18 @@ pub(super) struct Lowerer {
 struct Half {
     offset: usize,
     host: bool,
+}
+
+/// A copy in `bf16` that the host makes of a value of `rows` of `columns`
+/// in `f32`, at `from` in the pool, to rows `stride` long at `to`: past
+/// their columns, zeros that no one writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rounded {
+    pub from: usize,
+    pub to: usize,
+    pub rows: usize,
+    pub columns: usize,
+    pub stride: usize,
 }
 
 /// A node's value, past reshapes.
@@ -871,10 +902,12 @@ impl Lowerer {
         routines: &[u32],
         arch: Arch,
         host: HashSet<NodeId>,
+        refused: HashMap<NodeId, String>,
     ) -> Self {
         let nodes = graph.nodes();
         let users = graph.users();
-        let mut refusals = HashMap::new();
+        let refused_ids = refused.keys().copied().collect();
+        let mut refusals = refused;
         let mut linears = linears(graph, &users, arch, &host, &mut refusals);
         let mut lowerer = Self {
             routines: routines.to_vec(),
@@ -895,6 +928,7 @@ impl Lowerer {
             pool_size,
             halves: HashMap::new(),
             host,
+            refused: refused_ids,
         };
 
         // Weights by passes over the rows, then by shares of the cores, in
@@ -906,7 +940,7 @@ impl Lowerer {
                 .map(|&p| graph.node(p).inputs[1])
                 .collect();
             let ty = &graph.node(matrices[0]).ty;
-            let columns = ty.shape[1];
+            let columns = padded(ty.shape[1]);
             let block_bytes = core::block_bytes(ty.dtype, columns);
             let kind = core::weight_kind(ty.dtype);
             let shape = GemmShape::new(arch, ty.dtype);
@@ -926,7 +960,7 @@ impl Lowerer {
             };
             let units = blocks.len() / per_unit;
             let x = graph.node(linear.products[0]).inputs[0];
-            let tokens = graph.node(x).ty.num_elements() / columns;
+            let tokens = graph.node(x).ty.num_elements() / ty.shape[1];
             // As many tokens at a time as fit with a unit each, in even
             // groups, then as many units as fit with them. The output takes
             // a residual streamed in whole chunks.
@@ -1388,8 +1422,10 @@ impl Lowerer {
                 .any(|l| matches!(l.end, End::Glu(mul, _) if mul == x));
             let host = host(source(graph, x));
             if host || made && by_gemms(x) {
+                let columns = *graph.node(x).ty.shape.last().unwrap();
+                let rows = graph.node(x).ty.num_elements() / columns;
                 let offset = self.pool_size;
-                self.pool_size += (graph.node(x).ty.num_elements() * 2).next_multiple_of(64);
+                self.pool_size += (rows * padded(columns) * 2).next_multiple_of(64);
                 self.halves.insert(x, Half { offset, host });
             }
         }
@@ -1452,12 +1488,45 @@ impl Lowerer {
         self.pool_size += past;
     }
 
-    /// The value that a node's operations take in `bf16` from a copy that
-    /// the host makes, and the offset of the copy.
-    pub fn rounded(&self, graph: &Graph, id: NodeId) -> Option<(NodeId, usize)> {
+    /// The copy in `bf16` that the host makes of what a node's operations
+    /// take, of the value at `offsets`.
+    pub fn rounded(&self, graph: &Graph, offsets: &[usize], id: NodeId) -> Option<Rounded> {
         let x = graph.node(self.linears.get(&id)?.products[0]).inputs[0];
-        let half = self.halves.get(&x)?;
-        half.host.then_some((x, half.offset))
+        let half = self.halves.get(&x).filter(|half| half.host)?;
+        let columns = *graph.node(x).ty.shape.last().unwrap();
+        Some(Rounded {
+            from: offsets[x as usize],
+            to: half.offset,
+            rows: graph.node(x).ty.num_elements() / columns,
+            columns,
+            stride: padded(columns),
+        })
+    }
+
+    /// What the CPU should run for products of padded columns to take a
+    /// copy of `x` that the host makes: a norm that gives `x`, which is
+    /// cheap, or else the products.
+    pub fn unpadded(&self, graph: &Graph) -> HashMap<NodeId, String> {
+        let mut refused = HashMap::new();
+        for linear in self.linears.values() {
+            let x = graph.node(linear.products[0]).inputs[0];
+            let columns = *graph.node(x).ty.shape.last().unwrap();
+            if padded(columns) == columns || self.halves.get(&x).is_some_and(|half| half.host) {
+                continue;
+            }
+            let made = source(graph, x);
+            if let Op::RmsNorm { .. } | Op::LayerNorm { .. } = graph.node(made).op {
+                let why = "a norm of rows that products pad, from the host's copy";
+                refused.insert(made, why.to_string());
+                continue;
+            }
+            let why = format!(
+                "{columns} columns, not a multiple of {}, of a value made on the NPU",
+                padded(1)
+            );
+            refused.extend(linear.products.iter().map(|&p| (p, why.clone())));
+        }
+        refused
     }
 
     /// Multiply-adds of the products or attention that a node's operations
@@ -1515,7 +1584,7 @@ impl Lowerer {
             offsets,
             pos,
         };
-        if self.host.contains(&id) {
+        if self.host.contains(&id) || self.refused.contains(&id) {
             return Lowered::Cpu;
         }
         match self.linears.get(&id) {
@@ -1561,9 +1630,9 @@ impl Context<'_> {
         let matrices: Vec<_> = (linear.products.iter())
             .map(|&p| graph.node(p).inputs[1])
             .collect();
-        let columns = graph.node(matrices[0]).ty.shape[1];
+        let columns = padded(graph.node(matrices[0]).ty.shape[1]);
         let rows = |i: usize| graph.node(matrices[i]).ty.shape[0];
-        let tokens = graph.node(x).ty.num_elements() / columns;
+        let tokens = graph.node(x).ty.num_elements() / graph.node(matrices[0]).ty.shape[1];
         let dtype = graph.node(matrices[0]).ty.dtype;
         let block_bytes = core::block_bytes(dtype, columns);
 
@@ -2211,6 +2280,7 @@ mod tests {
             &[0; 5],
             Arch::Aie2,
             HashSet::new(),
+            HashMap::new(),
         );
         let mut kinds = String::new();
         let mut dynamic = Vec::new();
@@ -2287,6 +2357,7 @@ mod tests {
             &[0; 5],
             Arch::Aie2,
             HashSet::new(),
+            HashMap::new(),
         );
         assert!(lowerer2.writes.is_empty());
 
@@ -2329,6 +2400,7 @@ mod tests {
             &[0; 5],
             Arch::Aie2,
             HashSet::new(),
+            HashMap::new(),
         );
         let after_pre = pool.size;
         let l_dec = Lowerer::new(
@@ -2338,6 +2410,7 @@ mod tests {
             &[0; 5],
             Arch::Aie2,
             HashSet::new(),
+            HashMap::new(),
         );
         assert_eq!(after_pre, size);
         assert_eq!(pool.size, size, "decode must reuse prefill's BF16 weights");
@@ -2373,6 +2446,7 @@ mod tests {
             &[0; 5],
             Arch::Aie2,
             HashSet::new(),
+            HashMap::new(),
         );
         let after_a = q8_pool.size;
         let l_b = Lowerer::new(
@@ -2382,6 +2456,7 @@ mod tests {
             &[0; 5],
             Arch::Aie2,
             HashSet::new(),
+            HashMap::new(),
         );
         assert_eq!(q8_pool.size, after_a);
         assert!(l_b.placements.is_empty());
