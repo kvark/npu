@@ -500,9 +500,10 @@ the schedule costs about 0.4 µs.
    IR's `Q4` cost it 27%: its scale and zero point for each block of 32
    columns fit neither the palette nor the weights tables. A second product
    by 2 bits more brought both models within 3% (divergence 0.03), at three
-   eighths of the bytes of `bf16`: a plane of its own, not made yet. Clients
-   have no way to make `P4` weights yet either: it takes text to calibrate
-   on, and somewhere to keep the result.
+   eighths of the bytes of `bf16`: a plane of its own, not made yet. The
+   assistant rounds a layer at a time (`--quantize`), each by its inputs as
+   the rounded layers before it make them, which costs Qwen3 2.9% ± 2.3
+   with its embeddings in 4 bits too, where all layers at once cost 6.8%.
 2. **Products of several rows by `int8`** take the DPU twice, which makes
    prompts a fifth slower than with `bf16` weights. One pass over the input
    next to 16 times itself would do, by one palette for both halves, but that

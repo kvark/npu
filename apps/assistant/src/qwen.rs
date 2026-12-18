@@ -2,9 +2,9 @@
 //! whose prompt entry reads many tokens at a time and whose decode entry
 //! generates one token at a time, sharing weights and KV caches.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
-use npu::{DType, Graph, NodeId, Session, SessionDesc, TensorType};
+use npu::{Bf16, DType, Graph, NodeId, Session, SessionDesc, TensorType};
 use serde_json::Value;
 
 use crate::{
@@ -62,87 +62,235 @@ impl Config {
     }
 }
 
+/// Parameter `name` of `shape`: a matrix in `matrices`, a vector in `bf16`.
+fn weight(g: &mut Graph, name: &str, shape: &[usize], matrices: DType) -> NodeId {
+    let dtype = [DType::BF16, matrices][(shape.len() == 2) as usize];
+    g.parameter(name, TensorType::new(shape, dtype))
+}
+
+/// The matrices of a layer, by the input they multiply: one of those that
+/// [`layer`] gives, in their order.
+const MATRICES: [&[&str]; 4] = [
+    &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+    &["self_attn.o_proj"],
+    &["mlp.gate_proj", "mlp.up_proj"],
+    &["mlp.down_proj"],
+];
+
+/// Layer `layer` of the model over the `tokens` rows of `x` from `pos`, with
+/// caches of `context` rows and matrices of `matrices` type. Returns its
+/// output, and the inputs of its [`MATRICES`].
+fn layer(
+    g: &mut Graph,
+    c: &Config,
+    layer: usize,
+    [x, pos]: [NodeId; 2],
+    [tokens, context]: [usize; 2],
+    matrices: DType,
+) -> (NodeId, [NodeId; 4]) {
+    let p = format!("model.layers.{layer}.");
+    let weight = |g: &mut Graph, name: &str, shape: &[usize]| {
+        weight(g, &format!("{p}{name}.weight"), shape, matrices)
+    };
+    let linear = |g: &mut Graph, x, name: &str, outputs: usize, inputs: usize| {
+        let w = weight(g, name, &[outputs, inputs]);
+        g.matmul_bt(x, w)
+    };
+    let (q_dim, kv_dim) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+    let norm = weight(g, "input_layernorm", &[c.hidden]);
+    let read = g.rms_norm(x, norm, c.eps);
+    let q = linear(g, read, "self_attn.q_proj", q_dim, c.hidden);
+    let k = linear(g, read, "self_attn.k_proj", kv_dim, c.hidden);
+    let v = linear(g, read, "self_attn.v_proj", kv_dim, c.hidden);
+    let mut q = g.reshape(q, &[tokens, c.heads, c.head_dim]);
+    let mut k = g.reshape(k, &[tokens, c.kv_heads, c.head_dim]);
+    let v = g.reshape(v, &[tokens, c.kv_heads, c.head_dim]);
+    if c.qk_norm {
+        let qn = weight(g, "self_attn.q_norm", &[c.head_dim]);
+        let kn = weight(g, "self_attn.k_norm", &[c.head_dim]);
+        q = g.rms_norm(q, qn, c.eps);
+        k = g.rms_norm(k, kn, c.eps);
+    }
+    let q = g.rope(q, pos, c.rope_theta);
+    let k = g.rope(k, pos, c.rope_theta);
+    let cache_ty = TensorType::f32(&[context, c.kv_heads, c.head_dim]);
+    let k_cache = g.state(&format!("{p}k_cache"), cache_ty.clone());
+    let v_cache = g.state(&format!("{p}v_cache"), cache_ty);
+    let k = g.write(k_cache, k, pos);
+    let v = g.write(v_cache, v, pos);
+    let a = g.attention(q, k, v, pos);
+    let attended = g.reshape(a, &[tokens, q_dim]);
+    let o = linear(g, attended, "self_attn.o_proj", c.hidden, q_dim);
+    let x = g.add(x, o);
+
+    let norm = weight(g, "post_attention_layernorm", &[c.hidden]);
+    let thought = g.rms_norm(x, norm, c.eps);
+    let gate = linear(g, thought, "mlp.gate_proj", c.intermediate, c.hidden);
+    let up = linear(g, thought, "mlp.up_proj", c.intermediate, c.hidden);
+    let gate = g.silu(gate);
+    let gated = g.mul(gate, up);
+    let down = linear(g, gated, "mlp.down_proj", c.hidden, c.intermediate);
+    (g.add(x, down), [read, attended, thought, gated])
+}
+
+/// The matrix of the logits: that of the embeddings, if they are tied.
+fn unembeddings(c: &Config) -> &'static str {
+    match c.tied_embeddings {
+        true => EMBEDDINGS,
+        false => "lm_head.weight",
+    }
+}
+
+const EMBEDDINGS: &str = "model.embed_tokens.weight";
+
 /// The model for `tokens` tokens per run, its matrices of `matrices` type:
 /// outputs logits if `logits`, otherwise the last hidden states (updating the
-/// shared KV caches in place).
+/// shared KV caches in place). Embeddings that only gathers read are not
+/// rounded to 4 bits, which takes the inputs of a product.
 fn build(c: &Config, tokens: usize, matrices: DType, logits: bool) -> Graph {
     let mut g = Graph::new();
-    let weight = |g: &mut Graph, name: &str, shape: &[usize]| {
-        let dtype = [DType::BF16, matrices][(shape.len() == 2) as usize];
-        g.parameter(name, TensorType::new(shape, dtype))
-    };
     let ids = g.input("tokens", TensorType::new(&[tokens], DType::U32));
     let pos = g.input("pos", TensorType::new(&[1], DType::U32));
-    let embed = weight(&mut g, "model.embed_tokens.weight", &[c.vocab, c.hidden]);
+    let gathered = match matrices == DType::P4 && !c.tied_embeddings {
+        true => DType::BF16,
+        false => matrices,
+    };
+    let embed = weight(&mut g, EMBEDDINGS, &[c.vocab, c.hidden], gathered);
     let mut x = g.gather(embed, ids);
-    for layer in 0..c.layers {
-        let p = format!("model.layers.{layer}.");
-        let linear = |g: &mut Graph, x, name: &str, outputs: usize, inputs: usize| {
-            let w = weight(g, &format!("{p}{name}.weight"), &[outputs, inputs]);
-            g.matmul_bt(x, w)
-        };
-        let (q_dim, kv_dim) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
-        let norm = weight(&mut g, &format!("{p}input_layernorm.weight"), &[c.hidden]);
-        let h = g.rms_norm(x, norm, c.eps);
-        let q = linear(&mut g, h, "self_attn.q_proj", q_dim, c.hidden);
-        let k = linear(&mut g, h, "self_attn.k_proj", kv_dim, c.hidden);
-        let v = linear(&mut g, h, "self_attn.v_proj", kv_dim, c.hidden);
-        let mut q = g.reshape(q, &[tokens, c.heads, c.head_dim]);
-        let mut k = g.reshape(k, &[tokens, c.kv_heads, c.head_dim]);
-        let v = g.reshape(v, &[tokens, c.kv_heads, c.head_dim]);
-        if c.qk_norm {
-            let qn = weight(
-                &mut g,
-                &format!("{p}self_attn.q_norm.weight"),
-                &[c.head_dim],
-            );
-            let kn = weight(
-                &mut g,
-                &format!("{p}self_attn.k_norm.weight"),
-                &[c.head_dim],
-            );
-            q = g.rms_norm(q, qn, c.eps);
-            k = g.rms_norm(k, kn, c.eps);
-        }
-        let q = g.rope(q, pos, c.rope_theta);
-        let k = g.rope(k, pos, c.rope_theta);
-        let cache_ty = TensorType::f32(&[CONTEXT, c.kv_heads, c.head_dim]);
-        let k_cache = g.state(&format!("{p}k_cache"), cache_ty.clone());
-        let v_cache = g.state(&format!("{p}v_cache"), cache_ty);
-        let k = g.write(k_cache, k, pos);
-        let v = g.write(v_cache, v, pos);
-        let a = g.attention(q, k, v, pos);
-        let a = g.reshape(a, &[tokens, q_dim]);
-        let o = linear(&mut g, a, "self_attn.o_proj", c.hidden, q_dim);
-        x = g.add(x, o);
-
-        let norm = weight(
-            &mut g,
-            &format!("{p}post_attention_layernorm.weight"),
-            &[c.hidden],
-        );
-        let h = g.rms_norm(x, norm, c.eps);
-        let gate = linear(&mut g, h, "mlp.gate_proj", c.intermediate, c.hidden);
-        let up = linear(&mut g, h, "mlp.up_proj", c.intermediate, c.hidden);
-        let gate = g.silu(gate);
-        let h = g.mul(gate, up);
-        let down = linear(&mut g, h, "mlp.down_proj", c.hidden, c.intermediate);
-        x = g.add(x, down);
+    for index in 0..c.layers {
+        (x, _) = layer(&mut g, c, index, [x, pos], [tokens, CONTEXT], matrices);
     }
     if !logits {
         g.set_outputs(&[x]);
         return g;
     }
-    let norm = weight(&mut g, "model.norm.weight", &[c.hidden]);
+    let norm = weight(&mut g, "model.norm.weight", &[c.hidden], matrices);
     let x = g.rms_norm(x, norm, c.eps);
-    let head: NodeId = if c.tied_embeddings {
-        embed
-    } else {
-        weight(&mut g, "lm_head.weight", &[c.vocab, c.hidden])
+    let head: NodeId = match c.tied_embeddings {
+        true => embed,
+        false => weight(&mut g, unembeddings(c), &[c.vocab, c.hidden], matrices),
     };
     let logits = g.matmul_bt(x, head);
     g.set_outputs(&[logits]);
     g
+}
+
+/// Tokens of the text to calibrate on that the model reads at a time.
+const CALIBRATION: usize = 256;
+
+/// Writes the model of `from` into `to`, its matrices rounded to 4 bits
+/// ([`DType::P4`]), a layer at a time: each matrix by the moments of its
+/// inputs over the text of `text`, as the rounded layers before it make
+/// them. Says which layer it is at, of how many, to `progress`. On the NPU
+/// unless `cpu`.
+pub fn quantize(
+    from: &Path,
+    text: &Path,
+    to: &Path,
+    cpu: bool,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<(), String> {
+    let c = &Config::load(&from.join("config.json"))?;
+    let tokenizer = Tokenizer::load(&from.join("tokenizer.json"))?;
+    let words = std::fs::read_to_string(text).map_err(|e| format!("{text:?}: {e}"))?;
+    let ids = tokenizer.encode(&words);
+    if ids.len() < CALIBRATION {
+        return Err(format!("{text:?}: fewer than {CALIBRATION} tokens"));
+    }
+    let desc = SessionDesc {
+        npu: !cpu,
+        ..SessionDesc::default()
+    };
+    let mut weights = Weights::open(from)?;
+    let named = |name: &str| Some(name.to_string());
+    let hidden = TensorType::f32(&[CALIBRATION, c.hidden]);
+
+    // The embeddings of the text, which each layer in turn makes its outputs.
+    let mut g = Graph::new();
+    let tokens = g.input("tokens", TensorType::new(&[CALIBRATION], DType::U32));
+    let embed = weight(&mut g, EMBEDDINGS, &[c.vocab, c.hidden], DType::BF16);
+    let x = g.gather(embed, tokens);
+    g.set_outputs(&[x]);
+    let mut embeddings = Session::new_cpu(g);
+    weights.bind(&mut embeddings, named)?;
+    let mut texts = Vec::new();
+    for ids in ids.as_chunks::<CALIBRATION>().0 {
+        embeddings.set("tokens", ids);
+        embeddings.run();
+        texts.push(embeddings.output::<f32>(0).to_vec());
+    }
+    drop(embeddings);
+
+    // A matrix rounded by the moments of its inputs, and what it stands for.
+    let round = |weights: &mut Weights, name: &str, moments: &[f32]| {
+        let (mut values, shape) = weights.read(name)?;
+        let &[rows, columns] = &shape[..] else {
+            return Err(format!("{name}: {shape:?}"));
+        };
+        let bytes = npu::quantize_p4(&values, columns, Some(moments));
+        npu::dequantize_p4(&bytes, columns, 0..rows, &mut values);
+        let values: Vec<Bf16> = values.into_iter().map(Bf16::from_f32).collect();
+        Ok((bytes, values))
+    };
+    let mut rounded = HashMap::new();
+    for index in 0..c.layers {
+        progress(index, c.layers);
+        let mut g = Graph::new();
+        let x = g.input("x", hidden.clone());
+        let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+        let sizes = [CALIBRATION, CALIBRATION];
+        let (output, inputs) = layer(&mut g, c, index, [x, pos], sizes, DType::BF16);
+        let mut moments: Vec<Vec<f32>> = (inputs.iter())
+            .map(|&input| vec![0.0; g.node(input).ty.shape[1].pow(2)])
+            .collect();
+        g.set_outputs(&[&[output][..], &inputs[..]].concat());
+        let mut session = Session::try_with_desc(g, &desc)?;
+        weights.bind(&mut session, named)?;
+        session.set("pos", &[0u32]);
+        for text in &texts {
+            session.set("x", text);
+            session.run();
+            for (moments, output) in moments.iter_mut().zip(1..) {
+                let inputs = session.output::<f32>(output);
+                npu::add_moments(moments, inputs, inputs.len() / CALIBRATION);
+            }
+        }
+        for (names, moments) in MATRICES.iter().zip(&moments) {
+            for name in names.iter() {
+                let name = format!("model.layers.{index}.{name}.weight");
+                let (bytes, values) = round(&mut weights, &name, moments)?;
+                session.set(&name, &values);
+                rounded.insert(name, bytes);
+            }
+        }
+        // What the next layer reads: the outputs of this one as rounded.
+        for text in &mut texts {
+            session.set("x", text);
+            session.run();
+            text.copy_from_slice(session.output::<f32>(0));
+        }
+    }
+
+    // The matrix of the logits, by the moments of the last norm.
+    let mut g = Graph::new();
+    let x = g.input("x", hidden);
+    let norm = weight(&mut g, "model.norm.weight", &[c.hidden], DType::BF16);
+    let x = g.rms_norm(x, norm, c.eps);
+    g.set_outputs(&[x]);
+    let mut last = Session::new_cpu(g);
+    weights.bind(&mut last, named)?;
+    let mut moments = vec![0.0; c.hidden.pow(2)];
+    for text in &texts {
+        last.set("x", text);
+        last.run();
+        npu::add_moments(&mut moments, last.output::<f32>(0), c.hidden);
+    }
+    let (bytes, _) = round(&mut weights, unembeddings(c), &moments)?;
+    rounded.insert(unembeddings(c).to_string(), bytes);
+    progress(c.layers, c.layers);
+
+    let graphs = [false, true].map(|logits| build(c, 1, DType::P4, logits));
+    crate::weights::convert(from, to, &[&graphs[0], &graphs[1]], &[], &rounded)
 }
 
 /// A model that answers.
@@ -179,12 +327,17 @@ impl Chat {
         self.model.entry_count() > 1
     }
 
-    /// The model of `dir`, its matrices `int8` if `int8`. On the NPU unless
-    /// `cpu`.
+    /// The model of `dir`, its matrices as [`quantize`] rounded them, or
+    /// `int8` if `int8`. On the NPU unless `cpu`.
     pub fn load(dir: &Path, int8: bool, cpu: bool) -> Result<Self, String> {
         let config = Config::load(&dir.join("config.json"))?;
         let tokenizer = Tokenizer::load(&dir.join("tokenizer.json"))?;
-        let matrices = if int8 { DType::Q8 } else { DType::BF16 };
+        let mut weights = Weights::open(dir)?;
+        let matrices = match (weights.rounded(unembeddings(&config)), int8) {
+            (true, _) => DType::P4,
+            (false, true) => DType::Q8,
+            (false, false) => DType::BF16,
+        };
         let desc = SessionDesc {
             npu: !cpu,
             ..SessionDesc::default()
@@ -211,7 +364,6 @@ impl Chat {
                 &desc,
             )?
         };
-        let mut weights = Weights::open(dir)?;
         weights.bind(&mut model, |name| Some(name.to_string()))?;
         let stops = ["<|im_end|>", "<|endoftext|>"]
             .iter()
@@ -235,7 +387,8 @@ impl Chat {
     /// Writes the model of `from` into `to`, its weights in the types its
     /// session takes; see [`crate::weights::convert`].
     pub fn save(&self, from: &Path, to: &Path) -> Result<(), String> {
-        crate::weights::convert(from, to, &[&self.model], &[])
+        let graphs = crate::weights::graphs(&self.model);
+        crate::weights::convert(from, to, &graphs, &[], &HashMap::new())
     }
 
     /// The tokens of the prompt of `question`, with room in the caches for

@@ -86,13 +86,28 @@ Whisper half its room; they load converting nothing, and answer the same:
 cargo run --release -- --cpu --int8 --save models whisper-base Qwen3-0.6B
 ```
 
+For an Intel NPU, which generates as fast as it reads weights, `--quantize`
+rounds Qwen3's matrices to 4 bits instead (`DType::P4`), a layer at a time,
+by what a text makes of the inputs of each. The text is a file of the kind
+of writing the model is to read, of some 25,000 tokens; one of 140 KB took
+Qwen3 1.7B 32 minutes and 3 GB of memory on a Core Ultra 5 226V, on the
+NPU. The model then takes 0.9 GB, loads in 2 s, and answers at 70 tokens/s
+where `int8` makes 39, for 2.9% ± 2.3 more perplexity than `bf16`
+(wikitext-2, 4096 tokens). A model saved so loads as it is, whatever the
+flags:
+
+```sh
+cargo run --release -- --quantize text.txt --save models whisper-base Qwen3-1.7B
+cargo run --release -- models/whisper-base models/Qwen3-1.7B "Why is the sky blue?"
+```
+
 ## The command line
 
 On a computer, or on the phone from `adb shell`, the same pipeline answers
 WAV files and typed questions:
 
 ```sh
-cargo run --release -- [--cpu] [--int8] [--hear] [--live] [--frames N] [--save DIR] whisper-base Qwen3-0.6B question.wav "Or a typed question?"
+cargo run --release -- [--cpu] [--int8] [--hear] [--live] [--frames N] [--save DIR] [--quantize TEXT] whisper-base Qwen3-0.6B question.wav "Or a typed question?"
 ```
 
 `--frames` is how much audio Whisper hears, in 20 ms frames: 1500 (30 s) by
