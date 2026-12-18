@@ -137,16 +137,43 @@ unsafe fn execute_copy<T: Copy + Default>(node: &Node, inputs: &[Tensor], output
                     o.copy_from_slice(&block[start * inner..][..part]);
                 }
             }
-            Op::Im2col { kernel, stride } => {
-                let &[l, c] = shape(0) else { unreachable!() };
+            Op::Im2col {
+                kernel: [kh, kw],
+                stride,
+                padding,
+            } => {
+                let &[_, h, w, c] = shape(0) else {
+                    unreachable!()
+                };
                 let x = inputs[0].slice::<T>();
-                let pad = kernel / 2;
-                for (t, row) in out.chunks_exact_mut(kernel * c).enumerate() {
-                    for (k, window) in row.chunks_exact_mut(c).enumerate() {
-                        match (stride * t + k).checked_sub(pad).filter(|&i| i < l) {
-                            Some(i) => window.copy_from_slice(&x[i * c..][..c]),
-                            None => window.fill(T::default()),
-                        }
+                let ow = (w + 2 * padding[1] - kw) / stride[1] + 1;
+                let oh = (h + 2 * padding[0] - kh) / stride[0] + 1;
+                // Index along a side of the window's `k`th pixel at `o`.
+                let at = |o: usize, k: usize, side: usize, axis: usize| {
+                    (stride[axis] * o + k)
+                        .checked_sub(padding[axis])
+                        .filter(|&i| i < side)
+                };
+                for (r, row) in out.chunks_exact_mut(kh * kw * c).enumerate() {
+                    let (image, i, j) = (r / (oh * ow), r / ow % oh, r % ow);
+                    for (y, line) in row.chunks_exact_mut(kw * c).enumerate() {
+                        let Some(y) = at(i, y, h, 0) else {
+                            line.fill(T::default());
+                            continue;
+                        };
+                        let source = &x[(image * h + y) * w * c..][..w * c];
+                        // Pixels of the line inside the image are one run.
+                        let first = (0..kw).find(|&k| at(j, k, w, 1).is_some());
+                        let last = (0..kw).rev().find(|&k| at(j, k, w, 1).is_some());
+                        let (Some(first), Some(last)) = (first, last) else {
+                            line.fill(T::default());
+                            continue;
+                        };
+                        let start = at(j, first, w, 1).unwrap() * c;
+                        line[..first * c].fill(T::default());
+                        line[first * c..(last + 1) * c]
+                            .copy_from_slice(&source[start..][..(last + 1 - first) * c]);
+                        line[(last + 1) * c..].fill(T::default());
                     }
                 }
             }

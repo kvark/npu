@@ -175,6 +175,58 @@ fn im2col_windows() {
     );
 }
 
+/// A convolution is the product of its windows, channels last, with its
+/// weights `[O, KH, KW, C]`.
+#[test]
+fn im2col_convolutions() {
+    let wave = |n: usize, f: f32| (0..n).map(|i| (i as f32 * f).sin()).collect::<Vec<f32>>();
+    for (kernel, stride, padding, [h, w]) in [
+        ([3, 3], [1, 1], [1, 1], [5, 6]),
+        ([3, 3], [2, 2], [1, 1], [7, 6]),
+        ([7, 7], [2, 2], [3, 3], [9, 11]),
+        ([1, 1], [2, 2], [0, 0], [6, 5]),
+        ([2, 3], [1, 2], [0, 1], [4, 7]),
+    ] {
+        let (n, c, o) = (2, 3, 4);
+        let [kh, kw] = kernel;
+        let x = wave(n * c * h * w, 0.37);
+        let weights = wave(o * c * kh * kw, 0.61);
+        let mut g = Graph::new();
+        let xi = g.input("x", TensorType::f32(&[n, c, h, w]));
+        let wi = g.input("w", TensorType::f32(&[o, c, kh, kw]));
+        let y = g.conv(xi, wi, stride, padding, 1);
+        g.set_outputs(&[y]);
+        let expected = run(g, &[("x", &x), ("w", &weights)]);
+
+        let mut g = Graph::new();
+        let xi = g.input("x", TensorType::f32(&[n, c, h, w]));
+        let wi = g.input("w", TensorType::f32(&[o, c, kh, kw]));
+        let last = g.permute(xi, &[0, 2, 3, 1]);
+        let windows = g.im2col_2d(last, kernel, stride, padding);
+        let wl = g.permute(wi, &[0, 2, 3, 1]);
+        let wl = g.reshape(wl, &[o, kh * kw * c]);
+        let y = g.matmul_bt(windows, wl);
+        let [_, _, oh, ow] = expected_shape(n, o, [h, w], kernel, stride, padding);
+        let y = g.reshape(y, &[n, oh, ow, o]);
+        let y = g.permute(y, &[0, 3, 1, 2]);
+        g.set_outputs(&[y]);
+        // Sums of up to 147 products in the tens round apart.
+        close(&run(g, &[("x", &x), ("w", &weights)]), &expected, 1e-3);
+    }
+}
+
+fn expected_shape(
+    n: usize,
+    o: usize,
+    [h, w]: [usize; 2],
+    kernel: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+) -> [usize; 4] {
+    let side = |i: usize, size| (size + 2 * padding[i] - kernel[i]) / stride[i] + 1;
+    [n, o, side(0, h), side(1, w)]
+}
+
 /// Full attention of a query is causal attention from the last row.
 #[test]
 fn full_attention_sees_all_rows() {
