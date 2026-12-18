@@ -8,8 +8,12 @@
 //!
 //! Weights come from DDR ahead of the products by them, in chunks of output
 //! channels, to a ring of their own in CMX, broadcast to the tiles that
-//! multiply by them. The rows of caches that attention reads are such weights
-//! too: see [`Mirror`].
+//! multiply by them. Of one row, each tile takes chunks of its own, as it
+//! has no rows of its own. The rows of caches that attention reads are such
+//! weights too: see [`Mirror`].
+//!
+//! Weights in `int8` are two halves of 4 bits, which the DPU multiplies by
+//! one after the other, for a SHAVE core to add the results.
 
 use std::collections::HashMap;
 
@@ -53,6 +57,10 @@ pub(crate) struct Matrix {
     /// Output channels, a multiple of 16, and weights of each.
     pub n: u32,
     pub k: u32,
+    /// Whether weights are `int8` as two halves of 4 bits, not `bf16`.
+    halves: bool,
+    /// Output channels of a chunk.
+    channels: u32,
     /// Where the weights table is, and the weights, if not in chunks that
     /// each follow a table of their own.
     table: u64,
@@ -69,26 +77,35 @@ struct Chunk {
 }
 
 impl Matrix {
-    /// The weights of a product, with tables, at `address`.
-    pub(crate) fn new(address: u64, n: u32, k: u32) -> Self {
+    /// The weights of a product, with tables, at `address`, in chunks for
+    /// each of `tiles` to take as many.
+    pub(crate) fn new(address: u64, n: u32, k: u32, halves: bool, tiles: u32) -> Self {
         Self {
             n: padded(n),
             k,
+            halves,
+            channels: padded(n.div_ceil(tiles)).min(Self::channels(k, halves)),
             table: address,
             weights: None,
             state: None,
         }
     }
 
-    /// Output channels of a chunk by `k` weights.
-    pub(crate) fn channels(k: u32) -> u32 {
-        let most = CHUNK / (2 * k + dpu::TABLE_ROW) / LANES * LANES;
+    /// Most output channels of a chunk by `k` weights.
+    fn channels(k: u32, halves: bool) -> u32 {
+        let row = if halves { k } else { 2 * k };
+        let most = CHUNK / (row + dpu::TABLE_ROW) / LANES * LANES;
         most.clamp(LANES, MOST_CHANNELS)
+    }
+
+    /// Bytes of the weights of a channel.
+    fn row(&self) -> u32 {
+        if self.halves { self.k } else { 2 * self.k }
     }
 
     /// Bytes of chunk after chunk, each a table and weights.
     pub(crate) fn size(&self) -> usize {
-        self.n as usize * (2 * self.k + dpu::TABLE_ROW) as usize
+        self.n as usize * (self.row() + dpu::TABLE_ROW) as usize
     }
 
     /// Moves it by `bytes`.
@@ -105,30 +122,64 @@ impl Matrix {
         out: &mut [u8],
         value: impl Fn(usize, usize) -> Bf16,
     ) {
-        let k = self.k as usize;
-        for index in 0..self.chunks() {
-            let chunk = self.chunk(index);
-            let (first, n) = (chunk.first as usize, chunk.n as usize);
-            let tables = &mut out[(chunk.table - address) as usize..];
-            table(self.k, &scales[first..][..n], tables);
-            let rows = &mut out[(chunk.weights - address) as usize..][..2 * n * k];
-            for (o, row) in (first..).zip(rows.chunks_exact_mut(2 * k)) {
+        self.write_chunks(address, scales, out, 2 * self.k, |first, weights| {
+            let rows = weights.chunks_exact_mut(2 * self.k as usize);
+            for (o, row) in (first..).zip(rows) {
                 for (kk, pair) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     *pair = value(o, kk).0.to_le_bytes();
                 }
             }
+        });
+    }
+
+    /// Like [`Self::write`], for `int8` weights as halves.
+    pub(crate) fn write_halves(
+        &self,
+        address: u64,
+        scales: &[f32],
+        out: &mut [u8],
+        value: impl Fn(usize, usize) -> i8,
+    ) {
+        let row = self.k as usize / 2;
+        self.write_chunks(address, scales, out, self.k / 2, |first, weights| {
+            let (high, low) = weights.split_at_mut(weights.len() / 2);
+            for (i, (high, low)) in high.iter_mut().zip(low).enumerate() {
+                let (o, kk) = (first + i / row, 2 * (i % row));
+                let [a, b] = [kk, kk + 1].map(|kk| value(o, kk) as u8 ^ 0x80);
+                *high = a >> 4 | b & 0xF0;
+                *low = a & 0xF | b << 4;
+            }
+        });
+    }
+
+    /// Writes the weights table of each chunk, of `row` bytes a channel, and
+    /// its weights by the first of its channels.
+    fn write_chunks(
+        &self,
+        address: u64,
+        scales: &[f32],
+        out: &mut [u8],
+        row: u32,
+        write: impl Fn(usize, &mut [u8]),
+    ) {
+        for index in 0..self.chunks() {
+            let chunk = self.chunk(index);
+            let (first, n) = (chunk.first as usize, chunk.n as usize);
+            let tables = &mut out[(chunk.table - address) as usize..];
+            table(row, &scales[first..][..n], tables);
+            let weights = &mut out[(chunk.weights - address) as usize..];
+            write(first, &mut weights[..n * self.row() as usize]);
         }
     }
 
     fn chunks(&self) -> u32 {
-        self.n.div_ceil(Self::channels(self.k))
+        self.n.div_ceil(self.channels)
     }
 
     fn chunk(&self, index: u32) -> Chunk {
-        let channels = Self::channels(self.k);
-        let first = index * channels;
-        let n = channels.min(self.n - first);
-        let row = 2 * self.k as u64;
+        let first = index * self.channels;
+        let n = self.channels.min(self.n - first);
+        let row = self.row() as u64;
         let (table, weights) = match self.weights {
             Some(weights) => (self.table, weights + first as u64 * row),
             None => {
@@ -146,11 +197,11 @@ impl Matrix {
 }
 
 /// The weights table of `scales.len()` output channels, a multiple of 16, of
-/// `k` weights each.
-pub(crate) fn table(k: u32, scales: &[f32], out: &mut [u8]) {
-    for ((o, &scale), row) in (0..).zip(scales).zip(out.as_chunks_mut::<16>().0) {
-        let words = [o * k * 2, 0xFF_FFFF, scale.to_bits(), 0];
-        for (word, bytes) in words.iter().zip(row.as_chunks_mut::<4>().0) {
+/// `row` bytes of weights each.
+pub(crate) fn table(row: u32, scales: &[f32], out: &mut [u8]) {
+    for ((o, &scale), entry) in (0..).zip(scales).zip(out.as_chunks_mut::<16>().0) {
+        let words = [o * row, 0xFF_FFFF, scale.to_bits(), 0];
+        for (word, bytes) in words.iter().zip(entry.as_chunks_mut::<4>().0) {
             *bytes = word.to_le_bytes();
         }
     }
@@ -189,8 +240,8 @@ impl Mirror {
             false => 1.0 / (self.width as f32).sqrt(),
         };
         let (n, k) = self.shape();
-        let scales = vec![scale; Matrix::channels(k).min(n) as usize];
-        table(k, &scales, out);
+        let scales = vec![scale; Matrix::channels(k, false).min(n) as usize];
+        table(2 * k, &scales, out);
     }
 
     /// Copies what changed in `state`, bytes `range` of it, to `out`.
@@ -221,7 +272,7 @@ impl Mirror {
 
     pub(crate) fn table_bytes(&self) -> u64 {
         let (n, k) = self.shape();
-        (Matrix::channels(k).min(n) * dpu::TABLE_ROW) as u64
+        (Matrix::channels(k, false).min(n) * dpu::TABLE_ROW) as u64
     }
 
     pub(crate) fn head_bytes(&self) -> u64 {
@@ -238,6 +289,8 @@ impl Mirror {
         Matrix {
             n,
             k,
+            halves: false,
+            channels: Matrix::channels(k, false),
             table: self.address,
             weights: Some(first + head as u64 * self.head_bytes()),
             state: Some(state),
@@ -269,6 +322,12 @@ pub(crate) fn copied(graph: &Graph, id: NodeId, index: usize) -> Option<Copied> 
     }
 }
 
+/// Whether the NPU has weights of type `ty` by `k` in halves of 4 bits: those
+/// of a channel take whole units of 16 bytes.
+pub(crate) fn halves(ty: DType, k: usize) -> bool {
+    ty == DType::Q8 && k.is_multiple_of(32)
+}
+
 /// Whether the second input of a sum or a product is a parameter that each
 /// row of the first takes whole.
 fn broadcast(graph: &Graph, id: NodeId) -> bool {
@@ -282,6 +341,13 @@ pub(crate) fn kernel(graph: &Graph, id: NodeId) -> Option<Kernel> {
     let node = graph.node(id);
     let width = node.ty.shape.last().copied().unwrap_or(1) as u32;
     Some(match node.op {
+        Op::MatMul { .. } => {
+            let weights = &graph.node(node.inputs[1]).ty;
+            if !halves(weights.dtype, weights.shape[1]) {
+                return None;
+            }
+            Kernel::Binary(Binary::Add)
+        }
         Op::Add => Kernel::Binary(Binary::Add),
         Op::Mul => Kernel::Binary(Binary::Mul),
         Op::Unary(function) if has(function) => Kernel::Unary(function),
@@ -478,11 +544,19 @@ impl Demand {
         let reads = match node.op {
             Op::MatMul { .. } => {
                 let k = *graph.node(node.inputs[0]).ty.shape.last().unwrap() as u32;
-                let item = Item::value(graph, node.inputs[0], true);
+                let mut item = Item::value(graph, node.inputs[0], true);
                 let m = item.width / k;
                 let n = padded(*node.ty.shape.last().unwrap() as u32);
-                if n > MOST_CHANNELS && m * item.rows > 1 {
-                    temporary.push(4 * m * Matrix::channels(k));
+                let halves = halves(graph.node(node.inputs[1]).ty.dtype, k as usize);
+                let chunk = 4 * m * Matrix::channels(k, halves).min(n);
+                if halves {
+                    temporary.push(chunk);
+                }
+                if m * item.rows == 1 {
+                    // Each tile takes some of the output channels.
+                    item.split = false;
+                } else if halves || n > MOST_CHANNELS {
+                    temporary.push(chunk);
                 }
                 vec![item]
             }
@@ -604,9 +678,11 @@ impl Parameters {
             let node = graph.node(id);
             if let Some(kernel) = kernel(graph, id) {
                 let (_, ref constants) = kernels.places[&kernel];
+                // Runs read a vector even of none.
+                let bytes = 64 * constants.len().max(1);
                 this.constants.entry(kernel).or_insert_with(|| {
-                    this.size += 64 * constants.len();
-                    this.size - 64 * constants.len()
+                    this.size += bytes;
+                    this.size - bytes
                 });
             }
             let position = match node.op {
@@ -781,6 +857,7 @@ pub(crate) fn plan(
             n: LANES,
             x: fixed + 256,
             weights: fixed + 256,
+            palette: None,
             table: fixed,
             output: fixed + 256 + 512,
             channels: LANES,
@@ -858,6 +935,11 @@ impl Planner<'_> {
         }
     }
 
+    /// The mask of all tiles.
+    fn all(&self) -> u32 {
+        (1 << self.tiles) - 1
+    }
+
     /// Rows split over the tiles.
     fn share(&self, rows: u32) -> Share {
         let each = rows.div_ceil(self.tiles);
@@ -915,7 +997,7 @@ impl Planner<'_> {
                 .filter(|&(_, &(_, count))| count > 0)
                 .map(|(tile, &(first, count))| one(1 << tile, first, count))
                 .collect(),
-            false => vec![one((1 << self.tiles) - 1, 0, item.rows)],
+            false => vec![one(self.all(), 0, item.rows)],
         }
     }
 
@@ -1015,7 +1097,8 @@ impl Planner<'_> {
 
     fn compute(&mut self, id: NodeId) {
         let demand = self.demand(id);
-        let split = demand.reads.iter().find(|item| item.split).unwrap();
+        let mut items = demand.reads.iter().chain(&demand.write);
+        let split = items.find(|item| item.split).unwrap();
         let share = self.share(split.rows);
         let most = share[0].1;
         let room = ARENA.end - ARENA.start;
@@ -1056,6 +1139,7 @@ impl Planner<'_> {
         };
         let full = |item: &Item| Item {
             half: false,
+            split: item.split || item.half,
             ..*item
         };
         let mut places = None;
@@ -1091,9 +1175,10 @@ impl Planner<'_> {
                 Some(from) if item.half => {
                     for (tile, &(_, count)) in (0..self.tiles).zip(&share) {
                         if count > 0 {
+                            let mask = if item.split { 1 << tile } else { self.all() };
                             loads.push(Transfer {
                                 src: cmx(1 << tile, from),
-                                dst: cmx(1 << tile, to),
+                                dst: cmx(mask, to),
                                 src_shape: Shape::linear(count * 2 * item.row_bytes()),
                                 dst_shape: Shape::linear(count * item.row_bytes()),
                                 to_bf16: true,
@@ -1277,12 +1362,15 @@ impl Planner<'_> {
             Op::MatMul { transpose_b } => {
                 let matrix = self.places.matrices[&(node.inputs[1], transpose_b)];
                 let x = Item::value(graph, node.inputs[0], true);
+                if x.rows * x.width == matrix.k {
+                    return self.product_of_row(matrix, reads[0], out, temporary, constants);
+                }
                 let m: Vec<u32> = (share.iter())
                     .map(|&(_, count)| count * x.width / matrix.k)
                     .collect();
                 let mask = active.iter().fold(0, |mask, &(tile, ..)| mask | 1 << tile);
-                let band = temporary.first().copied();
-                self.product(&[(matrix, mask)], reads[0], out, &m, band);
+                let rounds = (0..matrix.chunks()).map(|index| vec![(matrix, index, mask)]);
+                self.product(rounds.collect(), reads[0], out, &m, temporary, constants);
             }
             Op::Add | Op::Mul => {
                 let vectors = row.div_ceil(LANES);
@@ -1345,75 +1433,140 @@ impl Planner<'_> {
         }
     }
 
-    /// Brings a chunk of weights to the tiles of `mask`, and gives its place
-    /// and the barrier posted once it is there, unless it was.
-    fn weights(&mut self, matrix: &Matrix, chunk: &Chunk, mask: u32) -> (u32, Option<Barrier>) {
-        let used = self.schedule.position() + 1;
-        let mut fresh = self.ring.iter_mut().filter(|loaded| !loaded.stale);
-        if let Some(loaded) = fresh.find(|l| l.weights == chunk.weights && l.mask == mask) {
-            loaded.used = used;
-            return (loaded.place, None);
+    /// Brings chunks of weights, each to the tiles of a mask that no other
+    /// has, and gives their places and the barriers posted once they are
+    /// there, unless all were.
+    fn weights(&mut self, chunks: &[(Matrix, Chunk, u32)]) -> (Vec<u32>, Vec<Barrier>) {
+        // Products by halves take a step each.
+        let steps = if chunks[0].0.halves { 2 } else { 1 };
+        let used = self.schedule.position() + steps;
+        let found = chunks.iter().map(|&(_, ref chunk, mask)| {
+            (self.ring.iter())
+                .position(|l| !l.stale && l.weights == chunk.weights && l.mask == mask)
+        });
+        if let Some(found) = found.collect::<Option<Vec<usize>>>() {
+            let places = found.into_iter().map(|index| {
+                self.ring[index].used = used;
+                self.ring[index].place
+            });
+            return (places.collect(), Vec::new());
         }
-        let table_bytes = chunk.n * dpu::TABLE_ROW;
-        let bytes = table_bytes + chunk.n * matrix.k * 2;
-        if self.ring_head + bytes > DATA.end {
+        let bytes = |matrix: &Matrix, chunk: &Chunk| chunk.n * (dpu::TABLE_ROW + matrix.row());
+        let most = chunks.iter().map(|(matrix, chunk, _)| bytes(matrix, chunk));
+        let most = most.max().unwrap();
+        if self.ring_head + most > DATA.end {
             self.ring_head = DATA.end - RING;
         }
         let place = self.ring_head;
-        self.ring_head += bytes.next_multiple_of(64);
-        let written = matrix.state.and_then(|state| self.written.get(&state));
-        let written = written.copied().unwrap_or(0);
+        self.ring_head += most.next_multiple_of(64);
+        let masks = chunks.iter().fold(0, |masks, &(_, _, mask)| masks | mask);
         let mut free = self.ring_free;
         self.ring.retain(|l| {
-            let apart = l.place + l.bytes <= place || place + bytes <= l.place;
+            let apart =
+                l.place + l.bytes <= place || place + most <= l.place || l.mask & masks == 0;
             if !apart {
                 free = free.max(l.used);
             }
             apart
         });
         self.ring_free = free;
-        let after = free.max(written);
-        self.ring.push(Loaded {
-            weights: chunk.weights,
-            mask,
-            place,
-            bytes,
-            state: matrix.state,
-            stale: false,
-            used,
-        });
-        let to = cmx(mask, place);
-        let transfers = match chunk.weights == chunk.table + table_bytes as u64 {
-            true => vec![linear(chunk.table, to, bytes)],
-            false => vec![
-                linear(chunk.table, to, table_bytes),
-                linear(chunk.weights, to + table_bytes as u64, bytes - table_bytes),
-            ],
-        };
-        self.second = !self.second;
-        let engine = usize::from(self.second);
-        (place, Some(self.schedule.fetch(engine, &transfers, after)))
+        let mut after = free;
+        let mut transfers = [Vec::new(), Vec::new()];
+        for &(ref matrix, ref chunk, mask) in chunks {
+            let bytes = bytes(matrix, chunk);
+            if let Some(state) = matrix.state {
+                after = after.max(self.written.get(&state).copied().unwrap_or(0));
+            }
+            self.ring.push(Loaded {
+                weights: chunk.weights,
+                mask,
+                place,
+                bytes,
+                state: matrix.state,
+                stale: false,
+                used,
+            });
+            let to = cmx(mask, place);
+            let table_bytes = chunk.n * dpu::TABLE_ROW;
+            self.second = !self.second;
+            let transfers = &mut transfers[usize::from(self.second)];
+            if chunk.weights == chunk.table + table_bytes as u64 {
+                transfers.push(linear(chunk.table, to, bytes));
+            } else {
+                let weights = to + table_bytes as u64;
+                transfers.push(linear(chunk.table, to, table_bytes));
+                transfers.push(linear(chunk.weights, weights, bytes - table_bytes));
+            }
+        }
+        let fetches = (0..).zip(&transfers).filter(|(_, t)| !t.is_empty());
+        let loaded = fetches.map(|(engine, t)| self.schedule.fetch(engine, t, after));
+        let loaded = loaded.collect();
+        (vec![place; chunks.len()], loaded)
     }
 
-    /// Products of `m` rows of each tile by the matrix whose mask has it, all
-    /// of one shape. A `band` is room for the results of a chunk, where the
-    /// DPU cannot write them in their place.
+    /// The product of a row that all tiles have, for the first to have. Each
+    /// tile takes as many chunks.
+    fn product_of_row(
+        &mut self,
+        matrix: Matrix,
+        x: u32,
+        out: u32,
+        temporary: &[u32],
+        constants: u32,
+    ) {
+        let chunks = matrix.chunks();
+        let each = chunks.div_ceil(self.tiles);
+        let rounds = (0..each).map(|round| {
+            let indices = (0..self.tiles).map(|tile| (tile, tile * each + round));
+            let indices = indices.filter(|&(_, index)| index < chunks);
+            indices
+                .map(|(tile, index)| (matrix, index, 1 << tile))
+                .collect()
+        });
+        let rounds = rounds.collect();
+        let m = vec![1; self.tiles as usize];
+        self.product(rounds, x, out, &m, temporary, constants);
+        let width = each * matrix.channels;
+        let gathers = (1..self.tiles).filter(|tile| tile * width < matrix.n);
+        let gathers = gathers.map(|tile| {
+            let place = out + 4 * tile * width;
+            let bytes = 4 * width.min(matrix.n - tile * width);
+            linear(cmx(1 << tile, place), cmx(1, place), bytes)
+        });
+        let gathers = gathers.collect();
+        self.transfers(gathers);
+    }
+
+    /// Products of `m` rows of each tile, all of one shape, in rounds of a
+    /// chunk for each tile: of which matrix, its index, and the mask of the
+    /// tiles that take it. Of halves, `temporary` has room for the results by
+    /// the low ones of a chunk. Then, if the DPU cannot write the results of
+    /// several rows in their place, it has room for those of a chunk.
     fn product(
         &mut self,
-        matrices: &[(Matrix, u32)],
+        rounds: Vec<Vec<(Matrix, u32, u32)>>,
         x: u32,
         out: u32,
         m: &[u32],
-        band: Option<u32>,
+        temporary: &[u32],
+        constants: u32,
     ) {
-        let (n, k) = (matrices[0].0.n, matrices[0].0.k);
-        for index in 0..matrices[0].0.chunks() {
-            let (mut steps, mut loaded) = (Vec::new(), Vec::new());
-            let mut moves = Vec::new();
-            for (matrix, mask) in matrices {
-                let chunk = matrix.chunk(index);
-                let (place, barrier) = self.weights(matrix, &chunk, *mask);
-                loaded.extend(barrier);
+        for round in rounds {
+            let chunks = round.into_iter();
+            let chunks = chunks.map(|(matrix, index, mask)| (matrix, matrix.chunk(index), mask));
+            let chunks: Vec<(Matrix, Chunk, u32)> = chunks.collect();
+            let (places, mut loaded) = self.weights(&chunks);
+            // What the weights stand for: of halves, the high ones come first.
+            let high = std::array::from_fn(|i| 16.0 * i as f32 - 128.0);
+            let low = std::array::from_fn(|i| i as f32);
+            let parts = match chunks[0].0.halves {
+                true => vec![Some(high), Some(low)],
+                false => vec![None],
+            };
+            let mut steps: Vec<Vec<Step>> = parts.iter().map(|_| Vec::new()).collect();
+            let (mut sums, mut moves) = (Vec::new(), Vec::new());
+            for (&(ref matrix, ref chunk, mask), place) in chunks.iter().zip(places) {
+                let band = temporary.get(parts.len() - 1);
                 let tiles = (0..self.tiles).filter(|tile| mask >> tile & 1 == 1);
                 for (tile, m) in tiles.map(|tile| (tile, m[tile as usize])) {
                     if m == 0 {
@@ -1422,33 +1575,49 @@ impl Planner<'_> {
                     // Rows of their own, or parts of wider ones.
                     let (output, first, channels) = match band {
                         _ if m == 1 => (out + 4 * chunk.first, 0, chunk.n),
-                        Some(band) => (band, 0, chunk.n),
-                        None => (out, chunk.first, n),
+                        Some(&band) => (band, 0, chunk.n),
+                        None => (out, chunk.first, matrix.n),
                     };
-                    let product = dpu::Product {
-                        m,
-                        k,
-                        n: chunk.n,
-                        x,
-                        weights: place + chunk.n * dpu::TABLE_ROW,
-                        table: place,
-                        output,
-                        channels,
-                        first,
-                    };
-                    steps.push(Step::Dpu(tile, Box::new(dpu::product(&product))));
+                    let outputs = [output].into_iter().chain(temporary.first().copied());
+                    let mut weights = place + chunk.n * dpu::TABLE_ROW;
+                    for ((steps, &palette), output) in steps.iter_mut().zip(&parts).zip(outputs) {
+                        let product = dpu::Product {
+                            m,
+                            k: matrix.k,
+                            n: chunk.n,
+                            x,
+                            weights,
+                            palette,
+                            table: place,
+                            output,
+                            channels,
+                            first,
+                        };
+                        steps.push(Step::Dpu(tile, Box::new(dpu::product(&product))));
+                        weights += chunk.n * matrix.k / 2;
+                    }
+                    if matrix.halves {
+                        let [high, low] = [output, temporary[0]].map(|place| shave::CMX + place);
+                        let vectors = m * chunk.n / LANES;
+                        sums.push((tile, vec![high, low, high, vectors, 1, 0]));
+                    }
                     if m > 1 && band.is_some() {
                         moves.push(Transfer {
                             src: cmx(1 << tile, output),
                             dst: cmx(1 << tile, out + 4 * chunk.first),
                             src_shape: Shape::linear(4 * chunk.n * m),
-                            dst_shape: Shape::rows(4 * chunk.n, m, 4 * n),
+                            dst_shape: Shape::rows(4 * chunk.n, m, 4 * matrix.n),
                             to_bf16: false,
                         });
                     }
                 }
             }
-            self.schedule.step(steps, &loaded);
+            for steps in steps {
+                self.schedule.step(steps, &std::mem::take(&mut loaded));
+            }
+            if !sums.is_empty() {
+                self.shave(Kernel::Binary(Binary::Add), constants, sums);
+            }
             self.transfers(moves);
         }
     }
@@ -1587,7 +1756,7 @@ impl Planner<'_> {
         let chunk = [&keys, &values]
             .map(|mirror| {
                 let (n, k) = mirror.shape();
-                Matrix::channels(k).min(n) * (2 * k + dpu::TABLE_ROW)
+                Matrix::channels(k, false).min(n) * (2 * k + dpu::TABLE_ROW)
             })
             .into_iter()
             .max()
@@ -1629,13 +1798,18 @@ impl Planner<'_> {
                     m[at as usize] = count * grouped;
                     masks[(head - start) as usize] |= 1 << at;
                 }
-                let matrices = |mirror: &Mirror, state: NodeId| -> Vec<(Matrix, u32)> {
-                    (start..)
-                        .zip(&masks)
-                        .map(|(head, &mask)| (mirror.matrix(state, head), mask))
-                        .collect()
+                let heads = |mirror: &Mirror, state: NodeId| {
+                    let matrices = (start..).zip(&masks);
+                    let matrices = matrices.map(|(head, &mask)| (mirror.matrix(state, head), mask));
+                    let matrices: Vec<(Matrix, u32)> = matrices.collect();
+                    let round = |index: u32| {
+                        (matrices.iter())
+                            .map(|&(matrix, mask)| (matrix, index, mask))
+                            .collect()
+                    };
+                    (0..matrices[0].0.chunks()).map(round).collect()
                 };
-                self.product(&matrices(&keys, states[0]), queries, scores, &m, None);
+                self.product(heads(&keys, states[0]), queries, scores, &m, &[], constants);
                 let tasks = work.iter().map(|&(_, at, _, first, count)| {
                     let scores = shave::CMX + scores;
                     let rest = [scores, scores, 4 * length, count, grouped, position, first];
@@ -1652,7 +1826,14 @@ impl Planner<'_> {
                 });
                 let rounds = rounds.collect();
                 self.transfers(rounds);
-                self.product(&matrices(&values, states[1]), shares, results, &m, None);
+                self.product(
+                    heads(&values, states[1]),
+                    shares,
+                    results,
+                    &m,
+                    &[],
+                    constants,
+                );
                 let scatters = work.iter().map(|&(tile, at, head, _, count)| Transfer {
                     src: cmx(1 << at, results),
                     dst: cmx(1 << tile, out + places(head)),

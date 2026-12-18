@@ -6,9 +6,11 @@
 //! together and the weights of an output channel together. Its weights table
 //! has a row of 4 words for each output channel: where its weights are, past
 //! the start of the weights, that they are dense, and the scale and bias of
-//! its results: see [`super::plan::table`].
+//! its results: see [`super::plan::table`]. Weights are in `bf16`, or 4 bits
+//! each that a palette of the task turns to `bf16`.
 
 use super::{dma, schedule::Writer};
+use crate::ir::Bf16;
 
 /// Bytes of a descriptor: an invariant, then a variant.
 pub(crate) const BYTES: u32 = 576;
@@ -30,6 +32,8 @@ pub(crate) struct Product {
     pub n: u32,
     pub x: u32,
     pub weights: u32,
+    /// What the 4 bits of each weight stand for, if they are not in `bf16`.
+    pub palette: Option<[f32; 16]>,
     pub table: u32,
     /// The whole output, and which of its channels are the first of these.
     pub output: u32,
@@ -41,6 +45,7 @@ pub(crate) struct Product {
 pub(crate) const TABLE_ROW: u32 = 16;
 
 const BF16: u32 = 5;
+const PALETTE_OF_4_BITS: u32 = 3;
 /// Data width of results in `f32`.
 const ODU_32_BIT: u32 = 5;
 /// How the ODU walks the output: in cuboids of 8 by 16.
@@ -57,6 +62,13 @@ pub(crate) fn product(p: &Product) -> Dpu {
     inv[8] = 1 << 31;
     // kernel_pad_cfg: a kernel of 1 by 1, dense, with the context reset.
     inv[9] = 1 << 5 | 1 << 9 | 1 << 15 | 1 << 16 | 1 << 21 | 1 << 30;
+    if let Some(ref palette) = p.palette {
+        inv[9] |= PALETTE_OF_4_BITS << 13;
+        for (word, pair) in inv[56..64].iter_mut().zip(palette.as_chunks::<2>().0) {
+            let [low, high] = pair.map(|value| Bf16::from_f32(value).0 as u32);
+            *word = low | high << 16;
+        }
+    }
     inv[10] = size0;
     inv[11] = p.k;
     // tensor_mode: weights and activations in bf16, a convolution.

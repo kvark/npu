@@ -5,9 +5,10 @@
 //! is one inference, [planned](plan) and encoded when the session is made, as
 //! a [schedule] that runs itself. The DPUs of the tiles take matrix products
 //! and attention, of `bf16` operands into `f32` results: activations are
-//! rounded as they read them, and weights as they are set, `int8` ones
-//! exactly, with their scales in the weights tables. The [SHAVE cores](shave)
-//! take the rest, in `f32`, by [kernels] made for the graph.
+//! rounded as they read them, and weights as they are set. Those in `int8`
+//! stay integers, as halves of 4 bits that the DPUs multiply by in turn,
+//! with their scales in the weights tables. The [SHAVE cores](shave) take the
+//! rest, in `f32`, by [kernels] made for the graph.
 
 mod dma;
 mod dpu;
@@ -493,11 +494,13 @@ impl Backend {
                                     true => (ty.shape[0], ty.shape[1]),
                                     false => (ty.shape[1], ty.shape[0]),
                                 };
-                                let matrix = plan::Matrix::new(0, n as u32, k as u32);
-                                (
-                                    entry,
-                                    plan::Matrix::new(take(matrix.size()), n as u32, k as u32),
-                                )
+                                let at = |address: u64| {
+                                    let halves = plan::halves(ty.dtype, k);
+                                    plan::Matrix::new(
+                                        address, n as u32, k as u32, halves, npu.tiles,
+                                    )
+                                };
+                                (entry, at(take(at(0).size())))
                             });
                         }
                         Some(plan::Copied::Vector) => {
@@ -756,6 +759,16 @@ impl Backend {
             }
             let n = ty.shape[usize::from(!transposed)];
             let mut scales = vec![1f32; n];
+            if plan::halves(ty.dtype, matrix.k as usize) {
+                let (scales, values) = data.split_at(4 * n);
+                let scales = scales.as_chunks::<4>().0.iter();
+                let mut scales: Vec<f32> = scales.map(|&s| f32::from_le_bytes(s)).collect();
+                scales.resize(matrix.n as usize, 0.0);
+                let k = matrix.k as usize;
+                let value = |o: usize, kk: usize| if o < n { values[o * k + kk] as i8 } else { 0 };
+                matrix.write_halves(self.weights.address, &scales, self.weights.bytes(), value);
+                continue;
+            }
             let value: Box<dyn Fn(usize) -> Bf16> = match ty.dtype {
                 DType::F32 => Box::new(|i| Bf16::from_f32(float(i))),
                 DType::BF16 => Box::new(|i| Bf16(pair(i))),
