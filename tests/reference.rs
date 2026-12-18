@@ -227,6 +227,84 @@ fn expected_shape(
     [n, o, side(0, h), side(1, w)]
 }
 
+/// Copies large enough for threads to share: permutes, windows of images
+/// and their maxima, against their definitions.
+#[test]
+fn copies_on_threads() {
+    let wave = |n: usize| {
+        (0..n)
+            .map(|i| (i as f32 * 0.013).sin())
+            .collect::<Vec<f32>>()
+    };
+    let index = |shape: &[usize], at: &[usize]| {
+        (shape.iter().zip(at)).fold(0, |i, (&side, &a)| i * side + a)
+    };
+    let from = [4, 30, 50, 60];
+    let x = wave(from.iter().product());
+    for perm in [[0, 2, 3, 1], [0, 3, 1, 2], [3, 1, 0, 2]] {
+        let mut g = Graph::new();
+        let xi = g.input("x", TensorType::f32(&from));
+        let y = g.permute(xi, &perm);
+        g.set_outputs(&[y]);
+        let got = run(g, &[("x", &x)]);
+        let to = perm.map(|a| from[a]);
+        let mut at = [0; 4];
+        for (i, &v) in got.iter().enumerate() {
+            let mut rest = i;
+            for axis in (0..4).rev() {
+                at[perm[axis]] = rest % to[axis];
+                rest /= to[axis];
+            }
+            assert_eq!(v, x[index(&from, &at)], "{perm:?} at {i}");
+        }
+    }
+
+    let [n, h, w, c] = [2, 64, 64, 16];
+    let x = wave(n * h * w * c);
+    let mut g = Graph::new();
+    let xi = g.input("x", TensorType::f32(&[n, h, w, c]));
+    let y = g.im2col_2d(xi, [3, 3], [2, 2], [1, 1]);
+    g.set_outputs(&[y]);
+    let got = run(g, &[("x", &x)]);
+    let (oh, ow) = (h / 2, w / 2);
+    for (r, row) in got.chunks_exact(9 * c).enumerate() {
+        let (image, i, j) = (r / (oh * ow), r / ow % oh, r % ow);
+        for (k, &v) in row.iter().enumerate() {
+            let (y, x0, ch) = (
+                (2 * i + k / (3 * c)) as isize - 1,
+                (2 * j + k / c % 3) as isize - 1,
+                k % c,
+            );
+            let inside = (0..h as isize).contains(&y) && (0..w as isize).contains(&x0);
+            let expected = match inside {
+                true => x[index(&[n, h, w, c], &[image, y as usize, x0 as usize, ch])],
+                false => 0.0,
+            };
+            assert_eq!(v, expected, "row {r}, {k}");
+        }
+    }
+
+    let [n, c, h, w] = [2, 16, 64, 64];
+    let x = wave(n * c * h * w);
+    let mut g = Graph::new();
+    let xi = g.input("x", TensorType::f32(&[n, c, h, w]));
+    let y = g.max_pool(xi, [3, 3], [2, 2], [1, 1]);
+    g.set_outputs(&[y]);
+    let got = run(g, &[("x", &x)]);
+    let (oh, ow) = (h / 2, w / 2);
+    for (o, &v) in got.iter().enumerate() {
+        let (plane, i, j) = (o / (oh * ow), o / ow % oh, o % ow);
+        let mut max = f32::NEG_INFINITY;
+        for (dy, dx) in (0..3).flat_map(|dy| (0..3).map(move |dx| (dy, dx))) {
+            let (y, x0) = ((2 * i + dy) as isize - 1, (2 * j + dx) as isize - 1);
+            if (0..h as isize).contains(&y) && (0..w as isize).contains(&x0) {
+                max = max.max(x[(plane * h + y as usize) * w + x0 as usize]);
+            }
+        }
+        assert_eq!(v, max, "{o}");
+    }
+}
+
 /// Full attention of a query is causal attention from the last row.
 #[test]
 fn full_attention_sees_all_rows() {
