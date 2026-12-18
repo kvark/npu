@@ -180,8 +180,8 @@ pub mod command {
     /// `a`, vectors of 16 lanes, the address of `b`.
     pub const MAP: u32 = 2;
     /// `y = x / sqrt(mean(x^2) + eps) * w` for `w` in `bf16`: the address of
-    /// `x`, chunks of `w`, length / 16, the scale `1 / (2 length)` in three
-    /// `bf16` parts (two words), bits of `eps / 2`.
+    /// `x`, chunks of `w`, length / 16, the scale `1 / (2 length)` in two
+    /// `bf16` parts, a word each, bits of `eps / 2`.
     pub const RMS_NORM: u32 = 3;
     /// Rotary embedding of heads of `x`, by a table of the cosines of its
     /// angles followed by their sines: heads, vectors of 16 lanes per half a
@@ -1064,7 +1064,7 @@ fn normalize(a: &mut Coder) {
     let (scalar, odd, count) = (R(10), R(11), R(12));
     let (first, weights, y) = (P(1), P(2), P(5));
     let (x, sum, t, u) = (Bm(0), Bm(1), Bm(2), Bm(3));
-    let (scale_b, w) = (X(3), X(8));
+    let (scale, one, w) = ([X(3), X(4)], X(5), X(8));
     a.emit(vmul(sum, ZEROS, ZEROS, MODE_BF16));
     a.emit(mov(first, at));
     a.emit(mov(count, vectors));
@@ -1075,38 +1075,50 @@ fn normalize(a: &mut Coder) {
     math::sum_lanes(a, ENV, t, sum, scalar);
     half_mean_square(a, sum, t, settings, scalar);
     math::reciprocal_sqrt(a, ENV, t, sum, [scalar, odd]);
-    math::bf16(a, ENV, scale_b, t);
-    // x / sqrt(..) * w, 16 weights at a time.
+    math::ones(a, ENV, one, scalar);
+    math::split(a, ENV, scale, t, t, one);
+    // x / sqrt(..) * w, 16 weights at a time, from `bf16` parts of `x` and
+    // of the scale, then of their product.
     a.emit(mov(first, at));
     a.emit(mov(y, out));
     a.emit(mov(weights, base));
     a.emit(mov(count, vectors));
     repeat(a, count, |a| {
+        let parts = [X(0), X(1)];
         load(a, x, first);
-        math::bf16(a, ENV, X(0), x);
-        a.emit(vmul(u, X(0), scale_b, MODE_BF16));
+        math::split(a, ENV, parts, x, x, one);
+        math::product(a, ENV, u, parts, scale);
         a.emit(vlda(low(w), weights, 0));
         a.emit(padda(weights, 32));
         a.emit(vmov(high(w), low(ZEROS)));
-        math::scale(a, ENV, sum, u, w);
+        math::split(a, ENV, parts, u, u, one);
+        a.emit(vmul(sum, parts[0], w, MODE_BF16));
+        a.emit(vmac(sum, sum, parts[1], w, MODE_BF16));
         store(a, sum, y);
     });
 }
 
 /// `h = (mean + eps) / 2` of each lane, for the sums of squares in `sums`,
 /// by the settings of a norm that `settings` points to: `1 / sqrt(2 h)` is
-/// the norm's scale.
+/// the norm's scale. The sums and the scale go in two `bf16` parts each,
+/// for `h` within about 2^-16. Uses `X(0)`, `X(1)`, `X(3)` to `X(5)`,
+/// `X(10)` and `Bm(3)`.
 fn half_mean_square(a: &mut Coder, h: Reg, sums: Reg, settings: Reg, scalar: Reg) {
-    let (sb, kb) = (X(0), X(3));
+    let (s, k, one) = ([X(0), X(1)], [X(3), X(4)], X(5));
     let u = Bm(3);
-    a.emit(lda(scalar, settings, 0));
-    a.emit(vbcst16(kb, scalar));
-    a.emit(vmov(high(kb), low(ZEROS)));
+    math::ones(a, ENV, one, scalar);
+    math::split(a, ENV, s, sums, h, one);
+    for (i, &part) in k.iter().enumerate() {
+        a.emit(lda(scalar, settings, 4 * i as i32));
+        a.emit(vbcst16(part, scalar));
+        a.emit(vmov(high(part), low(ZEROS)));
+    }
     a.emit(lda(scalar, settings, 8));
     a.emit(vbcst32(X(10), scalar));
     a.emit(vmov_x(u, X(10)));
-    math::bf16(a, ENV, sb, sums);
-    a.emit(vmac(h, u, sb, kb, MODE_BF16));
+    a.emit(vmac(h, u, s[0], k[0], MODE_BF16));
+    a.emit(vmac(h, h, s[0], k[1], MODE_BF16));
+    a.emit(vmac(h, h, s[1], k[0], MODE_BF16));
 }
 
 /// See [`command::LAYER_NORM`]: `x` less its mean, through [`normalize`]
@@ -1399,10 +1411,14 @@ fn gemm_tiles(a: &mut Coder, count: Reg, scalar: Reg) {
 /// A chunk of 8 tokens of a step of `x`, at `P(0)`, by the weights of the
 /// norm in place, 16 columns at a time by `[w | 0]` in `weights`. The squares
 /// of each token add to its 16 lanes at `P(3)`, which moves past them.
+/// Values of `x` go by `w` in two `bf16` parts, for the GEMM to round
+/// their product once.
 fn gemm_norm_chunk(a: &mut Coder, weights: [Reg; 2]) {
     let (x_in, x, sums_in, sums, count) = (P(2), P(5), P(4), P(3), R(16));
     let row = (4 * CHUNK) as i32;
     let tokens = 4;
+    let one = X(9);
+    math::ones(a, ENV, one, R(17));
     a.emit(mov(x_in, P(0)));
     a.emit(mov(x, P(0)));
     a.emit(mova(count, CHUNK_BYTES as i32 / row / tokens));
@@ -1414,14 +1430,17 @@ fn gemm_norm_chunk(a: &mut Coder, weights: [Reg; 2]) {
             load_at(a, total, sums_in, 64 * t);
             for half in 0..2 {
                 let n = (2 * t + half) as usize;
-                let v = Bm((n % 12) as u8);
-                let xb = xs[n];
+                let (v, product) = (Bm(n as u8), Bm(8 + (n % 4) as u8));
+                let (xb, w) = (xs[n], weights[half as usize]);
                 let offset = row * t + 64 * half;
                 load_at(a, v, x_in, offset);
                 math::bf16(a, ENV, xb, v);
                 a.emit(vmac(total, total, xb, xb, MODE_BF16));
-                a.emit(vmul(v, xb, weights[half as usize], MODE_BF16));
-                store_at(a, v, x, offset);
+                a.emit(vmsc(v, v, xb, one, MODE_BF16));
+                a.emit(vmul(product, xb, w, MODE_BF16));
+                math::bf16(a, ENV, xb, v);
+                a.emit(vmac(product, product, xb, w, MODE_BF16));
+                store_at(a, product, x, offset);
             }
             store_at(a, total, sums, 64 * t);
         }
@@ -1503,10 +1522,12 @@ fn gemm_norm(a: &mut Coder) {
     });
 
     // Tiles of each block and 4 tokens by the scales of the tokens, the
-    // four of a block at once, in `bf16`.
+    // four of a block at once, both in two `bf16` parts: within about
+    // 2^-16 of their `f32` products.
     let (tiles, scales, blocks, quads) = (P(2), P(3), R(12), R(13));
     let scale = Bm(14);
-    let scale_b = X(10);
+    let (scale_parts, one) = ([X(8), X(9)], X(10));
+    math::ones(a, ENV, one, scalar);
     a.emit(movxm(tiles, local(memory::ACCS)));
     param(a, blocks, 4);
     repeat(a, blocks, |a| {
@@ -1518,10 +1539,11 @@ fn gemm_norm(a: &mut Coder) {
                 load_at(a, v(j), tiles, 64 * j as i32);
             }
             load(a, scale, scales);
-            math::bf16(a, ENV, scale_b, scale);
+            math::split(a, ENV, scale_parts, scale, scale, one);
             for j in 0..4u8 {
-                math::bf16(a, ENV, X(j), v(j));
-                a.emit(vmul(v(j), X(j), scale_b, MODE_BF16));
+                let parts = [X(j), X(4 + j)];
+                math::split(a, ENV, parts, v(j), v(j), one);
+                math::product(a, ENV, v(j), parts, scale_parts);
             }
             for j in 0..4 {
                 store_at(a, v(j), tiles, 64 * j as i32);

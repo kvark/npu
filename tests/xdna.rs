@@ -416,6 +416,56 @@ fn ranges() {
     }
 }
 
+/// RMS norms of values that `bf16` holds exactly, by weights of 1, alone
+/// and before a GEMM. Products by them are exact, so the NPU must follow
+/// the CPU to about 2^-16, though `1 / (2 length)` and `1 / rms` are not
+/// `bf16` numbers.
+#[test]
+fn exact_norms() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let (tokens, rows) = (8, 64);
+    for length in [576, 960] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[tokens, length]));
+        let n = g.parameter("n", TensorType::new(&[length], DType::BF16));
+        let w = g.parameter("w", TensorType::new(&[rows, length], DType::BF16));
+        let alone = g.rms_norm(x, n, 1e-5);
+        let h = g.rms_norm(x, n, 1e-5);
+        let y = g.matmul_bt(h, w);
+        g.set_outputs(&[alone, y]);
+        let Some(mut npu) = on_npu(g.clone(), &SessionDesc::default()) else {
+            return;
+        };
+        let operations = npu.cpu_operations();
+        assert!(operations.is_empty(), "On the CPU: {operations:?}");
+        let mut cpu = Session::new_cpu(g);
+        // Tokens of different scales, for different `1 / rms`.
+        let x: Vec<f32> = (noise(tokens * length, 1).into_iter().enumerate())
+            .map(|(i, v)| Bf16::from_f32(v * (1 + i / length) as f32).to_f32())
+            .collect();
+        let ones = vec![Bf16::from_f32(1.0); length];
+        let w: Vec<Bf16> = (noise(rows * length, 2).into_iter())
+            .map(Bf16::from_f32)
+            .collect();
+        for session in [&mut npu, &mut cpu] {
+            session.set("x", &x);
+            session.set("n", &ones);
+            session.set("w", &w);
+            session.run();
+        }
+        for index in 0..2 {
+            let (a, b) = (npu.output::<f32>(index), cpu.output::<f32>(index));
+            let (at, worst) = common::worst(a, b);
+            assert!(
+                worst <= 1e-4,
+                "Output {index} of rows of {length} is off by {worst} at {at}: {} instead of {}",
+                a[at],
+                b[at]
+            );
+        }
+    }
+}
+
 #[test]
 fn chained() {
     for tokens in [1, 4] {

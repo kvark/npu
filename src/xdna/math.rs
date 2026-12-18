@@ -81,6 +81,30 @@ pub fn bf16(a: &mut Assembler, e: Env, d: Reg, v: Reg) {
     a.emit(vmov(high(d), low(e.zeros)));
 }
 
+/// `d = [1 | 0]` in `bf16`, through the scalar `s`.
+pub fn ones(a: &mut Assembler, e: Env, d: Reg, s: Reg) {
+    a.emit(movxm(s, 0x3F80));
+    a.emit(vbcst16(d, s));
+    a.emit(vmov(high(d), low(e.zeros)));
+}
+
+/// `[h | 0]` and `[l | 0]`: `v` in two `bf16` parts, whose sum is within
+/// about 2^-16 of it. The accumulator `t`, which may be `v`, gets `v - h`;
+/// `one` is [`ones`].
+pub fn split(a: &mut Assembler, e: Env, [h, l]: [Reg; 2], v: Reg, t: Reg, one: Reg) {
+    bf16(a, e, h, v);
+    a.emit(vmsc(t, v, h, one, e.bf16));
+    bf16(a, e, l, t);
+}
+
+/// `d = x y` within about 2^-16, for `x` and `y` in two `bf16` parts
+/// each, as [`split`] makes them.
+pub fn product(a: &mut Assembler, e: Env, d: Reg, [xh, xl]: [Reg; 2], [yh, yl]: [Reg; 2]) {
+    a.emit(vmul(d, xh, yh, e.bf16));
+    a.emit(vmac(d, d, xh, yl, e.bf16));
+    a.emit(vmac(d, d, xl, yh, e.bf16));
+}
+
 /// `d = x y` for up to two `(d, x, y)` pairs.
 pub fn multiplies(a: &mut Assembler, e: Env, values: &[(Reg, Reg, Reg)]) {
     for (i, &(d, x, y)) in values.iter().enumerate() {
@@ -294,6 +318,22 @@ fn newton_reciprocal_sqrt(a: &mut Assembler, e: Env, d: Reg, h: Reg) {
         bf16(a, e, tb, t);
         a.emit(vmul(y, yb, tb, e.bf16));
     }
+    // `bf16` steps leave `y` within about 2^-8: one more from `bf16` parts,
+    // as `y + y e` for `e = 1/2 - h y^2`, which is small, brings it to
+    // about 2^-16.
+    let (one, s) = (X(3), Bm(13));
+    let (hp, yp, tp, eb) = ([X(0), X(4)], [X(1), X(5)], [X(2), X(6)], X(7));
+    ones(a, e, one, MASK);
+    split(a, e, hp, h, s, one);
+    split(a, e, yp, y, s, one);
+    product(a, e, t, yp, yp);
+    split(a, e, tp, t, t, one);
+    a.emit(vmsc(s, c, hp[0], tp[0], e.bf16));
+    a.emit(vmsc(s, s, hp[0], tp[1], e.bf16));
+    a.emit(vmsc(s, s, hp[1], tp[0], e.bf16));
+    a.emit(vmsc(s, s, one, one, e.bf16));
+    bf16(a, e, eb, s);
+    a.emit(vmac(y, y, yp[0], eb, e.bf16));
     a.emit(vmov_x(X(8), y));
     a.emit(vmov_x(d, X(8)));
 }
