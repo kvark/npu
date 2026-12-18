@@ -69,9 +69,8 @@ struct Segment {
     flushed: Vec<Range>,
     invalidated: Vec<Range>,
     dynamic: Vec<Dynamic>,
-    /// Values that the host rounds to `bf16` before, for GEMMs: offsets of
-    /// the value and of its copy, and values.
-    rounded: Vec<(usize, usize, usize)>,
+    /// Values that the host rounds to `bf16` before, for GEMMs.
+    rounded: Vec<lower::Rounded>,
     /// The dynamic nodes lowered for the next run, as the NPU ran the last.
     ahead: Option<Ahead>,
 }
@@ -517,13 +516,28 @@ fn lowering(
     arch: Arch,
     host: HashSet<NodeId>,
 ) -> Lowerer {
-    let mut lowerer = Lowerer::new(graph, pool_size, weights, routines, arch, host);
-    lowerer.take_full_attention(graph);
-    let offsets = vec![0; graph.nodes().len()];
-    let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
-    let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
-    lowerer.place_halves(graph, &|id| host[id as usize]);
-    lowerer
+    let lower = |weights: &mut lower::WeightPool, refused| {
+        let host = host.clone();
+        let mut lowerer = Lowerer::new(graph, pool_size, weights, routines, arch, host, refused);
+        lowerer.take_full_attention(graph);
+        let offsets = vec![0; graph.nodes().len()];
+        let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
+        let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
+        lowerer.place_halves(graph, &|id| host[id as usize]);
+        lowerer
+    };
+    // Products whose `x` the NPU makes take no padded copy of it: the CPU
+    // runs them, and so may make more of the copies, never fewer.
+    let pads = graph.nodes().iter().any(|node| {
+        let columns = |id: NodeId| *graph.node(id).ty.shape.last().unwrap();
+        matches!(node.op, Op::MatMul { .. })
+            && lower::padded(columns(node.inputs[1])) != columns(node.inputs[1])
+    });
+    let refused = match pads {
+        true => lower(&mut lower::WeightPool::default(), Default::default()).unpadded(graph),
+        false => Default::default(),
+    };
+    lower(weights, refused)
 }
 
 /// Whether a value's crossing status counts toward host<->NPU sync bytes.
@@ -865,7 +879,7 @@ impl Backend {
         struct Staged {
             lowerer: Lowerer,
             segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>>,
-            rounded: Vec<Vec<(usize, usize, usize)>>,
+            rounded: Vec<Vec<lower::Rounded>>,
         }
         let mut next_pool = pool_size;
         let mut weight_pool = lower::WeightPool::default();
@@ -891,7 +905,7 @@ impl Backend {
             next_pool = lowerer.pool_size;
             let mut plan = Vec::new();
             let mut segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>> = Vec::new();
-            let mut rounded: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+            let mut rounded: Vec<Vec<lower::Rounded>> = Vec::new();
             for id in 0..graph.nodes().len() as NodeId {
                 let dynamic = Cell::new(false);
                 let position = |_| {
@@ -906,9 +920,7 @@ impl Backend {
                             rounded.push(Vec::new());
                         }
                         segments.last_mut().unwrap().push((id, dynamic.get(), ops));
-                        if let Some((x, half)) = lowerer.rounded(graph, id) {
-                            let values = graph.node(x).ty.num_elements();
-                            let copy = (offsets[x as usize], half, values);
+                        if let Some(copy) = lowerer.rounded(graph, offsets, id) {
                             let rounded = rounded.last_mut().unwrap();
                             if !rounded.contains(&copy) {
                                 rounded.push(copy);
@@ -1205,6 +1217,7 @@ impl Backend {
         let ty = &graph.node(id).ty;
         let (rows, columns) = (ty.shape[0], ty.shape[1]);
         let block = core::BLOCK * columns;
+        let stored = lower::padded(columns);
         let (weights, size) = (self.weights.data() as usize, self.weights.size() as usize);
         // The NPU sees them once it runs next, see `start`: `changed` covers
         // them.
@@ -1242,7 +1255,16 @@ impl Backend {
                 }
                 (DType::BF16, arch) => {
                     let block = &values.as_chunks::<2>().0[first * columns..][..block];
-                    tiles(arch, block, columns).into_flattened()
+                    if stored == columns {
+                        tiles(arch, block, columns).into_flattened()
+                    } else {
+                        // Zeros past the columns, for those of `x`'s copy.
+                        let mut rows = vec![[0; 2]; core::BLOCK * stored];
+                        for (to, from) in rows.chunks_mut(stored).zip(block.chunks(columns)) {
+                            to[..columns].copy_from_slice(from);
+                        }
+                        tiles(arch, &rows, stored).into_flattened()
+                    }
                 }
                 (_, Arch::Aie2p) => {
                     let mut bytes = vec![0; block];
@@ -1471,18 +1493,23 @@ impl Backend {
                 .unwrap();
         };
         segment.flushed.iter().for_each(sync);
-        for &(from, to, values) in &segment.rounded {
-            let (from, to) = unsafe { (pool.add(from) as *const f32, pool.add(to) as *mut Bf16) };
+        for copy in &segment.rounded {
             let (from, to) = unsafe {
+                let from = pool.add(copy.from) as *const f32;
+                let to = pool.add(copy.to) as *mut Bf16;
                 (
-                    std::slice::from_raw_parts(from, values),
-                    std::slice::from_raw_parts_mut(to, values),
+                    std::slice::from_raw_parts(from, copy.rows * copy.columns),
+                    std::slice::from_raw_parts_mut(to, copy.rows * copy.stride),
                 )
             };
-            for (to, &from) in to.iter_mut().zip(from) {
-                *to = Bf16::from_f32(from);
+            // Columns past those of `x` stay zeros, from the start.
+            let rows = from.chunks(copy.columns).zip(to.chunks_mut(copy.stride));
+            for (from, to) in rows {
+                for (to, &from) in to.iter_mut().zip(from) {
+                    *to = Bf16::from_f32(from);
+                }
             }
-            sync(&(to.as_ptr() as usize - pool as usize, values * 2));
+            sync(&(copy.to, copy.rows * copy.stride * 2));
         }
         let (setup_index, setup_id, instructions, words, most) = (
             e.setup_index,

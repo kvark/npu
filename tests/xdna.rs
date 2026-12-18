@@ -870,6 +870,56 @@ fn exported() {
     unsafe { libc::munmap(map, size) };
 }
 
+/// GEMMs of columns not a multiple of 64, as SmolVLA's 720: the host's
+/// copy of `x` in `bf16` pads its rows with zeros, as the weights do theirs.
+#[test]
+fn padded_gemm() {
+    for tokens in [50, 7] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[tokens, 720]));
+        let n = g.parameter("n", TensorType::new(&[720], DType::BF16));
+        let n2 = g.parameter("n2", TensorType::new(&[720], DType::BF16));
+        let wq = g.parameter("wq", TensorType::new(&[960, 720], DType::BF16));
+        let bq = g.parameter("bq", TensorType::f32(&[960]));
+        let wg = g.parameter("wg", TensorType::new(&[256, 720], DType::BF16));
+        let wu = g.parameter("wu", TensorType::new(&[256, 720], DType::BF16));
+        let wd = g.parameter("wd", TensorType::new(&[720, 256], DType::BF16));
+        let h = g.rms_norm(x, n, 1e-5);
+        let q = g.matmul_bt(h, wq);
+        let q = g.add_bias(q, bq);
+        let h2 = g.rms_norm(x, n2, 1e-5);
+        let gate = g.matmul_bt(h2, wg);
+        let up = g.matmul_bt(h2, wu);
+        let gate = g.unary(Unary::Silu, gate);
+        let m = g.mul(gate, up);
+        let d = g.matmul_bt(m, wd);
+        let y = g.add(x, d);
+        g.set_outputs(&[q, y]);
+        // The norms go to the CPU, which makes the copies of what they give.
+        compare(g, 2, 2e-2);
+    }
+}
+
+/// A padded product takes no `x` that the NPU makes, for the host's copy.
+#[test]
+fn padded_gemm_of_npu_values() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[50, 64]));
+    let w0 = g.parameter("w0", TensorType::new(&[720, 64], DType::BF16));
+    let w1 = g.parameter("w1", TensorType::new(&[64, 720], DType::BF16));
+    let a = g.matmul_bt(x, w0);
+    let b = g.matmul_bt(a, w1);
+    g.set_outputs(&[b]);
+    let Some(session) = on_npu(g, &SessionDesc::default()) else {
+        return;
+    };
+    let why = "720 columns, not a multiple of 64, of a value made on the NPU";
+    assert_eq!(
+        session.cpu_operations(),
+        [(b, Fallback::Refused(why.into()))]
+    );
+}
+
 /// Native `DType::BF16` GEMMs on the NPU: `bf16` inputs and outputs directly
 /// with zero shadow buffers, including chained products, SwiGLU, and `f32` bias.
 #[test]
