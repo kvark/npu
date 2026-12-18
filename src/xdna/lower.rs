@@ -226,8 +226,9 @@ enum End {
     Plain,
     /// `residual + product`, of the only product.
     Residual { add: NodeId, residual: NodeId },
-    /// `silu(gate) * up`: the multiplication, of the products `[gate, up]`.
-    SwiGlu(NodeId),
+    /// `f(gate) * up`, for `f` SiLU or GELU: the multiplication, of the
+    /// products `[gate, up]`, and the routine that takes it.
+    Glu(NodeId, Routine),
 }
 
 /// Input of `bytes` from `offset` of buffer `arg`, read in whole chunks.
@@ -580,6 +581,11 @@ fn takes_map(graph: &Graph, id: NodeId) -> Result<(), String> {
     })
 }
 
+fn takes_gelu(arch: Arch, graph: &Graph, id: NodeId) -> Result<(), String> {
+    require(arch == Arch::Aie2p, || "GELU on AIE2P alone".into())?;
+    takes_map(graph, id)
+}
+
 /// Groups matrix products by their input and the type of their weights,
 /// with what goes around them, by their first product. Norms that GEMMs of
 /// `arch` cannot take go to `refusals`.
@@ -609,12 +615,18 @@ fn linears(
             groups.entry((x, dtype as u8)).or_default().push(id);
         }
     }
-    let swiglu = |gate: NodeId, up: NodeId| {
-        let silu = only_user(gate).filter(|&s| graph.node(s).op == Op::Unary(Unary::Silu))?;
-        let mul = only_user(silu)?;
+    let glu = |gate: NodeId, up: NodeId| {
+        let f = only_user(gate)?;
+        let routine = match graph.node(f).op {
+            Op::Unary(Unary::Silu) => Routine::SiluMul,
+            Op::Unary(Unary::GeluTanh) if arch == Arch::Aie2p => Routine::GeluMul,
+            _ => return None,
+        };
+        let mul = only_user(f)?;
         let node = graph.node(mul);
-        let operands = node.inputs[..] == [silu, up] || node.inputs[..] == [up, silu];
-        (matches!(node.op, Op::Mul) && operands && only_user(up) == Some(mul)).then_some(mul)
+        let operands = node.inputs[..] == [f, up] || node.inputs[..] == [up, f];
+        let fused = matches!(node.op, Op::Mul) && operands && only_user(up) == Some(mul);
+        fused.then_some(End::Glu(mul, routine))
     };
     // The other input of the only user of `value`, an add.
     let added = |value: NodeId| {
@@ -658,9 +670,9 @@ fn linears(
             let end = match products[..] {
                 [product] => residual(product),
                 [a, b] if !wide => [(a, b), (b, a)].into_iter().find_map(|(gate, up)| {
-                    let mul = swiglu(gate, up)?;
+                    let end = glu(gate, up)?;
                     products = vec![gate, up];
-                    Some(End::SwiGlu(mul))
+                    Some(end)
                 }),
                 _ => None,
             };
@@ -900,7 +912,7 @@ impl Lowerer {
             let shape = GemmShape::new(arch, ty.dtype);
             let blocks_of = |m: NodeId| graph.node(m).ty.shape[0] / core::BLOCK;
             let (blocks, per_unit): (Vec<(NodeId, usize)>, usize) = match linear.end {
-                End::SwiGlu(_) => {
+                End::Glu(..) => {
                     let pairs = (0..blocks_of(matrices[0]))
                         .flat_map(|i| matrices.iter().map(move |&m| (m, i)));
                     (pairs.collect(), 2)
@@ -1193,7 +1205,7 @@ impl Lowerer {
                 End::Residual { add, .. } => {
                     absorbed.insert(add);
                 }
-                End::SwiGlu(mul) => {
+                End::Glu(mul, _) => {
                     absorbed.insert(mul);
                     absorbed.extend(&graph.node(mul).inputs);
                 }
@@ -1373,7 +1385,7 @@ impl Lowerer {
             }
             let made = gemms
                 .iter()
-                .any(|l| matches!(l.end, End::SwiGlu(mul) if mul == x));
+                .any(|l| matches!(l.end, End::Glu(mul, _) if mul == x));
             let host = host(source(graph, x));
             if host || made && by_gemms(x) {
                 let offset = self.pool_size;
@@ -1483,6 +1495,7 @@ impl Lowerer {
             Op::LayerNorm { .. } => takes_layer_norm(self.arch, graph, id),
             Op::Rope { .. } => takes_rope(graph, id),
             Op::Add | Op::Mul | Op::Unary(Unary::Silu) => takes_map(graph, id),
+            Op::Unary(Unary::GeluTanh) => takes_gelu(self.arch, graph, id),
             _ => Ok(()),
         };
         why.err().unwrap_or_else(|| "no NPU kernel".into())
@@ -1566,15 +1579,15 @@ impl Context<'_> {
                 })
                 .collect(),
             End::Residual { add, .. } => vec![(0, rows(0), add)],
-            End::SwiGlu(mul) => vec![(0, rows(0), mul)],
+            End::Glu(mul, _) => vec![(0, rows(0), mul)],
         };
         let (routine, residual) = match linear.end {
             End::Plain => (Routine::Identity, None),
             End::Residual { residual, .. } => (Routine::Add, Some(residual)),
-            End::SwiGlu(_) => (Routine::SiluMul, None),
+            End::Glu(_, routine) => (routine, None),
         };
         let total: usize = results.iter().map(|p| p.1).sum();
-        let blocks = if matches!(linear.end, End::SwiGlu(_)) {
+        let blocks = if matches!(linear.end, End::Glu(..)) {
             2
         } else {
             1
@@ -1705,7 +1718,7 @@ impl Context<'_> {
                 .filter(|_| !shape.slices);
             let out_half = (!out_bf16)
                 .then(|| match linear.end {
-                    End::SwiGlu(mul) => half(mul),
+                    End::Glu(mul, _) => half(mul),
                     _ => None,
                 })
                 .flatten();
@@ -1837,12 +1850,19 @@ impl Context<'_> {
         let offset = |i: usize| self.offset(node.inputs[i]);
         let routines = &self.lowerer.routines;
         match node.op {
-            Op::Add | Op::Mul | Op::Unary(Unary::Silu) if takes_map(graph, id).is_ok() => {
+            Op::Add | Op::Mul | Op::Unary(Unary::Silu) | Op::Unary(Unary::GeluTanh)
+                if match node.op {
+                    Op::Unary(Unary::GeluTanh) => takes_gelu(self.lowerer.arch, graph, id),
+                    _ => takes_map(graph, id),
+                }
+                .is_ok() =>
+            {
                 let count = node.ty.num_elements();
                 let routine = match node.op {
                     Op::Add => Routine::Add,
                     Op::Mul => Routine::Mul,
-                    _ => Routine::Silu,
+                    Op::Unary(Unary::Silu) => Routine::Silu,
+                    _ => Routine::Gelu,
                 };
                 // `f(b)` takes the only input. Pieces of what input buffers
                 // hold, from byte `piece`.
