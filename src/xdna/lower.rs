@@ -352,14 +352,13 @@ fn parts(count: usize, parts: usize) -> impl Iterator<Item = (usize, usize, usiz
 /// Bytes of a half of an output in a memory tile, at most.
 const MAX_SLOT: usize = 192 << 10;
 
-/// Words of an RMS norm's command: `1 / (2 length)` in `bf16`, padding,
-/// then `eps / 2`.
+/// Words of an RMS norm's command: `1 / (2 length)` in two `bf16` parts,
+/// a word each, whose sum is within about 2^-16 of it, then `eps / 2`.
 fn norm_words(length: usize, eps: f32) -> [u32; 3] {
-    [
-        Bf16::from_f32(0.5 / length as f32).0 as u32,
-        0,
-        (eps / 2.0).to_bits(),
-    ]
+    let scale = 0.5 / length as f64;
+    let high = Bf16::from_f32(scale as f32);
+    let low = Bf16::from_f32((scale - high.to_f32() as f64) as f32);
+    [high.0 as u32, low.0 as u32, (eps / 2.0).to_bits()]
 }
 
 /// Why the NPU does not take something, unless `ok`.
