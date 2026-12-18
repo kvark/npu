@@ -462,8 +462,11 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
         ));
     }
     for clock in &capabilities.clocks {
-        let frequency = format!("{} MHz", clock.frequency_mhz);
-        details.push((format!("{} clock", clock.name), frequency));
+        let label = match clock.name.to_ascii_lowercase().ends_with("clock") {
+            true => clock.name.clone(),
+            false => format!("{} clock", clock.name),
+        };
+        details.push((label, format!("{} MHz", clock.frequency_mhz)));
     }
     Ok(Device {
         name: info.device_name.clone(),
@@ -491,10 +494,19 @@ fn lowering(
     lowerer
 }
 
+/// Whether a value's crossing status counts toward host<->NPU sync bytes.
+fn synced_value(graph: &Graph, id: NodeId) -> bool {
+    !matches!(
+        graph.node(id).op,
+        Op::Parameter { .. } | Op::Constant { .. } | Op::State { .. }
+    )
+}
+
 /// About how long a run takes as `lowerer` places its nodes, with the CPU's
 /// seconds by `weight`: segments of the NPU and steps of the CPU in turn,
 /// and the values that go between them.
-fn estimate(graph: &Graph, lowerer: &Lowerer, weight: f64) -> f64 {
+#[cfg_attr(not(test), allow(dead_code))]
+fn estimate(graph: &Graph, lowerer: &Lowerer, weight: f64, cost: &lower::Cost) -> f64 {
     let count = graph.nodes().len();
     let offsets = vec![0; count];
     let (mut on_npu, mut seconds, mut open) = (vec![false; count], 0.0, false);
@@ -502,11 +514,14 @@ fn estimate(graph: &Graph, lowerer: &Lowerer, weight: f64) -> f64 {
         match lowerer.lower(graph, &offsets, id, &|_| 0) {
             Lowered::Npu(operations) => {
                 if !open {
-                    seconds += lower::cost::SEGMENT;
+                    seconds += cost.segment;
                     open = true;
                 }
                 let macs = lowerer.macs(graph, id) / operations.len() as f64;
-                seconds += operations.iter().map(|o| o.seconds(macs)).sum::<f64>();
+                seconds += operations
+                    .iter()
+                    .map(|o| o.seconds(macs, cost))
+                    .sum::<f64>();
                 on_npu[id as usize] = true;
             }
             Lowered::Absorbed => on_npu[id as usize] = true,
@@ -517,23 +532,16 @@ fn estimate(graph: &Graph, lowerer: &Lowerer, weight: f64) -> f64 {
             Lowered::Cpu => {}
         }
     }
-    // Inputs and values made on one side that the other takes, each run.
-    // States and parameters stay where they are.
     let mut crossing = vec![false; count];
     let takers = (0..count as NodeId).filter(|&id| graph.node(id).op.computes());
     for id in takers {
         for &input in &graph.node(id).inputs {
             let value = lower::source(graph, input);
-            let kept = matches!(
-                graph.node(value).op,
-                Op::Parameter { .. } | Op::Constant { .. } | Op::State { .. }
-            );
-            if !kept && on_npu[value as usize] != on_npu[id as usize] {
+            if synced_value(graph, value) && on_npu[value as usize] != on_npu[id as usize] {
                 crossing[value as usize] = true;
             }
         }
     }
-    // Outputs that the host reads, but states that writes update.
     for &output in graph.outputs() {
         let value = lower::source(graph, output);
         let state = matches!(graph.node(value).op, Op::Write);
@@ -543,32 +551,123 @@ fn estimate(graph: &Graph, lowerer: &Lowerer, weight: f64) -> f64 {
         .filter(|&id| crossing[id])
         .map(|id| graph.node(id as NodeId).ty.size())
         .sum();
-    seconds + bytes as f64 / lower::cost::SYNC
+    seconds + bytes as f64 / cost.sync
 }
 
 /// The nodes that run on the CPU though the NPU takes them, by the
-/// estimates of both, or `None` for the CPU to take all. Segments go to the
-/// CPU one at a time, in order, each if the estimate of the run drops.
-fn place(graph: &Graph, arch: Arch, desc: &crate::SessionDesc) -> Option<HashSet<NodeId>> {
+/// estimates of both, plus the initial lowering (reused when `host` is empty),
+/// or `None` for the CPU to take all. Segments go to the CPU one at a time,
+/// in order, each if the estimate of the run drops.
+fn place(
+    graph: &Graph,
+    arch: Arch,
+    cost: &lower::Cost,
+    desc: &crate::SessionDesc,
+) -> Option<(HashSet<NodeId>, Lowerer)> {
     let weight = desc.cpu_weight as f64;
+    let first = lowering(
+        graph,
+        0,
+        &mut lower::WeightPool::default(),
+        &[0; core::ROUTINES],
+        arch,
+        HashSet::new(),
+    );
     if weight.is_infinite() {
-        return Some(HashSet::new());
+        return Some((HashSet::new(), first));
     }
-    // Where values are and what routines take does not change what goes
-    // to the NPU.
-    let lowering = |host| {
-        lowering(
-            graph,
-            0,
-            &mut lower::WeightPool::default(),
-            &[0; core::ROUTINES],
-            arch,
-            host,
-        )
+    let count = graph.nodes().len();
+    let offsets = vec![0; count];
+    struct SegCost {
+        nodes: Vec<NodeId>,
+        npu_seconds: f64,
+        cpu_seconds: f64,
+    }
+    let mut on_npu = vec![false; count];
+    let mut segments: Vec<SegCost> = Vec::new();
+    let mut cur_nodes: Vec<NodeId> = Vec::new();
+    let mut cur_npu = 0.0;
+    let mut cur_cpu = 0.0;
+    let mut open = false;
+    let mut base_seconds = 0.0;
+    for id in 0..count as NodeId {
+        match first.lower(graph, &offsets, id, &|_| 0) {
+            Lowered::Npu(operations) => {
+                if !open {
+                    cur_npu += cost.segment;
+                    open = true;
+                }
+                let macs = first.macs(graph, id) / operations.len() as f64;
+                cur_npu += operations
+                    .iter()
+                    .map(|o| o.seconds(macs, cost))
+                    .sum::<f64>();
+                cur_cpu += weight * crate::cpu::seconds(graph, id);
+                on_npu[id as usize] = true;
+                cur_nodes.push(id);
+            }
+            Lowered::Absorbed => {
+                cur_cpu += weight * crate::cpu::seconds(graph, id);
+                on_npu[id as usize] = true;
+                cur_nodes.push(id);
+            }
+            Lowered::Cpu if graph.node(id).op.computes() => {
+                base_seconds += weight * crate::cpu::seconds(graph, id);
+                if open {
+                    segments.push(SegCost {
+                        nodes: std::mem::take(&mut cur_nodes),
+                        npu_seconds: std::mem::take(&mut cur_npu),
+                        cpu_seconds: std::mem::take(&mut cur_cpu),
+                    });
+                    open = false;
+                } else {
+                    cur_nodes.clear();
+                    cur_cpu = 0.0;
+                }
+            }
+            Lowered::Cpu => {}
+        }
+    }
+    if open {
+        segments.push(SegCost {
+            nodes: cur_nodes,
+            npu_seconds: cur_npu,
+            cpu_seconds: cur_cpu,
+        });
+    }
+
+    // Precompute consumers and output-read flags so each segment move
+    // evaluates its sync-byte delta in O(|segment|) without re-lowering.
+    let mut consumers: Vec<Vec<NodeId>> = vec![Vec::new(); count];
+    for id in (0..count as NodeId).filter(|&id| graph.node(id).op.computes()) {
+        for &input in &graph.node(id).inputs {
+            let value = lower::source(graph, input);
+            if synced_value(graph, value) {
+                consumers[value as usize].push(id);
+            }
+        }
+    }
+    let mut read_output = vec![false; count];
+    for &output in graph.outputs() {
+        let value = lower::source(graph, output);
+        if !matches!(graph.node(value).op, Op::Write) {
+            read_output[value as usize] = true;
+        }
+    }
+    let is_crossing = |v: NodeId, on_npu: &[bool]| -> bool {
+        let side = on_npu[v as usize];
+        (read_output[v as usize] && side)
+            || consumers[v as usize]
+                .iter()
+                .any(|&u| on_npu[u as usize] != side)
     };
-    let first = lowering(HashSet::new());
-    let mut best = estimate(graph, &first, weight);
-    let computing = (0..graph.nodes().len() as NodeId).filter(|&id| graph.node(id).op.computes());
+    let initial_sync: usize = (0..count as NodeId)
+        .filter(|&v| is_crossing(v, &on_npu))
+        .map(|v| graph.node(v).ty.size())
+        .sum();
+    let npu_total: f64 = segments.iter().map(|s| s.npu_seconds).sum();
+    let mut best = base_seconds + npu_total + initial_sync as f64 / cost.sync;
+    let computing = (0..count as NodeId).filter(|&id| graph.node(id).op.computes());
     let cpu = weight
         * computing
             .map(|id| crate::cpu::seconds(graph, id))
@@ -581,38 +680,56 @@ fn place(graph: &Graph, arch: Arch, desc: &crate::SessionDesc) -> Option<HashSet
     if cpu <= best {
         return None;
     }
-    // The nodes of each segment, absorbed ones too.
-    let offsets = vec![0; graph.nodes().len()];
-    let (mut segments, mut nodes, mut npu) = (Vec::new(), Vec::new(), false);
-    for id in 0..graph.nodes().len() as NodeId {
-        match first.lower(graph, &offsets, id, &|_| 0) {
-            Lowered::Npu(_) => {
-                npu = true;
-                nodes.push(id);
-            }
-            Lowered::Absorbed => nodes.push(id),
-            Lowered::Cpu if graph.node(id).op.computes() => {
-                if std::mem::take(&mut npu) {
-                    segments.push(std::mem::take(&mut nodes));
-                }
-                nodes.clear();
-            }
-            Lowered::Cpu => {}
-        }
-    }
-    if npu {
-        segments.push(nodes);
-    }
+
     let mut host = HashSet::new();
-    for segment in segments {
-        let mut more = host.clone();
-        more.extend(segment);
-        let seconds = estimate(graph, &lowering(more.clone()), weight);
-        if seconds < best {
-            (best, host) = (seconds, more);
+    let mut touched = Vec::new();
+    let seg_count = segments.len();
+    let mut moved = 0usize;
+    for seg in segments {
+        touched.clear();
+        for &id in &seg.nodes {
+            touched.push(id);
+            for &input in &graph.node(id).inputs {
+                let value = lower::source(graph, input);
+                if synced_value(graph, value) {
+                    touched.push(value);
+                }
+            }
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        let before: usize = touched
+            .iter()
+            .copied()
+            .filter(|&v| is_crossing(v, &on_npu))
+            .map(|v| graph.node(v).ty.size())
+            .sum();
+        for &id in &seg.nodes {
+            on_npu[id as usize] = false;
+        }
+        let after: usize = touched
+            .iter()
+            .copied()
+            .filter(|&v| is_crossing(v, &on_npu))
+            .map(|v| graph.node(v).ty.size())
+            .sum();
+        let candidate =
+            best - seg.npu_seconds + seg.cpu_seconds + (after as f64 - before as f64) / cost.sync;
+        if candidate < best {
+            best = candidate;
+            host.extend(seg.nodes);
+            moved += 1;
+        } else {
+            for &id in &seg.nodes {
+                on_npu[id as usize] = true;
+            }
         }
     }
-    Some(host)
+    if moved < seg_count {
+        Some((host, first))
+    } else {
+        None
+    }
 }
 
 /// What [`Backend::prepare`] finds that [`Backend::new`] takes: for each
@@ -634,41 +751,47 @@ impl Backend {
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
             return empty();
         };
-        let hosts: Vec<Option<HashSet<NodeId>>> =
-            graphs.iter().map(|g| place(g, arch, desc)).collect();
-        if hosts.iter().all(Option::is_none) {
+        let cost = lower::Cost::for_device(arch, None);
+        let placed: Vec<Option<(HashSet<NodeId>, Lowerer)>> =
+            graphs.iter().map(|g| place(g, arch, &cost, desc)).collect();
+        if placed.iter().all(Option::is_none) {
             return empty();
         }
-        let unstored = graphs
-            .iter()
-            .zip(&hosts)
-            .map(|(graph, host)| {
-                let Some(ref host) = *host else {
-                    return Vec::new();
-                };
-                let lowerer = lowering(
+        let mut unstored = Vec::with_capacity(graphs.len());
+        let mut hosts = Vec::with_capacity(graphs.len());
+        for (graph, entry) in graphs.iter().zip(placed) {
+            let Some((host, first)) = entry else {
+                unstored.push(Vec::new());
+                hosts.push(None);
+                continue;
+            };
+            let lowerer = if host.is_empty() {
+                first
+            } else {
+                lowering(
                     graph,
                     0,
                     &mut lower::WeightPool::default(),
                     &[0; core::ROUTINES],
                     arch,
                     host.clone(),
-                );
-                let offsets = vec![0; graph.nodes().len()];
-                let cpu = |&id: &NodeId| {
-                    let lowered = lowerer.lower(graph, &offsets, id, &|_| 0);
-                    graph.node(id).op.computes() && matches!(lowered, Lowered::Cpu)
-                };
-                let read: HashSet<NodeId> = (0..graph.nodes().len() as NodeId)
-                    .filter(cpu)
-                    .flat_map(|id| graph.node(id).inputs.iter().copied())
-                    .chain(graph.outputs().iter().copied())
-                    .map(|id| graph.storage(id))
-                    .collect();
-                let placed = lowerer.placements.keys().copied();
-                placed.filter(|id| !read.contains(id)).collect()
-            })
-            .collect();
+                )
+            };
+            let offsets = vec![0; graph.nodes().len()];
+            let cpu = |&id: &NodeId| {
+                let lowered = lowerer.lower(graph, &offsets, id, &|_| 0);
+                graph.node(id).op.computes() && matches!(lowered, Lowered::Cpu)
+            };
+            let read: HashSet<NodeId> = (0..graph.nodes().len() as NodeId)
+                .filter(cpu)
+                .flat_map(|id| graph.node(id).inputs.iter().copied())
+                .chain(graph.outputs().iter().copied())
+                .map(|id| graph.storage(id))
+                .collect();
+            let placed_params = lowerer.placements.keys().copied();
+            unstored.push(placed_params.filter(|id| !read.contains(id)).collect());
+            hosts.push(Some(host));
+        }
         (unstored, hosts)
     }
 
@@ -1572,5 +1695,50 @@ mod tests {
         let (plan, loads) = encode(&g, Arch::Aie2, &[0]);
         assert_eq!(plan, "cncnnnnn");
         assert_eq!(loads[0], loads[1]);
+    }
+
+    #[test]
+    fn cost_scaling_and_fast_placement() {
+        let aie2 = lower::Cost::for_device(Arch::Aie2, None);
+        let aie2p = lower::Cost::for_device(Arch::Aie2p, None);
+        assert!((aie2.macs - 3.5e11).abs() < 1.0);
+        assert!(aie2p.macs > 3.0 * aie2.macs);
+        let half = lower::Cost::for_device(Arch::Aie2, Some(514));
+        assert!((half.macs - aie2.macs * 0.5).abs() < 1e6);
+
+        // Multi-segment graph with one tiny NPU segment (better on CPU) and
+        // one large GEMM segment (better on NPU): fast O(N) placement must
+        // match brute-force re-lowering with `estimate`.
+        let mut g = Graph::new();
+        let small_x = g.input("sx", TensorType::f32(&[1, 64]));
+        let small_w = g.parameter("sw", TensorType::new(&[64, 64], DType::BF16));
+        let s = g.matmul_bt(small_x, small_w);
+        let s = g.unary(Unary::Erf, s);
+        let big_x = g.input("bx", TensorType::f32(&[128, 576]));
+        let big_w = g.parameter("bw", TensorType::new(&[1536, 576], DType::BF16));
+        let b = g.matmul_bt(big_x, big_w);
+        g.set_outputs(&[s, b]);
+
+        let desc = crate::SessionDesc::default();
+        let (fast_host, _) = place(&g, Arch::Aie2, &aie2, &desc).unwrap();
+        // Verify fast_host moved the small matmul to CPU and kept the large GEMM on NPU.
+        assert!(fast_host.contains(&2), "small matmul should move to CPU");
+        assert!(!fast_host.contains(&6), "large GEMM should stay on NPU");
+
+        // Compare against brute-force `estimate` on every segment.
+        let lower_with = |h: HashSet<NodeId>| {
+            lowering(
+                &g,
+                0,
+                &mut lower::WeightPool::default(),
+                &[0; core::ROUTINES],
+                Arch::Aie2,
+                h,
+            )
+        };
+        let weight = desc.cpu_weight as f64;
+        let base = estimate(&g, &lower_with(HashSet::new()), weight, &aie2);
+        let moved_small = estimate(&g, &lower_with(fast_host.clone()), weight, &aie2);
+        assert!(moved_small < base);
     }
 }
