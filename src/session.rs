@@ -727,6 +727,8 @@ impl Session {
             true => "no NPU backend for this system".into(),
             false => "none asked for".into(),
         });
+        // Systems without NPU backends take no `log`, nor need it here.
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         log::info!("The CPU runs it all: {fallback}");
         let empty: Vec<Vec<NodeId>> = vec![Vec::new(); count];
         let (all_offsets, size, persistent, shared) = layout_all(&graphs, &empty);
