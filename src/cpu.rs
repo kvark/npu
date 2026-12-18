@@ -78,7 +78,11 @@ impl Tensor<'_> {
 }
 
 /// Raw-element data movement for `F32` (`u32`) and `BF16`/`F16` (`u16`).
-unsafe fn execute_copy<T: Copy + Default>(node: &Node, inputs: &[Tensor], output: Tensor) {
+unsafe fn execute_copy<T: Copy + Default + Send + Sync>(
+    node: &Node,
+    inputs: &[Tensor],
+    output: Tensor,
+) {
     let shape = |i: usize| &inputs[i].ty.shape[..];
     unsafe {
         let out = output.slice_mut::<T>();
@@ -104,15 +108,28 @@ unsafe fn execute_copy<T: Copy + Default>(node: &Node, inputs: &[Tensor], output
                 for axis in (1..from.len()).rev() {
                     strides[axis - 1] = strides[axis] * from[axis];
                 }
-                let to = &node.ty.shape;
-                for (i, out) in out.iter_mut().enumerate() {
-                    let (mut rest, mut source) = (i, 0);
-                    for (&t, &axis) in to.iter().zip(perm).rev() {
-                        source += rest % t * strides[axis];
-                        rest /= t;
+                // Rows of the last axis of the result, each from one start
+                // at one stride of `x`.
+                let (to, last) = (&node.ty.shape, node.ty.shape.len() - 1);
+                let (run, step) = (to[last], strides[perm[last]]);
+                let rows = (COPY_PIECE / run).max(1);
+                parallel(out, rows * run, LANE_WORK * out.len(), |i, piece| {
+                    for (r, row) in piece.chunks_mut(run).enumerate() {
+                        let (mut rest, mut source) = (i * rows + r, 0);
+                        for (&t, &axis) in to[..last].iter().zip(&perm[..last]).rev() {
+                            source += rest % t * strides[axis];
+                            rest /= t;
+                        }
+                        match step {
+                            1 => row.copy_from_slice(&x[source..][..run]),
+                            _ => {
+                                for (j, out) in row.iter_mut().enumerate() {
+                                    *out = x[source + j * step];
+                                }
+                            }
+                        }
                     }
-                    *out = x[source];
-                }
+                });
             }
             Op::Concat { axis } => {
                 // A block of each input in turn, at each index of the axes
@@ -154,28 +171,33 @@ unsafe fn execute_copy<T: Copy + Default>(node: &Node, inputs: &[Tensor], output
                         .checked_sub(padding[axis])
                         .filter(|&i| i < side)
                 };
-                for (r, row) in out.chunks_exact_mut(kh * kw * c).enumerate() {
-                    let (image, i, j) = (r / (oh * ow), r / ow % oh, r % ow);
-                    for (y, line) in row.chunks_exact_mut(kw * c).enumerate() {
-                        let Some(y) = at(i, y, h, 0) else {
-                            line.fill(T::default());
-                            continue;
-                        };
-                        let source = &x[(image * h + y) * w * c..][..w * c];
-                        // Pixels of the line inside the image are one run.
-                        let first = (0..kw).find(|&k| at(j, k, w, 1).is_some());
-                        let last = (0..kw).rev().find(|&k| at(j, k, w, 1).is_some());
-                        let (Some(first), Some(last)) = (first, last) else {
-                            line.fill(T::default());
-                            continue;
-                        };
-                        let start = at(j, first, w, 1).unwrap() * c;
-                        line[..first * c].fill(T::default());
-                        line[first * c..(last + 1) * c]
-                            .copy_from_slice(&source[start..][..(last + 1 - first) * c]);
-                        line[(last + 1) * c..].fill(T::default());
+                let length = kh * kw * c;
+                let rows = (COPY_PIECE / length).max(1);
+                parallel(out, rows * length, LANE_WORK * out.len(), |piece, block| {
+                    for (r, row) in block.chunks_exact_mut(length).enumerate() {
+                        let r = piece * rows + r;
+                        let (image, i, j) = (r / (oh * ow), r / ow % oh, r % ow);
+                        for (y, line) in row.chunks_exact_mut(kw * c).enumerate() {
+                            let Some(y) = at(i, y, h, 0) else {
+                                line.fill(T::default());
+                                continue;
+                            };
+                            let source = &x[(image * h + y) * w * c..][..w * c];
+                            // Pixels of the line inside the image are one run.
+                            let first = (0..kw).find(|&k| at(j, k, w, 1).is_some());
+                            let last = (0..kw).rev().find(|&k| at(j, k, w, 1).is_some());
+                            let (Some(first), Some(last)) = (first, last) else {
+                                line.fill(T::default());
+                                continue;
+                            };
+                            let start = at(j, first, w, 1).unwrap() * c;
+                            line[..first * c].fill(T::default());
+                            line[first * c..(last + 1) * c]
+                                .copy_from_slice(&source[start..][..(last + 1 - first) * c]);
+                            line[(last + 1) * c..].fill(T::default());
+                        }
                     }
-                }
+                });
             }
             Op::Write => {
                 let value = inputs[1].slice::<T>();
@@ -461,8 +483,10 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                 let size = [0, 0, window[0], window[1]];
                 let windows = Windows::new(shape(0), &node.ty.shape, &size, stride, padding);
                 let ([h, w], [oh, ow]) = (windows.input, windows.output);
-                let planes = as_f32(inputs[0], &mut s0).chunks_exact(h * w);
-                for (plane, out) in planes.zip(out.chunks_exact_mut(oh * ow)) {
+                let x = as_f32(inputs[0], &mut s0);
+                let work = LANE_WORK * out.len() * window[0] * window[1];
+                parallel(out, oh * ow, work, |p, out| {
+                    let plane = &x[p * h * w..][..h * w];
                     for (i, o) in out.iter_mut().enumerate() {
                         *o = f32::NEG_INFINITY;
                         for offset in windows.offsets() {
@@ -471,7 +495,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                             }
                         }
                     }
-                }
+                });
             }
             _ => unreachable!(),
         }
@@ -650,6 +674,8 @@ const LANES: usize = 1 << 14;
 /// Work of a value of a lane-wise operation, in multiply-adds: about the
 /// terms of `erf`, as threads speed up even an add, of memory, by 2.5×.
 const LANE_WORK: usize = 16;
+/// Elements of the pieces that threads copy at a time.
+const COPY_PIECE: usize = 1 << 12;
 
 /// Threads for `count` pieces of `work` multiply-adds in all.
 /// A job of the pool: a function of the seat that runs it, whose borrows
@@ -824,6 +850,24 @@ fn width(graph: &Graph, id: NodeId) -> usize {
             };
             let planes = out / node.ty.shape[2..].iter().product::<usize>();
             threads_for(planes, out * c / groups * kh * kw)
+        }
+        Op::Permute { .. } => {
+            let run = *node.ty.shape.last().unwrap();
+            threads_for(
+                out.div_ceil((COPY_PIECE / run).max(1) * run),
+                LANE_WORK * out,
+            )
+        }
+        Op::Im2col { .. } => {
+            let length = node.ty.shape[1];
+            threads_for(
+                out.div_ceil((COPY_PIECE / length).max(1) * length),
+                LANE_WORK * out,
+            )
+        }
+        Op::MaxPool { window, .. } => {
+            let planes = out / node.ty.shape[2..].iter().product::<usize>();
+            threads_for(planes, LANE_WORK * out * window[0] * window[1])
         }
         _ => 1,
     }
@@ -1001,12 +1045,12 @@ fn dot_q4_any(a: &[f32], (scales, zeros, integers): Q4Blocks) -> f32 {
 }
 
 /// Raw output pointer shared across threads writing disjoint ranges.
-struct SyncPtr(*mut f32);
-unsafe impl Sync for SyncPtr {}
+struct SyncPtr<T>(*mut T);
+unsafe impl<T> Sync for SyncPtr<T> {}
 
-impl SyncPtr {
+impl<T> SyncPtr<T> {
     #[inline]
-    fn ptr(&self) -> *mut f32 {
+    fn ptr(&self) -> *mut T {
         self.0
     }
 }
@@ -1155,7 +1199,7 @@ impl Windows {
 /// Runs `f` on each `len`-long piece of `out` (the last may be shorter),
 /// with its index, on threads for `work` multiply-adds in all: each takes
 /// the next piece when free, for pieces of uneven work.
-fn parallel(out: &mut [f32], len: usize, work: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+fn parallel<T: Send>(out: &mut [T], len: usize, work: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let count = out.len().div_ceil(len);
     let threads = threads_for(count, work);
     if threads == 1 {
