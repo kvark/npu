@@ -28,7 +28,7 @@ use std::sync::{Mutex, OnceLock, mpsc};
 
 #[cfg(target_os = "android")]
 use crate::{
-    Device, NotSupportedError,
+    Device, Fallback, NotSupportedError,
     ir::{Graph, NodeId},
     session::Step,
 };
@@ -303,27 +303,23 @@ impl Backend {
     }
 
     /// The backend of `graphs`, whose values take `size` bytes at `offsets`,
-    /// and the steps of each run; `None` without a DSP, or if it would run
-    /// nothing.
+    /// and the steps of each run; or why the CPU runs them.
     pub(crate) fn new(
         graphs: &[Graph],
         _: Prepared,
         offsets: &[Vec<usize>],
         size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
-        found()?;
+    ) -> Result<(Self, Vec<Vec<Step>>), Fallback> {
+        let no_dsp = |why: String| Fallback::NoNpu(why);
+        found().ok_or_else(|| no_dsp("no Hexagon DSP".into()))?;
         let count = workers();
         let (plan, plans) =
-            Plan::new_all(graphs, offsets, size, count, desc.hmx.then(hmx).flatten())?;
-        let module = module()?;
-        let pool = match Shared::new(plan.size) {
-            Ok(pool) => pool,
-            Err(e) => {
-                log::warn!("Hexagon: {e}");
-                return None;
-            }
-        };
+            Plan::new_all(graphs, offsets, size, count, desc.hmx.then(hmx).flatten())
+                .ok_or_else(|| no_dsp("the DSP takes none of the operations".into()))?;
+        let module = module().ok_or_else(|| no_dsp("the DSP's module does not load".into()))?;
+        let pool =
+            Shared::new(plan.size).map_err(|e| no_dsp(format!("no pool for the DSP: {e}")))?;
         unsafe { pool.ptr.write_bytes(0, plan.size) };
         // A run of nothing, by one worker, tells whether the DSP takes the
         // pool, before workers wait for one another on it.
@@ -338,11 +334,10 @@ impl Backend {
             call(module, &probe)
         };
         if let Err(e) = probed {
-            log::warn!(
-                "Hexagon: a pool of {} bytes is not for the DSP: {e:#x}",
-                pool.size
-            );
-            return None;
+            let size = pool.size;
+            return Err(no_dsp(format!(
+                "a pool of {size} bytes is not for the DSP: {e:#x}"
+            )));
         }
         log::debug!("Hexagon: a pool of {} bytes", pool.size);
         let payloads: Vec<Payloads> = plan
@@ -382,7 +377,7 @@ impl Backend {
             workers,
             count,
         };
-        Some((backend, plans))
+        Ok((backend, plans))
     }
 
     pub(crate) fn pool(&self) -> *mut u8 {
@@ -400,9 +395,9 @@ impl Backend {
         Vec::new()
     }
 
-    /// Why the DSP does not take a node.
-    pub(crate) fn refusal(&self, _entry: usize, graph: &Graph, id: NodeId) -> String {
-        plan::refusal(graph, id).into()
+    /// Why the CPU runs a node.
+    pub(crate) fn refusal(&self, _entry: usize, graph: &Graph, id: NodeId) -> Fallback {
+        Fallback::Refused(plan::refusal(graph, id).into())
     }
 
     /// Keeps `f32` copies of `bf16` weights that the DSP reads as such.

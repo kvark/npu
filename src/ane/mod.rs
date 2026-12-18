@@ -31,7 +31,7 @@ use std::{
 };
 
 #[cfg(target_vendor = "apple")]
-use crate::{Bf16, Device, F16, NotSupportedError, session::Line};
+use crate::{Bf16, Device, F16, Fallback, NotSupportedError, session::Line};
 use crate::{
     ir::{DType, Graph, NodeId, Op, Unary},
     session::Step,
@@ -502,10 +502,15 @@ impl Backend {
     pub(crate) fn prepare(
         graphs: &[Graph],
         _desc: &crate::SessionDesc,
-    ) -> (Vec<Vec<NodeId>>, Option<Prepared>) {
+    ) -> (Vec<Vec<NodeId>>, Result<Prepared, Fallback>) {
+        let none = |why: &str| {
+            (
+                vec![Vec::new(); graphs.len()],
+                Err(Fallback::NoNpu(why.into())),
+            )
+        };
         if !sys::available() {
-            log::info!("No Neural Engine");
-            return (vec![Vec::new(); graphs.len()], None);
+            return none("no Neural Engine");
         }
         let mut plans = Vec::with_capacity(graphs.len());
         let mut all_segments = Vec::with_capacity(graphs.len());
@@ -531,12 +536,12 @@ impl Backend {
             all_segments.push(segments);
         }
         if all_segments.iter().all(Vec::is_empty) {
-            return (vec![Vec::new(); graphs.len()], None);
+            return none("the Neural Engine takes none of the operations");
         }
         let held = all_constants.difference(&in_pool).cloned().collect();
         (
             all_unstored,
-            Some(Prepared {
+            Ok(Prepared {
                 plans,
                 segments: all_segments,
                 constants: all_constants,
@@ -546,15 +551,14 @@ impl Backend {
     }
 
     /// Plans `graphs` whose values are at `all_offsets` in a pool of
-    /// `pool_size` bytes, or `None` if there is no Neural Engine or nothing
-    /// for it.
+    /// `pool_size` bytes, or says why the CPU runs them.
     pub(crate) fn new(
         graphs: &[Graph],
-        prepared: Option<Prepared>,
+        prepared: Result<Prepared, Fallback>,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
+    ) -> Result<(Self, Vec<Vec<Step>>), Fallback> {
         let Prepared {
             plans,
             segments,
@@ -602,7 +606,7 @@ impl Backend {
             compiled,
             programs: desc.programs.clone(),
         };
-        Some((backend, plans))
+        Ok((backend, plans))
     }
 
     /// Host memory of all values.
@@ -640,8 +644,8 @@ impl Backend {
         Vec::new()
     }
 
-    /// Why the Neural Engine does not take a node.
-    pub(crate) fn refusal(&self, _entry: usize, graph: &Graph, id: NodeId) -> String {
+    /// Why the CPU runs a node.
+    pub(crate) fn refusal(&self, _entry: usize, graph: &Graph, id: NodeId) -> Fallback {
         let why = match graph.node(id).op {
             Op::Cast
             | Op::MatMul { .. }
@@ -655,7 +659,7 @@ impl Backend {
             Op::Write => "a write no attention on the Neural Engine takes in",
             _ => "no Neural Engine operation",
         };
-        why.into()
+        Fallback::Refused(why.into())
     }
 
     pub(crate) fn set_parameter(&mut self, _entry: usize, graph: &Graph, id: NodeId, data: &[u8]) {

@@ -6,6 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     path::PathBuf,
 };
 
@@ -39,9 +40,35 @@ impl Line {
     pub(crate) const ZERO: Self = Self([0; ALIGNMENT]);
 }
 
+/// Why an operation runs on the CPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// No NPU runs the session: none was asked for or found, it could not
+    /// be opened, or it could not set up for the graphs. Says why.
+    NoNpu(String),
+    /// The NPU takes the operation, but by the estimates of both, the CPU
+    /// runs it, or the whole graph, sooner.
+    Estimated,
+    /// The NPU takes no such operation: why, as of its shapes, types or
+    /// neighbors.
+    Refused(String),
+}
+
+impl fmt::Display for Fallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::NoNpu(ref why) => write!(f, "no NPU: {why}"),
+            Self::Estimated => f.write_str("faster on the CPU, as estimated"),
+            Self::Refused(ref why) => f.write_str(why),
+        }
+    }
+}
+
 enum Pool {
+    /// Memory of the host, for a session that the CPU runs all of, and why.
     Host {
         _memory: Box<[Line]>,
+        fallback: Fallback,
     },
     #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
     Npu(Box<crate::device::Backend>),
@@ -641,45 +668,54 @@ impl Session {
     ) -> (Self, usize) {
         let count = graphs.len();
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
-        if desc.npu {
+        let fallback = if desc.npu {
             let (unstored, prepared) = crate::device::Backend::prepare(&graphs, desc);
             let (all_offsets, size, persistent, shared) = layout_all(&graphs, &unstored);
-            let backend = crate::device::Backend::new(&graphs, prepared, &all_offsets, size, desc);
-            if let Some((backend, plans)) = backend {
-                let base = backend.pool();
-                unsafe { base.write_bytes(0, size) };
-                backend.flush(0, size);
-                let entries = graphs
-                    .into_iter()
-                    .zip(all_offsets)
-                    .zip(plans)
-                    .zip(all_names)
-                    .map(|(((graph, offsets), plan), names)| EntryPlan {
-                        graph,
-                        offsets,
-                        plan,
-                        waits: Vec::new(),
-                        names,
-                        npu_written_states: Vec::new(),
-                        cpu_temp_range: None,
-                        has_npu: false,
-                    })
-                    .collect();
-                return (
-                    Self {
-                        entries,
-                        shared,
-                        pool: Pool::Npu(Box::new(backend)),
-                        base,
-                        exported: false,
-                        dirty_states: HashSet::new(),
-                        dirty_temps: vec![false; count],
-                    },
-                    persistent,
-                );
+            match crate::device::Backend::new(&graphs, prepared, &all_offsets, size, desc) {
+                Ok((backend, plans)) => {
+                    let base = backend.pool();
+                    unsafe { base.write_bytes(0, size) };
+                    backend.flush(0, size);
+                    let entries = graphs
+                        .into_iter()
+                        .zip(all_offsets)
+                        .zip(plans)
+                        .zip(all_names)
+                        .map(|(((graph, offsets), plan), names)| EntryPlan {
+                            graph,
+                            offsets,
+                            plan,
+                            waits: Vec::new(),
+                            names,
+                            npu_written_states: Vec::new(),
+                            cpu_temp_range: None,
+                            has_npu: false,
+                        })
+                        .collect();
+                    return (
+                        Self {
+                            entries,
+                            shared,
+                            pool: Pool::Npu(Box::new(backend)),
+                            base,
+                            exported: false,
+                            dirty_states: HashSet::new(),
+                            dirty_temps: vec![false; count],
+                        },
+                        persistent,
+                    );
+                }
+                Err(fallback) => fallback,
             }
-        }
-        let _ = desc;
+        } else {
+            Fallback::NoNpu("none asked for".into())
+        };
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
+        let fallback = Fallback::NoNpu(match desc.npu {
+            true => "no NPU backend for this system".into(),
+            false => "none asked for".into(),
+        });
+        log::info!("The CPU runs it all: {fallback}");
         let empty: Vec<Vec<NodeId>> = vec![Vec::new(); count];
         let (all_offsets, size, persistent, shared) = layout_all(&graphs, &empty);
         let mut host = vec![Line::ZERO; size / ALIGNMENT].into_boxed_slice();
@@ -709,7 +745,10 @@ impl Session {
             Self {
                 entries,
                 shared,
-                pool: Pool::Host { _memory: host },
+                pool: Pool::Host {
+                    _memory: host,
+                    fallback,
+                },
                 base,
                 exported: false,
                 dirty_states: HashSet::new(),
@@ -748,6 +787,15 @@ impl Session {
         !matches!(self.pool, Pool::Host { .. })
     }
 
+    /// Why the CPU runs all of the session, if it does.
+    pub fn fallback(&self) -> Option<&Fallback> {
+        match self.pool {
+            Pool::Host { ref fallback, .. } => Some(fallback),
+            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+            Pool::Npu(_) => None,
+        }
+    }
+
     /// Cycles the NPU's cores counted, if the descriptor asked: for each
     /// phase of their work and of waiting in it, the cycles of each core.
     pub fn timing(&self) -> Vec<(String, Vec<u64>)> {
@@ -772,15 +820,13 @@ impl Session {
             .count()
     }
 
-    /// Operations of entry 0 that run on the CPU, each with why the NPU does
-    /// not take it.
-    pub fn cpu_operations(&self) -> Vec<(NodeId, String)> {
+    /// Operations of entry 0 that run on the CPU, each with why.
+    pub fn cpu_operations(&self) -> Vec<(NodeId, Fallback)> {
         self.cpu_operations_of(0)
     }
 
-    /// Operations of entry `index` that run on the CPU, each with why the NPU
-    /// does not take it.
-    pub fn cpu_operations_of(&self, index: usize) -> Vec<(NodeId, String)> {
+    /// Operations of entry `index` that run on the CPU, each with why.
+    pub fn cpu_operations_of(&self, index: usize) -> Vec<(NodeId, Fallback)> {
         let entry = &self.entries[index];
         let ids = entry.plan.iter().filter_map(|step| match *step {
             Step::Cpu(id) => Some(id),
@@ -788,7 +834,7 @@ impl Session {
         });
         ids.map(|id| {
             let why = match self.pool {
-                Pool::Host { .. } => "no NPU".to_string(),
+                Pool::Host { ref fallback, .. } => fallback.clone(),
                 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
                 Pool::Npu(ref backend) => backend.refusal(index, &entry.graph, id),
             };
@@ -1144,7 +1190,7 @@ impl Entry<'_> {
         self.session.cpu_nodes_of(self.index)
     }
 
-    pub fn cpu_operations(&self) -> Vec<(NodeId, String)> {
+    pub fn cpu_operations(&self) -> Vec<(NodeId, Fallback)> {
         self.session.cpu_operations_of(self.index)
     }
 
@@ -1179,8 +1225,21 @@ impl Entry<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Session, SessionDesc, layout, layout_all, reduced};
+    use super::{Fallback, Session, SessionDesc, layout, layout_all, reduced};
     use crate::ir::{DType, Graph, TensorType};
+
+    #[test]
+    fn cpu_sessions_say_why() {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[2, 8]));
+        let y = g.add(x, x);
+        g.set_outputs(&[y]);
+        let session = Session::new_cpu(g);
+        let none = Fallback::NoNpu("none asked for".into());
+        assert_eq!(session.fallback(), Some(&none));
+        assert_eq!(session.cpu_operations(), [(y, none.clone())]);
+        assert_eq!(none.to_string(), "no NPU: none asked for");
+    }
 
     #[test]
     fn waits_reduced() {
