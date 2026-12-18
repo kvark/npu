@@ -2,7 +2,7 @@
 //! AMD one through `amdxdna`.
 
 use crate::{
-    Device, NotSupportedError, SessionDesc,
+    Device, Fallback, NotSupportedError, SessionDesc,
     ir::{Graph, NodeId},
     ivpu,
     session::Step,
@@ -17,7 +17,7 @@ pub(crate) enum Backend {
 /// What [`Backend::prepare`] finds that [`Backend::new`] takes, of the NPU
 /// it finds.
 pub(crate) enum Prepared {
-    Ivpu(Option<ivpu::Prepared>),
+    Ivpu(Result<ivpu::Prepared, Fallback>),
     Xdna(xdna::Prepared),
 }
 
@@ -49,7 +49,7 @@ impl Backend {
         offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
+    ) -> Result<(Self, Vec<Vec<Step>>), Fallback> {
         match prepared {
             Prepared::Ivpu(prepared) => {
                 ivpu::Backend::new(graphs, prepared, offsets, pool_size, desc)
@@ -90,7 +90,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> String {
+    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> Fallback {
         match *self {
             Self::Ivpu(ref b) => b.refusal(entry, graph, id),
             Self::Xdna(ref b) => b.refusal(entry, graph, id),

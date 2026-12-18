@@ -5,7 +5,7 @@
 
 mod common;
 
-use npu::{Bf16, DType, Graph, Session, SessionDesc, TensorType, Unary};
+use npu::{Bf16, DType, Fallback, Graph, Session, SessionDesc, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -69,7 +69,7 @@ fn compare_with(g: Graph, desc: &SessionDesc, cpu_nodes: usize, tolerance: f32, 
         "4-bit weights on AIE2",
     ];
     let refused = (operations.iter())
-        .filter(|(_, why)| by_arch.contains(&why.as_str()))
+        .filter(|(_, why)| matches!(why, Fallback::Refused(why) if by_arch.contains(&why.as_str())))
         .count();
     assert_eq!(
         npu.cpu_nodes() - refused,
@@ -178,10 +178,32 @@ fn refusals() {
         return;
     };
     let refusals = [
-        (y, "4096 columns, over 2048".to_string()),
-        (v, "a product by a matrix not transposed".to_string()),
+        (y, Fallback::Refused("4096 columns, over 2048".into())),
+        (
+            v,
+            Fallback::Refused("a product by a matrix not transposed".into()),
+        ),
     ];
     assert_eq!(session.cpu_operations(), refusals);
+}
+
+/// A graph the CPU runs sooner, by the estimates, says so rather than that
+/// there is no NPU.
+#[test]
+fn estimated_fallback() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    if !npu::device().is_ok_and(|device| device.driver.starts_with("amdxdna")) {
+        eprintln!("Skipping: no AMD NPU");
+        return;
+    }
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 64]));
+    let w = g.parameter("w", TensorType::new(&[64, 64], DType::BF16));
+    let y = g.matmul_bt(x, w);
+    g.set_outputs(&[y]);
+    let session = Session::new(g);
+    assert_eq!(session.fallback(), Some(&Fallback::Estimated));
+    assert_eq!(session.cpu_operations(), [(y, Fallback::Estimated)]);
 }
 
 #[test]

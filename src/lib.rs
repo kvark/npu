@@ -42,7 +42,7 @@ pub use ir::{
     dequantize_q4, quantize_q4, quantize_q8,
 };
 pub use palette::{add_moments, dequantize_p4, quantize_p4};
-pub use session::{Entry, Session, SessionDesc};
+pub use session::{Entry, Fallback, Session, SessionDesc};
 
 /// An NPU that sessions run on.
 #[derive(Clone, Debug)]

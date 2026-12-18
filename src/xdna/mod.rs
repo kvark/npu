@@ -39,7 +39,7 @@ use crate::{
         Context, ContextDesc, HwContext, HwContextDesc, Memory, SyncDirection, SyncPoint,
     },
     ir::{Graph, NodeId, Op},
-    session::Step,
+    session::{Fallback, Step},
 };
 
 const COLUMNS: u8 = 4;
@@ -765,8 +765,9 @@ fn place(
 }
 
 /// What [`Backend::prepare`] finds that [`Backend::new`] takes: for each
-/// graph, the nodes that the CPU keeps, or `None` if it takes them all.
-pub(crate) type Prepared = Vec<Option<HashSet<NodeId>>>;
+/// graph, the nodes that the CPU keeps, or `None` if it takes them all; or
+/// why the CPU takes all of every graph.
+pub(crate) type Prepared = Result<Vec<Option<HashSet<NodeId>>>, Fallback>;
 
 impl Backend {
     /// Places the nodes of each graph, and finds the parameters the device
@@ -776,18 +777,18 @@ impl Backend {
         graphs: &[Graph],
         desc: &crate::SessionDesc,
     ) -> (Vec<Vec<NodeId>>, Prepared) {
-        let empty = || (vec![Vec::new(); graphs.len()], Vec::new());
+        let none = |fallback| (vec![Vec::new(); graphs.len()], Err(fallback));
         // The NPU that a context takes, unopened: if it goes unused after
         // all, so does this.
         let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
-            return empty();
+            return none(Fallback::NoNpu("no AMD NPU this code is for".into()));
         };
         let cost = lower::Cost::for_device(arch, None);
         let placed: Vec<Option<(HashSet<NodeId>, Lowerer)>> =
             graphs.iter().map(|g| place(g, arch, &cost, desc)).collect();
         if placed.iter().all(Option::is_none) {
-            return empty();
+            return none(Fallback::Estimated);
         }
         let mut unstored = Vec::with_capacity(graphs.len());
         let mut hosts = Vec::with_capacity(graphs.len());
@@ -824,33 +825,26 @@ impl Backend {
             unstored.push(placed_params.filter(|id| !read.contains(id)).collect());
             hosts.push(Some(host));
         }
-        (unstored, hosts)
+        (unstored, Ok(hosts))
     }
 
     /// Sets up the NPU for `graphs` whose values are at `all_offsets` in a
-    /// shared pool of `pool_size` bytes, or `None` if there is no NPU.
+    /// shared pool of `pool_size` bytes, or says why the CPU runs them.
     pub(crate) fn new(
         graphs: &[Graph],
         hosts: Prepared,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
-        if hosts.is_empty() || hosts.iter().all(Option::is_none) {
-            log::info!("The CPU takes it all, by the estimates");
-            return None;
-        }
-        let context = match Context::init(ContextDesc::default()) {
-            Ok(context) => context,
-            Err(e) => {
-                log::info!("No NPU: {e:?}");
-                return None;
-            }
-        };
+    ) -> Result<(Self, Vec<Vec<Step>>), Fallback> {
+        let hosts = hosts?;
+        let context = Context::init(ContextDesc::default())
+            .map_err(|e| Fallback::NoNpu(format!("the AMD NPU does not open: {e:?}")))?;
         let array = &context.capabilities().array;
         let Some(arch) = arch(&context).filter(|_| supports(array)) else {
-            log::info!("No NPU this code is for: {array:?}");
-            return None;
+            return Err(Fallback::NoNpu(format!(
+                "no NPU this code is for: {array:?}"
+            )));
         };
         let buffer = |name, size: usize, memory| {
             context
@@ -1159,7 +1153,7 @@ impl Backend {
             "NPU runs {total_segments} segments, with {} MB of weights",
             next_weights >> 20
         );
-        Some((backend, plans))
+        Ok((backend, plans))
     }
 
     /// A DMA-BUF of the pool, for other devices to import.
@@ -1188,11 +1182,11 @@ impl Backend {
             .unwrap();
     }
 
-    /// Why the NPU does not take a node.
-    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> String {
+    /// Why the CPU runs a node.
+    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> Fallback {
         match self.entries[entry] {
             Some(ref e) => e.lowerer.refusal(graph, id),
-            None => "faster on the CPU, as estimated".into(),
+            None => Fallback::Estimated,
         }
     }
 

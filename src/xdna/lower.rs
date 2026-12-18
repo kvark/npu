@@ -19,7 +19,7 @@ use super::{
     transport::{MAX_RUNS, WRITTEN_RUNS},
 };
 use crate::{
-    Bf16, DType, TensorType,
+    Bf16, DType, Fallback, TensorType,
     aie2::Arch,
     ir::{Graph, NodeId, Op, Unary},
 };
@@ -1481,13 +1481,13 @@ impl Lowerer {
         }
     }
 
-    /// Why the NPU does not take a node.
-    pub fn refusal(&self, graph: &Graph, id: NodeId) -> String {
+    /// Why the CPU runs a node.
+    pub fn refusal(&self, graph: &Graph, id: NodeId) -> Fallback {
         if self.host.contains(&id) {
-            return "faster on the CPU, as estimated".into();
+            return Fallback::Estimated;
         }
         if let Some(why) = self.refusals.get(&id) {
-            return why.clone();
+            return Fallback::Refused(why.clone());
         }
         let why = match graph.node(id).op {
             Op::MatMul { .. } => takes_product(self.arch, graph, id),
@@ -1498,7 +1498,7 @@ impl Lowerer {
             Op::Unary(Unary::GeluTanh) => takes_gelu(self.arch, graph, id),
             _ => Ok(()),
         };
-        why.err().unwrap_or_else(|| "no NPU kernel".into())
+        Fallback::Refused(why.err().unwrap_or_else(|| "no NPU kernel".into()))
     }
 
     /// Lowers a node, given the position each node of positions holds.
