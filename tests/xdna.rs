@@ -354,6 +354,17 @@ fn silu() {
 }
 
 #[test]
+fn gelu() {
+    for count in [16, 1536] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[1, count]));
+        let y = g.unary(Unary::GeluTanh, x);
+        g.set_outputs(&[y]);
+        compare(g, 0, 1e-2);
+    }
+}
+
+#[test]
 fn rms_norm() {
     for (rows, length) in [(1, 64), (1, 576), (3, 1536)] {
         let mut g = Graph::new();
@@ -377,6 +388,12 @@ fn layer_norm() {
     }
 }
 
+/// GELU in its `tanh` form, as `x sigmoid(2 u)`, which keeps tiny values.
+fn gelu_tanh(x: f64) -> f64 {
+    let u = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x);
+    x / (1.0 + (-2.0 * u).exp())
+}
+
 /// Lane-wise functions over a wide range, value by value.
 #[test]
 fn ranges() {
@@ -387,7 +404,8 @@ fn ranges() {
     let w = g.parameter("w", TensorType::new(&[count], DType::BF16));
     let silu = g.unary(Unary::Silu, x);
     let norm = g.rms_norm(x, w, 1e-5);
-    g.set_outputs(&[silu, norm]);
+    let gelu = g.unary(Unary::GeluTanh, x);
+    g.set_outputs(&[silu, norm, gelu]);
     let Some(mut npu) = on_npu(g.clone(), &SessionDesc::default()) else {
         return;
     };
@@ -402,12 +420,22 @@ fn ranges() {
             session.set("w", &ones);
             session.run();
         }
-        for index in 0..2 {
+        for index in 0..3 {
             let (a, b) = (npu.output::<f32>(index), cpu.output::<f32>(index));
-            for (i, (a, b)) in a.iter().zip(b).enumerate() {
+            for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+                // GELU goes as `exp(-0.07 x^3)` for negative `x`, which the
+                // NPU takes in `bf16`: it may be that of `x` moved as much.
+                let (low, high) = match index {
+                    2 => [1.0 - 1.0 / 128.0, 1.0 + 1.0 / 128.0]
+                        .map(|by| gelu_tanh(x[i] as f64 * by) as f32)
+                        .into_iter()
+                        .fold((b, b), |(low, high), y| (low.min(y), high.max(y))),
+                    _ => (b, b),
+                };
                 // Past `exp(80)`, values that should vanish are tiny.
+                let margin = 2e-2 * b.abs() + 1e-30;
                 assert!(
-                    (a - b).abs() <= 2e-2 * b.abs() + 1e-30,
+                    low - margin <= a && a <= high + margin,
                     "Output {index} at {}: {a} instead of {b}",
                     x[i]
                 );
@@ -592,6 +620,35 @@ fn fused() {
         let down = g.matmul_bt(m, wd);
         let x = g.add(x, down);
         g.set_outputs(&[k, v, x]);
+        compare(g, 0, 2e-2);
+    }
+}
+
+/// `f(gate) * up` after products, then the product down, for `f` SiLU
+/// and GELU, as in Gemma's MLPs. The product down is of `bf16` rows: those
+/// of 8 bits or 4 take `x` in `i8`, which loses much of values as uneven as
+/// these.
+#[test]
+fn glu() {
+    for (tokens, dtype, f) in [
+        (1, DType::BF16, Unary::GeluTanh),
+        (3, DType::BF16, Unary::GeluTanh),
+        (21, DType::BF16, Unary::GeluTanh),
+        (1, DType::Q4, Unary::Silu),
+        (1, DType::Q4, Unary::GeluTanh),
+        (70, DType::Q4, Unary::Silu),
+        (70, DType::Q4, Unary::GeluTanh),
+    ] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[tokens, 768]));
+        let [wg, wu] = ["gate", "up"].map(|n| g.parameter(n, TensorType::new(&[1536, 768], dtype)));
+        let gate = g.matmul_bt(x, wg);
+        let up = g.matmul_bt(x, wu);
+        let gate = g.unary(f, gate);
+        let m = g.mul(gate, up);
+        let wd = g.parameter("down", TensorType::new(&[768, 1536], DType::BF16));
+        let down = g.matmul_bt(m, wd);
+        g.set_outputs(&[down]);
         compare(g, 0, 2e-2);
     }
 }

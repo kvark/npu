@@ -300,6 +300,13 @@ pub(super) fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>
     a.bind(label(Routine::Mul));
     math2p::multiply(&mut a, ENV, D, A, B);
     a.emit(ret());
+    // Gelu of `B` is that of `A` by 1.
+    a.bind(label(Routine::Gelu));
+    a.emit(vmov_dm(A, B));
+    math2p::load_acc(&mut a, ENV, B, math2p::ONE);
+    a.bind(label(Routine::GeluMul));
+    gelu_mul(&mut a);
+    a.emit(ret());
     a.bind(start);
     a.emit(mova(R(6), ROUND_TO_EVEN));
     a.emit(mov_rounding(R(6)));
@@ -453,6 +460,35 @@ fn silu(a: &mut Coder) {
     a.emit(call_label(mul));
     a.emit(vmov_dm(A, D));
     a.emit(vmov_dm(B, U));
+    a.emit(lda(Lr, CONSTANTS, KEPT_LINK));
+}
+
+/// `D = gelu(A) B`, with `gelu(x) = x sigmoid(c1 x + c3 x^3)`, the `tanh`
+/// form, by calls to other routines: [`Lr`] waits in memory meanwhile.
+fn gelu_mul(a: &mut Coder) {
+    // 2 sqrt(2 / pi), and that by 0.044715.
+    const C1: f32 = 1.595_769;
+    const C3: f32 = 0.071_354_82;
+    a.emit(st(Lr, CONSTANTS, KEPT_LINK));
+    // `B = A B`, then `A = c1 x + c3 x^3`.
+    math2p::multiply(a, ENV, B, A, B);
+    let (x, power, c) = (X(2), X(3), X(4));
+    a.emit(vconv_bf16_x(x, value(A)));
+    a.emit(vmul(T, x, x, MODE));
+    a.emit(vconv_bf16_x(power, value(T)));
+    a.emit(vmul(T, power, x, MODE));
+    a.emit(vconv_bf16_x(power, value(T)));
+    math2p::broadcast(a, c, C3);
+    a.emit(vmul(U, power, c, MODE));
+    math2p::broadcast(a, c, C1);
+    a.emit(vmac(A, U, x, c, MODE));
+    // `D = 1 / (1 + exp(-A))`, then by `B`.
+    let (exp, reciprocal) = (a.exp, a.reciprocal);
+    a.emit(call_label(exp));
+    math2p::load_acc(a, ENV, U, math2p::ONE);
+    a.emit(vadd(D, D, U, MODE));
+    a.emit(call_label(reciprocal));
+    math2p::multiply(a, ENV, D, B, D);
     a.emit(lda(Lr, CONSTANTS, KEPT_LINK));
 }
 

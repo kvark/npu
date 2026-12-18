@@ -374,8 +374,12 @@ pub enum Routine {
     Silu,
     /// `silu(A) B`
     SiluMul,
+    /// `gelu(B)`, in its `tanh` form, on AIE2P alone.
+    Gelu,
+    /// `gelu(A) B`, on AIE2P alone.
+    GeluMul,
 }
-pub(super) const ROUTINES: usize = 5;
+pub(super) const ROUTINES: usize = 7;
 
 /// Cycles the core counts when a session asks: in each phase of its work,
 /// and in each waiting for its stream, in that order in [`memory::TIMES`].
@@ -704,6 +708,9 @@ fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROU
     }
     a.bind(label(Routine::SiluMul));
     silu(&mut a);
+    // The lowering takes GELU on AIE2P alone.
+    a.bind(label(Routine::Gelu));
+    a.bind(label(Routine::GeluMul));
     a.bind(label(Routine::Mul));
     math::multiplies(&mut a, ENV, &[(D, A, B), (D2, A2, B2)]);
     a.emit(ret());
