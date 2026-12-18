@@ -3,8 +3,11 @@
 //! It defines what the operations compute, runs whatever a device cannot,
 //! and is what device results are checked against.
 
-use crate::ir::{
-    Bf16, DType, F16, Graph, Node, NodeId, Op, Q4_BLOCK, Q4Blocks, Reduce, TensorType, Unary,
+use crate::{
+    ir::{
+        Bf16, DType, F16, Graph, Node, NodeId, Op, Q4_BLOCK, Q4Blocks, Reduce, TensorType, Unary,
+    },
+    palette,
 };
 
 /// A value as stored in memory, readable as `f32`.
@@ -265,6 +268,13 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                             crate::ir::dequantize_q4(data, d, id..id + 1, row);
                         }
                     }
+                    DType::P4 => {
+                        let d = out.len() / ids.len();
+                        let parts = palette::parts(inputs[0].slice::<u8>(), d);
+                        for (row, &id) in out.chunks_exact_mut(d).zip(ids) {
+                            palette::row(parts, id as usize, row);
+                        }
+                    }
                     DType::U32 => unreachable!(),
                 }
             }
@@ -296,6 +306,15 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                         let pairs = a.chunks_exact(m * k).zip(out.chunks_exact_mut(m * n));
                         for (i, (a, out)) in pairs.take(products).enumerate() {
                             matmul_q4(a, inputs[1].slice::<u8>(), i * n, out, dims);
+                        }
+                    }
+                    DType::P4 => {
+                        assert!(transpose_b, "P4 is for the rows of a transposed matrix");
+                        let n = dims[2];
+                        let parts = palette::parts(inputs[1].slice::<u8>(), k);
+                        let pairs = a.chunks_exact(m * k).zip(out.chunks_exact_mut(m * n));
+                        for (i, (a, out)) in pairs.enumerate() {
+                            matmul_p4(a, parts, i * n, out, dims);
                         }
                     }
                     DType::U32 => unreachable!(),
@@ -362,7 +381,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     DType::F32 => rms_norm(x, inputs[1].slice::<f32>(), eps, out),
                     DType::BF16 => rms_norm(x, inputs[1].slice::<Bf16>(), eps, out),
                     DType::F16 => rms_norm(x, inputs[1].slice::<F16>(), eps, out),
-                    DType::Q8 | DType::Q4 | DType::U32 => unreachable!(),
+                    DType::Q8 | DType::Q4 | DType::P4 | DType::U32 => unreachable!(),
                 }
             }
             Op::LayerNorm { eps } => {
@@ -372,7 +391,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     DType::F32 => layer_norm(x, [w.slice::<f32>(), b.slice()], eps, out),
                     DType::BF16 => layer_norm(x, [w.slice::<Bf16>(), b.slice()], eps, out),
                     DType::F16 => layer_norm(x, [w.slice::<F16>(), b.slice()], eps, out),
-                    DType::Q8 | DType::Q4 | DType::U32 => unreachable!(),
+                    DType::Q8 | DType::Q4 | DType::P4 | DType::U32 => unreachable!(),
                 }
             }
             Op::Rope { theta } => {
@@ -404,7 +423,7 @@ pub(crate) unsafe fn execute(node: &Node, inputs: &[Tensor], output: Tensor) {
                     DType::F32 => conv(x, inputs[1].slice::<f32>(), out, windows, channels),
                     DType::BF16 => conv(x, inputs[1].slice::<Bf16>(), out, windows, channels),
                     DType::F16 => conv(x, inputs[1].slice::<F16>(), out, windows, channels),
-                    DType::Q8 | DType::Q4 | DType::U32 => unreachable!(),
+                    DType::Q8 | DType::Q4 | DType::P4 | DType::U32 => unreachable!(),
                 }
             }
             Op::MaxPool {
@@ -825,7 +844,9 @@ pub(crate) fn seconds(graph: &Graph, id: NodeId) -> f64 {
                 _ => out * *input(0).shape.last().unwrap() as f64,
             };
             let rate = match input(1).dtype {
-                DType::Q4 => (cost::Q4_THREAD_MACS * width(graph, id) as f64).min(cost::Q4_MACS),
+                DType::Q4 | DType::P4 => {
+                    (cost::Q4_THREAD_MACS * width(graph, id) as f64).min(cost::Q4_MACS)
+                }
                 _ => cost::MACS,
             };
             input(1).size() as f64 / cost::BANDWIDTH + macs / rate
@@ -899,6 +920,21 @@ fn matmul_q4(a: &[f32], b: &[u8], first: usize, out: &mut [f32], [m, k, n]: [usi
             );
             for (r, a) in ordered.chunks_exact(k).enumerate() {
                 rows.row_mut(r)[j] = dot_q4(a, row);
+            }
+        }
+    });
+}
+
+/// The product of `[m, k]` rows and rows `first..first + n` of a
+/// [`DType::P4`] matrix of `k` columns, transposed: each of its rows is
+/// unpacked for the rows that take it.
+fn matmul_p4(a: &[f32], b: palette::Parts, first: usize, out: &mut [f32], [m, k, n]: [usize; 3]) {
+    on_columns(out, n, m * n * k, &|n0, rows| {
+        let mut weights = vec![0.0; k];
+        for j in 0..rows.cols {
+            palette::row(b, first + n0 + j, &mut weights);
+            for (r, a) in a.chunks_exact(k).enumerate() {
+                rows.row_mut(r)[j] = dot(a, &weights);
             }
         }
     });

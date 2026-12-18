@@ -13,7 +13,9 @@
 //! weights too: see [`Mirror`].
 //!
 //! Weights in `int8` are two halves of 4 bits, which the DPU multiplies by
-//! one after the other, for a SHAVE core to add the results.
+//! one after the other, for a SHAVE core to add the results. Those of
+//! [`DType::P4`] are 4 bits as they come, for one product. What the 4 bits
+//! stand for is a palette of each task, set with the weights.
 
 use std::collections::HashMap;
 
@@ -57,8 +59,8 @@ pub(crate) struct Matrix {
     /// Output channels, a multiple of 16, and weights of each.
     pub n: u32,
     pub k: u32,
-    /// Whether weights are `int8` as two halves of 4 bits, not `bf16`.
-    halves: bool,
+    /// Planes of 4 bits that the weights come in, see [`planes`].
+    planes: u32,
     /// Output channels of a chunk.
     channels: u32,
     /// Where the weights table is, and the weights, if not in chunks that
@@ -79,12 +81,12 @@ struct Chunk {
 impl Matrix {
     /// The weights of a product, with tables, at `address`, in chunks for
     /// each of `tiles` to take as many.
-    pub(crate) fn new(address: u64, n: u32, k: u32, halves: bool, tiles: u32) -> Self {
+    pub(crate) fn new(address: u64, n: u32, k: u32, planes: u32, tiles: u32) -> Self {
         Self {
             n: padded(n),
             k,
-            halves,
-            channels: padded(n.div_ceil(tiles)).min(Self::channels(k, halves)),
+            planes,
+            channels: padded(n.div_ceil(tiles)).min(Self::channels(k, planes)),
             table: address,
             weights: None,
             state: None,
@@ -92,15 +94,24 @@ impl Matrix {
     }
 
     /// Most output channels of a chunk by `k` weights.
-    fn channels(k: u32, halves: bool) -> u32 {
-        let row = if halves { k } else { 2 * k };
-        let most = CHUNK / (row + dpu::TABLE_ROW) / LANES * LANES;
+    fn channels(k: u32, planes: u32) -> u32 {
+        let most = CHUNK / (Self::row_of(k, planes) + dpu::TABLE_ROW) / LANES * LANES;
         most.clamp(LANES, MOST_CHANNELS)
     }
 
     /// Bytes of the weights of a channel.
     fn row(&self) -> u32 {
-        if self.halves { self.k } else { 2 * self.k }
+        Self::row_of(self.k, self.planes)
+    }
+
+    fn row_of(k: u32, planes: u32) -> u32 {
+        if planes == 0 { 2 * k } else { planes * k / 2 }
+    }
+
+    /// Whose palette the weights of plane `plane` are indices of, for
+    /// [`dpu::Product::palette`].
+    pub(crate) fn palette(&self, plane: u32) -> (u64, u32) {
+        (self.table, plane)
     }
 
     /// Bytes of chunk after chunk, each a table and weights.
@@ -132,7 +143,7 @@ impl Matrix {
         });
     }
 
-    /// Like [`Self::write`], for `int8` weights as halves.
+    /// Like [`Self::write`], for `int8` weights as halves, see [`halves`].
     pub(crate) fn write_halves(
         &self,
         address: u64,
@@ -152,9 +163,9 @@ impl Matrix {
         });
     }
 
-    /// Writes the weights table of each chunk, of `row` bytes a channel, and
-    /// its weights by the first of its channels.
-    fn write_chunks(
+    /// Writes the weights table of each chunk, of `row` bytes a channel of a
+    /// plane, and its weights by the first of its channels.
+    pub(crate) fn write_chunks(
         &self,
         address: u64,
         scales: &[f32],
@@ -240,7 +251,7 @@ impl Mirror {
             false => 1.0 / (self.width as f32).sqrt(),
         };
         let (n, k) = self.shape();
-        let scales = vec![scale; Matrix::channels(k, false).min(n) as usize];
+        let scales = vec![scale; Matrix::channels(k, 0).min(n) as usize];
         table(2 * k, &scales, out);
     }
 
@@ -272,7 +283,7 @@ impl Mirror {
 
     pub(crate) fn table_bytes(&self) -> u64 {
         let (n, k) = self.shape();
-        (Matrix::channels(k, false).min(n) * dpu::TABLE_ROW) as u64
+        (Matrix::channels(k, 0).min(n) * dpu::TABLE_ROW) as u64
     }
 
     pub(crate) fn head_bytes(&self) -> u64 {
@@ -289,8 +300,8 @@ impl Mirror {
         Matrix {
             n,
             k,
-            halves: false,
-            channels: Matrix::channels(k, false),
+            planes: 0,
+            channels: Matrix::channels(k, 0),
             table: self.address,
             weights: Some(first + head as u64 * self.head_bytes()),
             state: Some(state),
@@ -322,10 +333,23 @@ pub(crate) fn copied(graph: &Graph, id: NodeId, index: usize) -> Option<Copied> 
     }
 }
 
-/// Whether the NPU has weights of type `ty` by `k` in halves of 4 bits: those
-/// of a channel take whole units of 16 bytes.
-pub(crate) fn halves(ty: DType, k: usize) -> bool {
-    ty == DType::Q8 && k.is_multiple_of(32)
+/// Planes of 4 bits that the NPU has weights of type `ty` by `k` in, each
+/// with a palette that the DPU turns them to `bf16` by: the two halves of
+/// `int8`, the indices of [`DType::P4`], or none, for weights in `bf16`.
+/// Those of a channel take whole units of 16 bytes.
+pub(crate) fn planes(ty: DType, k: usize) -> u32 {
+    match ty {
+        DType::Q8 if k.is_multiple_of(32) => 2,
+        DType::P4 if k.is_multiple_of(32) => 1,
+        _ => 0,
+    }
+}
+
+/// What the halves of `int8` weights stand for: the high ones, then the low.
+pub(crate) fn halves() -> [[f32; 16]; 2] {
+    let high = std::array::from_fn(|i| 16.0 * i as f32 - 128.0);
+    let low = std::array::from_fn(|i| i as f32);
+    [high, low]
 }
 
 /// Whether the second input of a sum or a product is a parameter that each
@@ -343,7 +367,7 @@ pub(crate) fn kernel(graph: &Graph, id: NodeId) -> Option<Kernel> {
     Some(match node.op {
         Op::MatMul { .. } => {
             let weights = &graph.node(node.inputs[1]).ty;
-            if !halves(weights.dtype, weights.shape[1]) {
+            if planes(weights.dtype, weights.shape[1]) < 2 {
                 return None;
             }
             Kernel::Binary(Binary::Add)
@@ -547,8 +571,9 @@ impl Demand {
                 let mut item = Item::value(graph, node.inputs[0], true);
                 let m = item.width / k;
                 let n = padded(*node.ty.shape.last().unwrap() as u32);
-                let halves = halves(graph.node(node.inputs[1]).ty.dtype, k as usize);
-                let chunk = 4 * m * Matrix::channels(k, halves).min(n);
+                let planes = planes(graph.node(node.inputs[1]).ty.dtype, k as usize);
+                let chunk = 4 * m * Matrix::channels(k, planes).min(n);
+                let halves = planes == 2;
                 if halves {
                     temporary.push(chunk);
                 }
@@ -1437,8 +1462,8 @@ impl Planner<'_> {
     /// has, and gives their places and the barriers posted once they are
     /// there, unless all were.
     fn weights(&mut self, chunks: &[(Matrix, Chunk, u32)]) -> (Vec<u32>, Vec<Barrier>) {
-        // Products by halves take a step each.
-        let steps = if chunks[0].0.halves { 2 } else { 1 };
+        // Products by planes take a step each.
+        let steps = chunks[0].0.planes.max(1) as usize;
         let used = self.schedule.position() + steps;
         let found = chunks.iter().map(|&(_, ref chunk, mask)| {
             (self.ring.iter())
@@ -1556,17 +1581,12 @@ impl Planner<'_> {
             let chunks = chunks.map(|(matrix, index, mask)| (matrix, matrix.chunk(index), mask));
             let chunks: Vec<(Matrix, Chunk, u32)> = chunks.collect();
             let (places, mut loaded) = self.weights(&chunks);
-            // What the weights stand for: of halves, the high ones come first.
-            let high = std::array::from_fn(|i| 16.0 * i as f32 - 128.0);
-            let low = std::array::from_fn(|i| i as f32);
-            let parts = match chunks[0].0.halves {
-                true => vec![Some(high), Some(low)],
-                false => vec![None],
-            };
-            let mut steps: Vec<Vec<Step>> = parts.iter().map(|_| Vec::new()).collect();
+            // A step for each plane of the weights.
+            let planes = chunks[0].0.planes;
+            let mut steps: Vec<Vec<Step>> = (0..planes.max(1)).map(|_| Vec::new()).collect();
             let (mut sums, mut moves) = (Vec::new(), Vec::new());
             for (&(ref matrix, ref chunk, mask), place) in chunks.iter().zip(places) {
-                let band = temporary.get(parts.len() - 1);
+                let band = temporary.get(steps.len() - 1);
                 let tiles = (0..self.tiles).filter(|tile| mask >> tile & 1 == 1);
                 for (tile, m) in tiles.map(|tile| (tile, m[tile as usize])) {
                     if m == 0 {
@@ -1580,14 +1600,14 @@ impl Planner<'_> {
                     };
                     let outputs = [output].into_iter().chain(temporary.first().copied());
                     let mut weights = place + chunk.n * dpu::TABLE_ROW;
-                    for ((steps, &palette), output) in steps.iter_mut().zip(&parts).zip(outputs) {
+                    for ((steps, plane), output) in steps.iter_mut().zip(0..).zip(outputs) {
                         let product = dpu::Product {
                             m,
                             k: matrix.k,
                             n: chunk.n,
                             x,
                             weights,
-                            palette,
+                            palette: (plane < planes).then(|| matrix.palette(plane)),
                             table: place,
                             output,
                             channels,
@@ -1596,7 +1616,7 @@ impl Planner<'_> {
                         steps.push(Step::Dpu(tile, Box::new(dpu::product(&product))));
                         weights += chunk.n * matrix.k / 2;
                     }
-                    if matrix.halves {
+                    if planes == 2 {
                         let [high, low] = [output, temporary[0]].map(|place| shave::CMX + place);
                         let vectors = m * chunk.n / LANES;
                         sums.push((tile, vec![high, low, high, vectors, 1, 0]));
@@ -1756,7 +1776,7 @@ impl Planner<'_> {
         let chunk = [&keys, &values]
             .map(|mirror| {
                 let (n, k) = mirror.shape();
-                Matrix::channels(k, false).min(n) * (2 * k + dpu::TABLE_ROW)
+                Matrix::channels(k, 0).min(n) * (2 * k + dpu::TABLE_ROW)
             })
             .into_iter()
             .max()

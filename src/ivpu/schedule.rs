@@ -745,6 +745,23 @@ impl Schedule {
         moved
     }
 
+    /// Where the palette of each task of a DPU that takes one is in the
+    /// encoded schedule, and whose it is, see [`dpu::Product::palette`].
+    pub(crate) fn palettes(&self) -> Vec<(usize, (u64, u32))> {
+        let layout = self.layout();
+        let tasks = self.units.iter().zip(&layout.tasks);
+        let palettes = tasks.flat_map(|(tasks, &first)| {
+            tasks.iter().enumerate().filter_map(move |(i, task)| {
+                let Work::Dpu(ref task) = task.work else {
+                    return None;
+                };
+                let place = first + dpu::BYTES as usize * i + dpu::PALETTE;
+                task.palette.map(|palette| (place, palette))
+            })
+        });
+        palettes.collect()
+    }
+
     /// The lists of transfers that have any.
     fn lists(&self) -> Vec<Unit> {
         let any = |&unit: &Unit| !self.units[unit].is_empty();

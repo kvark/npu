@@ -61,6 +61,11 @@ fn compare(g: Graph, cpu_nodes: usize, tolerance: f32) {
                 npu.set_bytes(name, &bytes);
                 cpu.set_bytes(name, &bytes);
             }
+            DType::P4 => {
+                let bytes = npu::quantize_p4(&values, *node.ty.shape.last().unwrap(), None);
+                npu.set_bytes(name, &bytes);
+                cpu.set_bytes(name, &bytes);
+            }
             _ => {
                 let values: Vec<Bf16> = values.into_iter().map(Bf16::from_f32).collect();
                 npu.set(name, &values);
@@ -134,8 +139,13 @@ fn products() {
     ];
     for [m, k, n] in shapes {
         for x_dtype in [DType::F32, DType::BF16] {
-            for (dtype, transposed) in [(DType::BF16, true), (DType::F32, false), (DType::Q8, true)]
-            {
+            let weights = [
+                (DType::BF16, true),
+                (DType::F32, false),
+                (DType::Q8, true),
+                (DType::P4, true),
+            ];
+            for (dtype, transposed) in weights {
                 let mut g = Graph::new();
                 let x = g.input("x", TensorType::new(&[m, k], x_dtype));
                 let shape = if transposed { [n, k] } else { [k, n] };
@@ -279,7 +289,8 @@ fn random() {
                 }
                 _ => {
                     let n = 16 * (1 + pick(90));
-                    let w = TensorType::new(&[n, width], [DType::BF16, DType::Q8][pick(2)]);
+                    let w =
+                        TensorType::new(&[n, width], [DType::BF16, DType::Q8, DType::P4][pick(3)]);
                     let w = g.parameter(&format!("w{i}"), w);
                     let y = g.matmul_bt(x, w);
                     let y = g.affine(y, 1.0 / (width as f32).sqrt(), 0.0);

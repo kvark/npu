@@ -30,17 +30,15 @@ average over 300 tokens:
 | `bf16` | 0.18 s, then 89, 86 | 0.57 s, then 89, 82 |
 | `int8` | 0.19 s, then 143, 133 | 0.58 s, then 152, 135 |
 
-On a Core Ultra 5 226V (Lunar Lake), the NPU runs the matrix products, an
-inference per run of them, and the CPU the rest. The text is the same as the
-CPU's, in every mode. A prompt of 550 tokens, then tokens/s on average over
-300 tokens (from run to run, these vary by up to 10):
+On a Core Ultra 5 226V (Lunar Lake), all of the model but the embedding
+lookup is one inference of the NPU, over a prompt and for each token. The
+text is the CPU's until two tokens nearly tie. A prompt of 575 tokens, then
+tokens/s on average over 300 tokens:
 
 | | NPU | CPU |
 |---|---|---|
-| `bf16` | 0.36 s, then 42 | 1.08 s, then 64 |
-| `int8` | 0.35 s, then 41 | 1.07 s, then 83 |
-
-So the NPU takes prompts, and the CPU generates faster.
+| `bf16` | 0.17 s, then 220 | 1.12 s, then 63 |
+| `int8` | 0.21 s, then 320 | 1.12 s, then 83 |
 
 On an Apple M3, all of the model but the embedding lookup runs on the Neural
 Engine, one program run per token, and generates the same text as the CPU over
@@ -118,7 +116,9 @@ integers, at half the bytes: their high and low 4 bits are multiplied by one
 after the other, each through a palette of the 16 values it stands for, and
 the sums added, with their scales in the weights tables. The results are
 those of `int8` weights as `bf16`, but products of several rows take twice as
-long. Attention is two such products, by copies of the
+long. Weights of `DType::P4` stay 4 bits each, a quarter of the bytes of
+`bf16`, in one product: they are indices of a palette, which the tasks of the
+DPUs get as the weights are set. Attention is two such products, by copies of the
 KV cache that each write to it updates, the values transposed.
 
 The rest runs on the SHAVE cores in `f32`: sums, products, functions, RMS
@@ -130,7 +130,7 @@ of a kernel by when their results are ready, as the cores do not wait for them.
 
 Positions must be inputs of the graph, for the host to read before a run: it
 writes the angles of rope, and moves the targets of writes to the cache.
-Columns of activations must be a multiple of 16. Gathers, 4-bit weights, layer
+Columns of activations must be a multiple of 16. Gathers, `Q4` weights, layer
 norms and attention that is windowed or not causal stay on the CPU, as do
 operations with no product or attention next to them.
 

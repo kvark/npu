@@ -24,11 +24,19 @@ pub enum DType {
     /// integers row by row, two to a byte, the low nibble first. See
     /// [`quantize_q4`].
     Q4,
+    /// 4-bit indices into a palette of [`P4_PALETTE`] `bf16` values that the
+    /// tensor shares, times an `f32` scale per row: the palette, the scales,
+    /// then the indices row by row, two to a byte, the low nibble first. See
+    /// [`quantize_p4`](crate::quantize_p4).
+    P4,
     U32,
 }
 
 /// Columns of a block of [`DType::Q4`].
 pub const Q4_BLOCK: usize = 32;
+
+/// Values of the palette of [`DType::P4`].
+pub const P4_PALETTE: usize = 16;
 
 impl DType {
     /// Bytes of an element, scales aside.
@@ -36,7 +44,7 @@ impl DType {
         match self {
             Self::F32 | Self::U32 => 4,
             Self::BF16 | Self::F16 => 2,
-            Self::Q8 | Self::Q4 => 1,
+            Self::Q8 | Self::Q4 | Self::P4 => 1,
         }
     }
 
@@ -306,6 +314,10 @@ impl TensorType {
         let scales = match self.dtype {
             DType::Q8 => self.num_elements() / self.shape.last().unwrap_or(&1) * 4,
             DType::Q4 => return self.num_elements() / Q4_BLOCK * 3 + self.num_elements() / 2,
+            DType::P4 => {
+                let rows = self.num_elements() / self.shape.last().unwrap_or(&1);
+                return 2 * P4_PALETTE + 4 * rows + self.num_elements() / 2;
+            }
             _ => 0,
         };
         self.num_elements() * self.dtype.size() + scales
@@ -523,6 +535,9 @@ impl Graph {
                     "Q4 last dimension must be a multiple of {Q4_BLOCK}, got {shape:?}"
                 ));
             }
+            if node.ty.dtype == DType::P4 && shape.last().is_none_or(|&d| !d.is_multiple_of(2)) {
+                return err(format!("P4 last dimension must be even, got {shape:?}"));
+            }
             for &input in &node.inputs {
                 if input as usize >= index {
                     return err(format!("input %{input} is out of topological order"));
@@ -682,7 +697,7 @@ impl Graph {
                     let rank = a.shape.len();
                     // Those quantized are by rows, of weights.
                     let taken = match b.dtype {
-                        DType::Q8 | DType::Q4 => transpose_b,
+                        DType::Q8 | DType::Q4 | DType::P4 => transpose_b,
                         _ => b.dtype.is_float(),
                     };
                     if !a.dtype.is_float()
