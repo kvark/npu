@@ -97,30 +97,55 @@ pub(super) struct Operation {
 impl Operation {
     /// About how long the NPU takes for it, of `macs` multiply-adds: the
     /// firmware's work, and the longest stream of a core, or its products.
-    pub fn seconds(&self, macs: f64) -> f64 {
+    pub fn seconds(&self, macs: f64, cost: &Cost) -> f64 {
         let mut bytes = [0; CORES];
         for task in &self.tasks {
             bytes[task.core] += task.inputs.iter().map(Input::streamed).sum::<usize>();
         }
-        let stream = *bytes.iter().max().unwrap_or(&0) as f64 / cost::CHANNEL;
-        cost::OPERATION + stream.max(macs / cost::MACS)
+        let stream = *bytes.iter().max().unwrap_or(&0) as f64 / cost.channel;
+        cost.operation + stream.max(macs / cost.macs)
     }
 }
 
-/// The NPU's costs, measured on a Ryzen 7 7840HS, for placing nodes on it or
-/// on the CPU.
-pub(super) mod cost {
+/// The NPU's cost model for placing nodes on it or on the CPU, calibrated to a
+/// Ryzen 7 7840HS (`Aie2`, 1028 MHz H Clock) and scaled by architecture and
+/// clock frequency.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cost {
     /// A segment's submission, and the wait for it.
-    pub const SEGMENT: f64 = 150e-6;
+    pub segment: f64,
     /// The firmware's work on an operation of all cores.
-    pub const OPERATION: f64 = 15e-6;
+    pub operation: f64,
     /// Bytes a second that the channel of a core streams from the host.
-    pub const CHANNEL: f64 = 4.1e9;
+    pub channel: f64,
     /// Multiply-adds a second of products and attention of many rows.
-    pub const MACS: f64 = 3.5e11;
+    pub macs: f64,
     /// Bytes a second that the host makes visible to the NPU, or the NPU's
     /// to the host.
-    pub const SYNC: f64 = 2e10;
+    pub sync: f64,
+}
+
+impl Cost {
+    const BASE_CLOCK_MHZ: f64 = 1028.0;
+
+    /// Cost model for `arch` running at `clock_mhz` (or its architecture
+    /// default when the device is not opened).
+    pub fn for_device(arch: Arch, clock_mhz: Option<u32>) -> Self {
+        let (default_clock, macs_scale) = match arch {
+            Arch::Aie2 => (1028, 1.0),
+            // AIE2P cores execute 2x bf16 MACs per cycle (8x8x4 vs 8x4x4).
+            Arch::Aie2p => (1800, 2.0),
+        };
+        let clock = clock_mhz.filter(|&c| c > 0).unwrap_or(default_clock) as f64;
+        let clock_scale = (clock / Self::BASE_CLOCK_MHZ).clamp(0.5, 2.5);
+        Self {
+            segment: 150e-6,
+            operation: 15e-6,
+            channel: 4.1e9 * clock_scale.min(2.0),
+            macs: 3.5e11 * macs_scale * clock_scale,
+            sync: 2e10,
+        }
+    }
 }
 
 /// Where a block of 16 rows of a matrix goes in the weights, transposed: its
