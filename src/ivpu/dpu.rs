@@ -22,6 +22,8 @@ pub(crate) const VARIANT: u32 = 352;
 pub(crate) struct Dpu {
     invariant: [u32; 72],
     variant: [u32; 48],
+    /// See [`Product::palette`].
+    pub palette: Option<(u64, u32)>,
 }
 
 /// A product of `bf16` values in CMX, into `f32` values. Places are offsets in
@@ -32,8 +34,10 @@ pub(crate) struct Product {
     pub n: u32,
     pub x: u32,
     pub weights: u32,
-    /// What the 4 bits of each weight stand for, if they are not in `bf16`.
-    pub palette: Option<[f32; 16]>,
+    /// Whose palette the 4 bits of each weight are indices of, if they are
+    /// not in `bf16`: of which matrix, and of which of its planes. Its
+    /// values come with the weights, see [`palette`].
+    pub palette: Option<(u64, u32)>,
     pub table: u32,
     /// The whole output, and which of its channels are the first of these.
     pub output: u32,
@@ -62,12 +66,8 @@ pub(crate) fn product(p: &Product) -> Dpu {
     inv[8] = 1 << 31;
     // kernel_pad_cfg: a kernel of 1 by 1, dense, with the context reset.
     inv[9] = 1 << 5 | 1 << 9 | 1 << 15 | 1 << 16 | 1 << 21 | 1 << 30;
-    if let Some(ref palette) = p.palette {
+    if p.palette.is_some() {
         inv[9] |= PALETTE_OF_4_BITS << 13;
-        for (word, pair) in inv[56..64].iter_mut().zip(palette.as_chunks::<2>().0) {
-            let [low, high] = pair.map(|value| Bf16::from_f32(value).0 as u32);
-            *word = low | high << 16;
-        }
     }
     inv[10] = size0;
     inv[11] = p.k;
@@ -106,7 +106,20 @@ pub(crate) fn product(p: &Product) -> Dpu {
     Dpu {
         invariant: inv,
         variant: var,
+        palette: p.palette,
     }
+}
+
+/// Where the palette is in a descriptor.
+pub(crate) const PALETTE: usize = 4 * 56;
+
+/// A palette as a descriptor has it: its values in `bf16`.
+pub(crate) fn palette(values: &[f32; 16]) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    for (pair, &value) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(values) {
+        *pair = Bf16::from_f32(value).0.to_le_bytes();
+    }
+    bytes
 }
 
 /// Writes the invariant and the variant of a task of a DPU that goes to

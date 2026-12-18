@@ -7,7 +7,8 @@
 //! and attention, of `bf16` operands into `f32` results: activations are
 //! rounded as they read them, and weights as they are set. Those in `int8`
 //! stay integers, as halves of 4 bits that the DPUs multiply by in turn,
-//! with their scales in the weights tables. The [SHAVE cores](shave) take the
+//! with their scales in the weights tables, and those of
+//! [`DType::P4`] stay indices of a palette that the DPUs have. The [SHAVE cores](shave) take the
 //! rest, in `f32`, by [kernels] made for the graph.
 
 mod dma;
@@ -31,6 +32,7 @@ use std::{
 use crate::{
     Bf16, DType, Device, F16, NotSupportedError, PlatformError,
     ir::{Graph, NodeId, Op},
+    palette,
     session::Step,
 };
 
@@ -339,6 +341,8 @@ struct Segment {
     parameters_bo: Bo,
     /// Transfers to places that follow positions.
     moved: Vec<schedule::Moved>,
+    /// Where palettes are in the inference, and whose they are.
+    palettes: Vec<(usize, (u64, u32))>,
     /// Positions, by index, with the most each may be.
     most: Vec<(usize, u32)>,
 }
@@ -495,9 +499,9 @@ impl Backend {
                                     false => (ty.shape[1], ty.shape[0]),
                                 };
                                 let at = |address: u64| {
-                                    let halves = plan::halves(ty.dtype, k);
+                                    let planes = plan::planes(ty.dtype, k);
                                     plan::Matrix::new(
-                                        address, n as u32, k as u32, halves, npu.tiles,
+                                        address, n as u32, k as u32, planes, npu.tiles,
                                     )
                                 };
                                 (entry, at(take(at(0).size())))
@@ -640,6 +644,7 @@ impl Backend {
             };
             let inference = buffer(schedule.size())?;
             let moved = schedule.encode(inference.address, inference.bytes());
+            let palettes = schedule.palettes();
             let command = buffer(4096)?;
             let id = npu
                 .param(sys::PARAM_UNIQUE_INFERENCE_ID, 0)
@@ -652,6 +657,7 @@ impl Backend {
                 parameters,
                 parameters_bo,
                 moved,
+                palettes,
                 most,
             });
         }
@@ -758,17 +764,41 @@ impl Backend {
                 continue;
             }
             let n = ty.shape[usize::from(!transposed)];
-            let mut scales = vec![1f32; n];
-            if plan::halves(ty.dtype, matrix.k as usize) {
-                let (scales, values) = data.split_at(4 * n);
-                let scales = scales.as_chunks::<4>().0.iter();
-                let mut scales: Vec<f32> = scales.map(|&s| f32::from_le_bytes(s)).collect();
+            let k = matrix.k as usize;
+            let (address, weights) = (self.weights.address, self.weights.bytes());
+            // Scales of all the channels of the NPU, from those of rows.
+            let padded = |scales: &[[u8; 4]]| {
+                let mut scales: Vec<f32> = scales.iter().map(|&s| f32::from_le_bytes(s)).collect();
                 scales.resize(matrix.n as usize, 0.0);
-                let k = matrix.k as usize;
-                let value = |o: usize, kk: usize| if o < n { values[o * k + kk] as i8 } else { 0 };
-                matrix.write_halves(self.weights.address, &scales, self.weights.bytes(), value);
-                continue;
+                scales
+            };
+            match (ty.dtype, plan::planes(ty.dtype, k)) {
+                (DType::Q8, 2) => {
+                    let (scales, values) = data.split_at(4 * n);
+                    let value = |o: usize, kk: usize| match o < n {
+                        true => values[o * k + kk] as i8,
+                        false => 0,
+                    };
+                    matrix.write_halves(address, &padded(scales.as_chunks().0), weights, value);
+                    self.set_palettes(&matrix, &plan::halves());
+                    continue;
+                }
+                // The indices are as the DPU takes them.
+                (DType::P4, 1) => {
+                    let (palette, scales, indices) = palette::parts(data, k);
+                    let row = k as u32 / 2;
+                    matrix.write_chunks(address, &padded(scales), weights, row, |first, chunk| {
+                        let rest = &indices[(first * k / 2).min(indices.len())..];
+                        let count = chunk.len().min(rest.len());
+                        chunk[..count].copy_from_slice(&rest[..count]);
+                        chunk[count..].fill(0);
+                    });
+                    self.set_palettes(&matrix, &[palette]);
+                    continue;
+                }
+                _ => {}
             }
+            let mut scales = vec![1f32; n];
             let value: Box<dyn Fn(usize) -> Bf16> = match ty.dtype {
                 DType::F32 => Box::new(|i| Bf16::from_f32(float(i))),
                 DType::BF16 => Box::new(|i| Bf16(pair(i))),
@@ -778,20 +808,35 @@ impl Backend {
                     let values = &data[4 * n..];
                     Box::new(move |i| Bf16::from_f32(values[i] as i8 as f32))
                 }
+                DType::P4 => {
+                    let (palette, row_scales, indices) = palette::parts(data, k);
+                    scales = padded(row_scales);
+                    let palette = palette.map(Bf16::from_f32);
+                    Box::new(move |i| palette[(indices[i / 2] >> (4 * (i % 2)) & 15) as usize])
+                }
                 DType::Q4 | DType::U32 => unreachable!("Weights in {:?}", ty.dtype),
             };
             // Rows past the last channel are zeros, scaled by 0.
             scales.resize(matrix.n as usize, 0.0);
-            let k = matrix.k as usize;
-            matrix.write(
-                self.weights.address,
-                &scales,
-                self.weights.bytes(),
-                |o, kk| {
-                    let index = if transposed { o * k + kk } else { kk * n + o };
-                    if o < n { value(index) } else { Bf16(0) }
-                },
-            );
+            matrix.write(address, &scales, weights, |o, kk| {
+                let index = if transposed { o * k + kk } else { kk * n + o };
+                if o < n { value(index) } else { Bf16(0) }
+            });
+        }
+    }
+
+    /// Gives the tasks of the DPUs that take the planes of `matrix` what
+    /// their 4 bits stand for.
+    fn set_palettes(&self, matrix: &plan::Matrix, palettes: &[[f32; 16]]) {
+        for segment in &self.segments {
+            for &(place, palette) in &segment.palettes {
+                for (plane, values) in (0..).zip(palettes) {
+                    if palette == matrix.palette(plane) {
+                        let bytes = dpu::palette(values);
+                        segment.inference.bytes()[place..][..bytes.len()].copy_from_slice(&bytes);
+                    }
+                }
+            }
         }
     }
 

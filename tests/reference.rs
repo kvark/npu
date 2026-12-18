@@ -519,6 +519,16 @@ fn weights_of_every_type() {
     q4.extend([7, 1]);
     let nibble = |i: usize| [w[i] * 2.0 + 7.0, w[i] / 2.0 + 1.0][i / columns] as u8;
     q4.extend((0..columns).map(|i| nibble(2 * i) | nibble(2 * i + 1) << 4));
+    // A palette, scales of the rows, and indices, the low first.
+    let palette = [0.0, 6.0, -4.0, 1.0, 2.0];
+    let entries = (0..npu::P4_PALETTE).map(|i| palette.get(i).copied().unwrap_or(9.0));
+    let mut p4: Vec<u8> = (entries.flat_map(|v| Bf16::from_f32(v).0.to_le_bytes())).collect();
+    p4.extend([0.5f32, 2.0].map(f32::to_le_bytes).concat());
+    let index = |i: usize| {
+        let value = w[i] / [0.5, 2.0][i / columns];
+        palette.iter().position(|&p| p == value).unwrap() as u8
+    };
+    p4.extend((0..columns).map(|i| index(2 * i) | index(2 * i + 1) << 4));
     let bytes = |dtype| -> Vec<u8> {
         let values = w.iter();
         match dtype {
@@ -527,13 +537,22 @@ fn weights_of_every_type() {
             DType::F16 => (values.flat_map(|&v| F16::from_f32(v).0.to_le_bytes())).collect(),
             DType::Q8 => q8.clone(),
             DType::Q4 => q4.clone(),
+            DType::P4 => p4.clone(),
             DType::U32 => unreachable!(),
         }
     };
     // 1 to 32, then ones but for -1 in the second column.
     let mut x: Vec<f32> = (1..=columns).map(|i| i as f32).collect();
     x.extend((0..columns).map(|i| if i == 1 { -1.0 } else { 1.0 }));
-    for dtype in [DType::F32, DType::BF16, DType::F16, DType::Q8, DType::Q4] {
+    let dtypes = [
+        DType::F32,
+        DType::BF16,
+        DType::F16,
+        DType::Q8,
+        DType::Q4,
+        DType::P4,
+    ];
+    for dtype in dtypes {
         let mut g = Graph::new();
         let matrix = g.parameter("w", TensorType::new(&[2, columns], dtype));
         let input = g.input("x", TensorType::f32(&[2, columns]));

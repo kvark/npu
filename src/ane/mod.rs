@@ -732,6 +732,14 @@ impl Backend {
                 crate::ir::dequantize_q4(data, columns, rows, &mut values);
                 values[range.start - first..range.end - first].to_vec()
             }
+            DType::P4 => {
+                let columns = *ty.shape.last().unwrap();
+                let rows = (range.start / columns)..range.end.div_ceil(columns);
+                let mut values = vec![0.0; rows.len() * columns];
+                let first = rows.start * columns;
+                crate::dequantize_p4(data, columns, rows, &mut values);
+                values[range.start - first..range.end - first].to_vec()
+            }
             DType::U32 => unreachable!(),
         }
     }

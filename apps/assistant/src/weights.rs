@@ -253,7 +253,7 @@ impl Weights {
                         })?;
                         session.set_bytes(&name, &bytes);
                     }
-                    DType::Q4 => return Err(format!("{name}: 4-bit weights")),
+                    DType::Q4 | DType::P4 => return Err(format!("{name}: 4-bit weights")),
                     DType::U32 => return Err(format!("{name}: integer weights")),
                 }
                 continue;
@@ -288,7 +288,7 @@ impl Weights {
                     let columns = *ty.shape.last().unwrap();
                     session.set_bytes(&name, &npu::quantize_q8(&values, columns));
                 }
-                DType::Q4 => return Err(format!("{name}: 4-bit weights")),
+                DType::Q4 | DType::P4 => return Err(format!("{name}: 4-bit weights")),
                 DType::U32 => return Err(format!("{name}: integer weights")),
             }
         }
@@ -337,7 +337,7 @@ impl Weights {
                     scales_of.insert(scales);
                 }
                 Some(DType::Q8) => return Err(format!("{name}: int8 of {shape:?}")),
-                Some(DType::Q4) => return Err(format!("{name}: 4-bit weights")),
+                Some(DType::Q4 | DType::P4) => return Err(format!("{name}: 4-bit weights")),
                 Some(DType::BF16) => entries.push((
                     name.clone(),
                     "BF16".into(),
@@ -396,7 +396,7 @@ impl Weights {
                 }
             };
             match ty {
-                Some(DType::Q4) => return Err(format!("{name}: 4-bit weights")),
+                Some(DType::Q4 | DType::P4) => return Err(format!("{name}: 4-bit weights")),
                 Some(DType::Q8) => {
                     let mut scales = Vec::new();
                     self.read_rows(&name, |values| {
