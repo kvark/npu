@@ -991,6 +991,20 @@ impl Context {
         })
     }
 
+    /// Whether the driver has marked a submission as ended, from its command
+    /// header in memory, without a system call: [`Self::wait_for`] then says
+    /// how it ended.
+    pub fn ended(&self, sync_point: &SyncPoint) -> bool {
+        let header = unsafe { sync_point.command.read_volatile() };
+        !matches!(
+            sys::ert_header_state(header),
+            sys::ERT_CMD_STATE_NEW
+                | sys::ERT_CMD_STATE_QUEUED
+                | sys::ERT_CMD_STATE_RUNNING
+                | sys::ERT_CMD_STATE_SUBMITTED
+        )
+    }
+
     /// Waits for a submission to finish. Returns `Ok(false)` on timeout, and
     /// an error if the command finished in any state but "completed".
     pub fn wait_for(&self, sync_point: &SyncPoint, timeout_ms: u32) -> Result<bool, DeviceError> {

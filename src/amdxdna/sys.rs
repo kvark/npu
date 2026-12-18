@@ -89,7 +89,10 @@ pub const ERT_START_CU: u32 = 0;
 pub const ERT_START_NPU: u32 = 20;
 
 pub const ERT_CMD_STATE_NEW: u32 = 1;
+pub const ERT_CMD_STATE_QUEUED: u32 = 2;
+pub const ERT_CMD_STATE_RUNNING: u32 = 3;
 pub const ERT_CMD_STATE_COMPLETED: u32 = 4;
+pub const ERT_CMD_STATE_SUBMITTED: u32 = 7;
 
 pub fn ert_state_name(state: u32) -> &'static str {
     match state {

@@ -1330,18 +1330,27 @@ impl Backend {
     }
 
     fn wait(&self, sync_point: &SyncPoint) {
-        // Spin briefly for overlapped segments that are nearly done, then take
-        // short naps to stay out of deep sleep without burning a core.
-        const SPIN: std::time::Duration = std::time::Duration::from_micros(250);
+        // Poll the command's state in memory, which the driver writes as it
+        // ends, without system calls: a core that sleeps through the NPU's
+        // work wakes late, and at a low clock for the host's work after,
+        // which slows decoding by a sixth. Past a while, nap, not to burn a
+        // core on long segments.
+        const SPIN: std::time::Duration = std::time::Duration::from_millis(2);
         const NAP: std::time::Duration = std::time::Duration::from_micros(50);
         let start = std::time::Instant::now();
-        while !self.context.wait_for(sync_point, 0).unwrap() {
+        while !self.done(sync_point) {
             let elapsed = start.elapsed();
             assert!(elapsed < TIMEOUT, "NPU timed out");
-            if elapsed >= SPIN {
-                std::thread::sleep(NAP);
+            match elapsed < SPIN {
+                true => std::hint::spin_loop(),
+                false => std::thread::sleep(NAP),
             }
         }
+    }
+
+    /// Whether a submission is done, with a system call only once it ended.
+    fn done(&self, sync_point: &SyncPoint) -> bool {
+        self.context.ended(sync_point) && self.context.wait_for(sync_point, 0).unwrap()
     }
 
     /// The words of the dynamic nodes of a segment, at the positions `pos`
@@ -1470,8 +1479,7 @@ impl Backend {
 
     /// Whether no segment is running, or the one running is done.
     pub(crate) fn segment_done(&self) -> bool {
-        (self.running.as_ref())
-            .is_none_or(|(_, _, sync_point, _)| self.context.wait_for(sync_point, 0).unwrap())
+        (self.running.as_ref()).is_none_or(|(_, _, sync_point, _)| self.done(sync_point))
     }
 
     /// Waits for the segment running, and makes what it wrote visible.
