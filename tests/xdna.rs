@@ -61,12 +61,13 @@ fn compare_with(g: Graph, desc: &SessionDesc, cpu_nodes: usize, tolerance: f32, 
         return;
     };
     // GEMMs on AIE2P take no norm or bias, yet, and AIE2 takes no 4-bit
-    // weights: theirs go to the CPU on top.
+    // weights or GELU: theirs go to the CPU on top.
     let operations = npu.cpu_operations();
     let by_arch = [
         "GEMMs on AIE2P take no norm",
         "GEMMs on AIE2P take no bias",
         "4-bit weights on AIE2",
+        "GELU on AIE2P alone",
     ];
     let refused = (operations.iter())
         .filter(|(_, why)| matches!(why, Fallback::Refused(why) if by_arch.contains(&why.as_str())))
@@ -421,6 +422,17 @@ fn layer_norm() {
     }
 }
 
+/// Whether the NPU is AIE2P, which takes GELU and 4-bit weights: AIE2
+/// leaves them to the CPU.
+fn aie2p() -> bool {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 16]));
+    let y = g.unary(Unary::GeluTanh, x);
+    g.set_outputs(&[y]);
+    on_npu(g, &SessionDesc::default()).is_some_and(|npu| npu.cpu_nodes() == 0)
+}
+
 /// GELU in its `tanh` form, as `x sigmoid(2 u)`, which keeps tiny values.
 fn gelu_tanh(x: f64) -> f64 {
     let u = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x);
@@ -663,6 +675,7 @@ fn fused() {
 /// these.
 #[test]
 fn glu() {
+    let aie2p = aie2p();
     for (tokens, dtype, f) in [
         (1, DType::BF16, Unary::GeluTanh),
         (3, DType::BF16, Unary::GeluTanh),
@@ -672,6 +685,11 @@ fn glu() {
         (70, DType::Q4, Unary::Silu),
         (70, DType::Q4, Unary::GeluTanh),
     ] {
+        // AIE2 runs neither on the NPU, nor so what they would fuse with.
+        if (f == Unary::GeluTanh || dtype == DType::Q4) && !aie2p {
+            eprintln!("Skipping {f:?} of {dtype:?} products: AIE2 has no GELU or 4-bit weights");
+            continue;
+        }
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[tokens, 768]));
         let [wg, wu] = ["gate", "up"].map(|n| g.parameter(n, TensorType::new(&[1536, 768], dtype)));
