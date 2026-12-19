@@ -289,7 +289,8 @@ fn segments_out_of_order() {
 }
 
 /// Sessions that run in turn, of other code and other products: each takes
-/// the array back from the one before, and from one made in between.
+/// the array back from the one before, and from one made in between. Then
+/// on threads of their own, at once: each waits for the other's segment.
 #[test]
 fn sessions_in_turn() {
     let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,6 +328,16 @@ fn sessions_in_turn() {
     let other = run(&mut b);
     assert_eq!(run(&mut a), first);
     assert_eq!(run(&mut b), other);
+    std::thread::scope(|scope| {
+        for (mut session, expected) in [(a, first), (b, other)] {
+            scope.spawn(move || {
+                for _ in 0..50 {
+                    assert_eq!(session.try_run(), Ok(()));
+                    assert_eq!(session.output::<f32>(0), expected);
+                }
+            });
+        }
+    });
 }
 
 #[test]
