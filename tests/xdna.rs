@@ -621,6 +621,76 @@ fn relus() {
     }
 }
 
+/// Convolutions as products of windows of images, which the NPU reads from
+/// copies of the images in `bf16` with zeros around them: of images that
+/// the host writes, of 3 x 3 and 1 x 1 windows, strided or not, with zeros
+/// or not, of lines longer than a group of tokens, of rows of windows
+/// longer than the steps of a part, of columns not a multiple of 64, and of
+/// an image that a GEMM writes for them alone. The CPU makes those of an
+/// image that the NPU makes otherwise.
+#[test]
+fn windows() {
+    let mut g = Graph::new();
+    let rows = 64;
+    let weights = |g: &mut Graph, name: &str, columns: usize| {
+        g.parameter(name, TensorType::new(&[rows, columns], DType::BF16))
+    };
+    let conv = |g: &mut Graph, x, name: &str, kernel: [usize; 2], stride, padding| {
+        let c = g.node(x).ty.shape[3];
+        let w = weights(g, name, kernel[0] * kernel[1] * c);
+        let windows = g.im2col_2d(x, kernel, stride, padding);
+        g.matmul_bt(windows, w)
+    };
+    let x = g.input("x", TensorType::f32(&[2, 9, 10, 64]));
+    let same = conv(&mut g, x, "same", [3, 3], [1, 1], [1, 1]);
+    let b = g.parameter("b", TensorType::f32(&[rows]));
+    let same = g.add_bias(same, b);
+    let same = g.unary(Unary::Relu, same);
+    let strided = conv(&mut g, x, "strided", [3, 3], [2, 2], [1, 1]);
+    // Of the same image, without zeros around it.
+    let unpadded = conv(&mut g, x, "unpadded", [1, 1], [2, 2], [0, 0]);
+    // An image of windows and of a plain product: copies of each.
+    let x2 = g.input("x2", TensorType::f32(&[2, 9, 10, 64]));
+    let down = conv(&mut g, x2, "down", [1, 1], [2, 2], [0, 0]);
+    let flat = g.reshape(x2, &[180, 64]);
+    let w1 = weights(&mut g, "w1", 64);
+    let plain = g.matmul_bt(flat, w1);
+    // Lines of 80, past a group, and 288 columns, past a multiple of 64.
+    let long = g.input("long", TensorType::f32(&[1, 3, 80, 32]));
+    let long = conv(&mut g, long, "wlong", [3, 3], [1, 1], [1, 1]);
+    let long = g.unary(Unary::Relu, long);
+    // Rows of windows of 96 steps, in two parts each.
+    let deep = g.input("deep", TensorType::f32(&[1, 4, 5, 1024]));
+    let deep = conv(&mut g, deep, "wdeep", [3, 3], [1, 1], [1, 1]);
+    // A line, as of a convolution along it.
+    let line = g.input("line", TensorType::f32(&[100, 64]));
+    let wl = weights(&mut g, "wl", 3 * 64);
+    let line = g.im2col(line, 3, 2);
+    let line = g.matmul_bt(line, wl);
+    // An image that a GEMM writes, of a bias and a ReLU, for windows that
+    // add a residual.
+    let x3 = g.input("x3", TensorType::f32(&[180, 64]));
+    let r = g.input("r", TensorType::f32(&[180, rows]));
+    let w3 = weights(&mut g, "w3", 64);
+    let b3 = g.parameter("b3", TensorType::f32(&[rows]));
+    let made = g.matmul_bt(x3, w3);
+    let made = g.add_bias(made, b3);
+    let made = g.unary(Unary::Relu, made);
+    let made = g.reshape(made, &[2, 9, 10, rows]);
+    let after = conv(&mut g, made, "after", [3, 3], [1, 1], [1, 1]);
+    let after = g.add(r, after);
+    let after = g.unary(Unary::Relu, after);
+    // An image that the NPU makes, not by a GEMM: the CPU makes windows.
+    let small = g.input("small", TensorType::f32(&[1, 4, 4, 32]));
+    let small = g.unary(Unary::Relu, small);
+    let small = conv(&mut g, small, "wsmall", [3, 3], [1, 1], [1, 1]);
+    let outputs = [
+        same, strided, unpadded, down, plain, long, deep, line, after, small,
+    ];
+    g.set_outputs(&outputs);
+    compare(g, 1, 2e-2);
+}
+
 /// Products of one input that go to host memory in four runs: their results
 /// are apart in the pool, and one of them splits between the halves of the
 /// output.

@@ -36,15 +36,21 @@ pub(super) struct Input {
     /// For inputs that stream in turn again and again, last: bytes from one
     /// run to the next, and runs.
     pub repeat: Option<(usize, usize)>,
+    /// For rows in lines: rows of a line, and bytes from one line to the
+    /// next. Rows go on past the last, line after line, until the bytes.
+    pub lines: Option<(usize, usize)>,
 }
 
 impl Input {
     /// The bytes of the buffer that it takes.
     pub fn span(&self) -> Range {
         let (step, runs) = self.repeat.unwrap_or((0, 1));
-        let bytes = match self.rows {
-            Some((row, stride, rows)) => (rows - 1) * stride + row,
-            None => self.bytes,
+        let bytes = match (self.rows, self.lines) {
+            (Some((row, stride, _)), Some(lines)) => {
+                lined(self.bytes / row - 1, stride, lines) + row
+            }
+            (Some((row, stride, rows)), None) => (rows - 1) * stride + row,
+            (None, _) => self.bytes,
         };
         (self.offset, (runs - 1) * step + bytes)
     }
@@ -77,13 +83,24 @@ pub(super) struct Task {
     pub outputs: Vec<(usize, usize, usize)>,
     /// Rows of the output.
     pub rows: usize,
+    /// For rows of the output in lines, see [`Input::lines`].
+    pub lines: Option<(usize, usize)>,
 }
 
 impl Task {
     /// The bytes of the pool that a part of the output takes.
     pub fn span(&self, (offset, words, stride): (usize, usize, usize)) -> Range {
-        (offset, (self.rows - 1) * stride + words * 4)
+        let last = match self.lines {
+            Some(lines) => lined(self.rows - 1, stride, lines),
+            None => (self.rows - 1) * stride,
+        };
+        (offset, last + words * 4)
     }
+}
+
+/// Bytes from the first row to row `row`, of rows `stride` apart in lines.
+pub(super) fn lined(row: usize, stride: usize, (rows, line): (usize, usize)) -> usize {
+    row / rows * line + row % rows * stride
 }
 
 /// Tasks on distinct cores in order, done together.
@@ -209,6 +226,130 @@ struct Linear {
     passes: Vec<Vec<Share>>,
     /// Ropes of the first products, which their cores take: by product.
     ropes: Vec<(NodeId, NodeId)>,
+    /// For a GEMM of windows of an image, see [`Windows`].
+    windows: Option<Windows>,
+    /// For a GEMM that writes its result as an image in `bf16` alone, which
+    /// windows of it take: the image.
+    image: Option<Image>,
+    /// For GEMMs whose groups of tokens are whole lines of their output, of
+    /// windows or of an image: images, their lines, and tokens of a line.
+    lines: Option<[usize; 3]>,
+    /// Of GEMMs, the first token and count of each group.
+    groups: Vec<Range>,
+}
+
+/// Windows of an image that a GEMM takes as `x`, as [`Op::Im2col`] makes
+/// them: from a copy of the image in `bf16` with zeros around it, a row of
+/// the window at a time, as parts of the columns.
+#[derive(Clone, Copy, Debug)]
+struct Windows {
+    im2col: NodeId,
+    image: Image,
+    kernel: [usize; 2],
+    stride: [usize; 2],
+}
+
+/// A value `[N, H, W, C]`, channels last, as a copy in `bf16` with
+/// `padding` pixels of zeros around each image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Image {
+    value: NodeId,
+    shape: [usize; 4],
+    padding: [usize; 2],
+}
+
+impl Image {
+    /// Bytes of a pixel of the copy.
+    fn pixel(&self) -> usize {
+        self.shape[3] * 2
+    }
+
+    /// Bytes of a line of the copy.
+    fn line(&self) -> usize {
+        (self.shape[2] + 2 * self.padding[1]) * self.pixel()
+    }
+
+    /// Bytes of an image of the copy.
+    fn plane(&self) -> usize {
+        (self.shape[1] + 2 * self.padding[0]) * self.line()
+    }
+
+    /// Bytes from the start of the copy to pixel `[y, x]` of image `n`, past
+    /// the zeros above and left of it.
+    fn at(&self, n: usize, [y, x]: [usize; 2]) -> usize {
+        n * self.plane() + y * self.line() + x * self.pixel()
+    }
+}
+
+/// Groups of tokens of `[images, lines, tokens]` of `most` tokens at most:
+/// even groups of whole lines of each image, or even pieces of each line
+/// past `most`. The first token and count of each.
+fn line_groups([images, lines, width]: [usize; 3], most: usize) -> Vec<Range> {
+    if width > most {
+        let pieces = width.div_ceil(most);
+        let line = move |l: usize| parts(width, pieces).map(move |(_, f, c)| (l * width + f, c));
+        return (0..images * lines).flat_map(line).collect();
+    }
+    let groups = lines.div_ceil(most / width);
+    let image = move |n: usize| {
+        let parts = parts(lines, groups);
+        parts.map(move |(_, first, count)| ((n * lines + first) * width, count * width))
+    };
+    (0..images).flat_map(image).collect()
+}
+
+/// Tokens that a core of a GEMM of `count` tokens takes, padded, and
+/// whether its partner takes as many.
+fn group_tokens(count: usize) -> (usize, usize) {
+    match paired(count) {
+        true => (half(count), 2),
+        false => (count.next_multiple_of(core::GEMM_GROUP), 1),
+    }
+}
+
+/// The input of a GEMM's steps of windows from `first_step`, `steps` of
+/// them of `step` columns, for its tokens from `first`, `count` of them
+/// and `streamed` in all: rows of the window from the copy of the image at
+/// `at`. Tokens are lines of `[images, lines, tokens]`, or pieces of one.
+#[allow(clippy::too_many_arguments)]
+fn windows_input(
+    windows: &Windows,
+    image: &Image,
+    [_, lines, width]: [usize; 3],
+    at: usize,
+    step: usize,
+    (first, count, streamed): (usize, usize, usize),
+    (first_step, steps): Range,
+) -> Input {
+    let row = windows.kernel[1] * image.shape[3] / step;
+    let (y, x) = (first_step / row, first_step % row);
+    let (n, i, j) = (
+        first / (lines * width),
+        first / width % lines,
+        first % width,
+    );
+    let [py, px] = [0, 1].map(|a| image.padding[a] - windows.image.padding[a]);
+    let pixel = [i * windows.stride[0] + y + py, j * windows.stride[1] + px];
+    let x_row = step * 2;
+    Input {
+        rows: Some((x_row, windows.stride[1] * image.pixel(), count)),
+        repeat: Some((x_row, steps)),
+        lines: Some((width, windows.stride[0] * image.line())),
+        ..input(
+            ARG_POOL,
+            at + image.at(n, pixel) + x * x_row,
+            streamed * x_row,
+        )
+    }
+}
+
+/// Most tokens of a group of a GEMM of `shape`: of a core and its partner,
+/// or of a core alone if they take too few.
+fn most_tokens(shape: GemmShape) -> usize {
+    match shape.paired_tokens() < core::GEMM_GROUP {
+        true => shape.tokens(),
+        false => 2 * shape.paired_tokens().min(shape.tokens()),
+    }
 }
 
 /// A core's units of a linear's operation, and their weights.
@@ -242,6 +383,7 @@ fn input(arg: u8, offset: usize, bytes: usize) -> Input {
         bytes: core::chunks(bytes) * core::CHUNK_BYTES,
         rows: None,
         repeat: None,
+        lines: None,
     }
 }
 
@@ -257,6 +399,7 @@ pub(super) fn load((offset, bytes): Range) -> Operation {
             local: memory::Y,
             apart: None,
             partner: None,
+            lines: None,
             outputs: vec![(offset + start, words, 0)],
             rows: 1,
         }
@@ -300,6 +443,7 @@ pub(super) fn times(offset: usize) -> Operation {
         local: memory::TIMES,
         apart: None,
         partner: None,
+        lines: None,
         outputs: vec![(offset + core * words * 4, words, 0)],
         rows: 1,
     };
@@ -331,6 +475,20 @@ fn gemm(tokens: usize, dtype: DType) -> bool {
 fn column_parts(steps: usize) -> Vec<Range> {
     let parts = parts(steps, steps.div_ceil(MAX_RUNS));
     parts.map(|(_, first, count)| (first, count)).collect()
+}
+
+/// Steps of the columns of each part of a linear's GEMM: of windows, by
+/// rows of the window.
+fn steps_of(graph: &Graph, arch: Arch, linear: &Linear) -> Vec<Range> {
+    let ty = &graph.node(graph.node(linear.products[0]).inputs[1]).ty;
+    let step = GemmShape::new(arch, ty.dtype).step;
+    let Some(windows) = linear.windows else {
+        return column_parts(padded(ty.shape[1]) / step);
+    };
+    let row = windows.kernel[1] * windows.image.shape[3] / step;
+    let rows = (0..windows.kernel[0]).map(|y| (y, column_parts(row)));
+    let parts = rows.flat_map(|(y, parts)| parts.into_iter().map(move |(f, c)| (y * row + f, c)));
+    parts.collect()
 }
 
 /// Tokens of each of a core and its partner in a GEMM of `tokens`.
@@ -661,6 +819,42 @@ fn linears(
         let same = graph.node(residual).ty == *ty;
         (same && fits && residual < product).then_some(End::Residual { add, residual })
     };
+    // Windows of an image of `f32`, for a GEMM alone, by steps of its
+    // channels.
+    let windows = |x: NodeId, products: &[NodeId], dtype: DType| {
+        let Op::Im2col {
+            kernel,
+            stride,
+            padding,
+        } = graph.node(x).op
+        else {
+            return None;
+        };
+        let input = graph.node(x).inputs[0];
+        let &[n, h, w, c] = &graph.node(input).ty.shape[..] else {
+            unreachable!()
+        };
+        let shape = GemmShape::new(arch, dtype);
+        let fits = !shape.slices
+            && c.is_multiple_of(shape.step)
+            && gemm(graph.node(x).ty.shape[0], dtype)
+            && graph.node(input).ty.dtype == DType::F32
+            && products.len() == 1
+            && only_user(x) == Some(products[0])
+            && !refused.contains(&x)
+            && !host.contains(&x);
+        let image = Image {
+            value: source(graph, input),
+            shape: [n, h, w, c],
+            padding,
+        };
+        fits.then_some(Windows {
+            im2col: x,
+            image,
+            kernel,
+            stride,
+        })
+    };
     let bias = |product: NodeId| {
         let (add, vector) = added(product)?;
         let columns = *graph.node(product).ty.shape.last()?;
@@ -682,10 +876,12 @@ fn linears(
                 && !outputs.contains(&x)
                 && users[x as usize].iter().all(|u| products.contains(u)))
             .then_some(x);
-            // Those of parts of the columns take one product, and add to it.
+            // Those of parts of the columns take one product, and add to it,
+            // as windows do.
             let step = GemmShape::new(arch, w.ty.dtype).step;
             let gemm = gemm(tokens, w.ty.dtype);
-            let wide = gemm && padded(w.ty.shape[1]) / step > MAX_RUNS;
+            let windows = windows(x, &products, w.ty.dtype);
+            let wide = gemm && (padded(w.ty.shape[1]) / step > MAX_RUNS || windows.is_some());
             let end = match products[..] {
                 [product] => residual(product),
                 [a, b] if !wide => [(a, b), (b, a)].into_iter().find_map(|(gate, up)| {
@@ -746,6 +942,14 @@ fn linears(
                 let relu = result
                     .and_then(only_user)
                     .filter(|&r| graph.node(r).op == Op::Unary(Unary::Relu));
+                // Groups go by lines of the output.
+                let out = |w: &Windows| {
+                    let [n, h, width, _] = w.image.shape;
+                    let side = |i: usize| {
+                        ([h, width][i] + 2 * w.image.padding[i] - w.kernel[i]) / w.stride[i] + 1
+                    };
+                    [n, side(0), side(1)]
+                };
                 let linear = Linear {
                     products,
                     norm,
@@ -756,11 +960,91 @@ fn linears(
                     passes: Vec::new(),
                     split: 1,
                     ropes: Vec::new(),
+                    windows,
+                    image: None,
+                    lines: windows.as_ref().map(out),
+                    groups: Vec::new(),
                 };
                 (first, linear)
             })
         })
         .collect()
+}
+
+impl Linear {
+    /// Its only result, if one: of the products, their bias, a residual, or
+    /// the ReLU after them.
+    fn result(&self) -> Option<NodeId> {
+        match (&self.end, self.relu, self.bias) {
+            (End::Glu(..), _, _) => None,
+            (_, Some(relu), _) => Some(relu),
+            (End::Plain, None, Some((add, _))) => Some(add),
+            (End::Plain, None, None) => (self.products.len() == 1).then(|| self.products[0]),
+            (&End::Residual { add, .. }, None, _) => Some(add),
+        }
+    }
+}
+
+/// Images that windows take, by value, with the most zeros around them of
+/// any; and the GEMMs that write them in `bf16` alone, for windows alone,
+/// which then go by lines of the image. Those take one part of the columns.
+fn producers(
+    graph: &Graph,
+    users: &[Vec<NodeId>],
+    arch: Arch,
+    linears: &mut BTreeMap<NodeId, Linear>,
+) -> HashMap<NodeId, Image> {
+    let mut images = HashMap::<NodeId, Image>::new();
+    for windows in linears.values().filter_map(|l| l.windows) {
+        let image = images.entry(windows.image.value).or_insert(windows.image);
+        for (most, padding) in image.padding.iter_mut().zip(windows.image.padding) {
+            *most = (*most).max(padding);
+        }
+    }
+    let windowed: HashSet<NodeId> = (linears.values())
+        .filter_map(|l| l.windows.map(|w| w.im2col))
+        .collect();
+    let outputs = graph.outputs();
+    // Whether windows take all of a value, past reshapes.
+    let for_windows = |value: NodeId| {
+        let mut values = vec![value];
+        while let Some(id) = values.pop() {
+            if outputs.contains(&id) {
+                return false;
+            }
+            for &user in &users[id as usize] {
+                match graph.node(user).op {
+                    Op::Reshape => values.push(user),
+                    _ if windowed.contains(&user) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    };
+    for linear in linears.values_mut() {
+        let Some(image) = linear.result().and_then(|r| images.get(&r)) else {
+            continue;
+        };
+        let [n, h, w, c] = image.shape;
+        let ty = &graph.node(graph.node(linear.products[0]).inputs[1]).ty;
+        let x = graph.node(linear.products[0]).inputs[0];
+        let tokens = graph.node(x).ty.num_elements() / ty.shape[1];
+        let lines = [n, h, w];
+        let fits = gemm(tokens, ty.dtype)
+            && !GemmShape::new(arch, ty.dtype).slices
+            && tokens == n * h * w
+            && ty.shape[0] == c
+            && graph.node(image.value).ty.dtype == DType::F32
+            && steps_of(graph, arch, linear).len() == 1
+            && linear.lines.is_none_or(|l| l == lines)
+            && for_windows(image.value);
+        if fits {
+            linear.image = Some(*image);
+            linear.lines = Some(lines);
+        }
+    }
+    images
 }
 
 /// Ropes that the cores of a linear of one token take on their rows: of
@@ -843,6 +1127,9 @@ pub(super) struct Lowerer {
     /// For sessions that round the inputs of GEMMs to `bf16`: copies of
     /// them so, by value, see [`Lowerer::place_halves`].
     halves: HashMap<NodeId, Half>,
+    /// Images that windows take, with the most zeros of any, by value, and
+    /// their copies in `bf16` once placed.
+    images: HashMap<NodeId, (Image, Option<Half>)>,
     /// Nodes that run on the CPU though the NPU would take them, see
     /// [`place`](super::place).
     host: HashSet<NodeId>,
@@ -866,6 +1153,29 @@ pub struct Rounded {
     pub rows: usize,
     pub columns: usize,
     pub stride: usize,
+    /// For the pixels of images, with zeros around them: pixels of a line,
+    /// values from one line to the next, lines of an image, and values from
+    /// one image to the next.
+    pub lines: Option<[usize; 4]>,
+}
+
+impl Rounded {
+    /// Values from `to` to row `row`.
+    pub fn at(&self, row: usize) -> usize {
+        match self.lines {
+            Some([pixels, line, lines, image]) => {
+                row / (pixels * lines) * image
+                    + row / pixels % lines * line
+                    + row % pixels * self.stride
+            }
+            None => row * self.stride,
+        }
+    }
+
+    /// Values from `to` past the last row.
+    pub fn span(&self) -> usize {
+        self.at(self.rows - 1) + self.stride
+    }
 }
 
 /// A node's value, past reshapes.
@@ -924,6 +1234,7 @@ impl Lowerer {
         let refused_ids = refused.keys().copied().collect();
         let mut refusals = refused;
         let mut linears = linears(graph, &users, arch, &host, &mut refusals);
+        let images = producers(graph, &users, arch, &mut linears);
         let mut lowerer = Self {
             routines: routines.to_vec(),
             arch,
@@ -942,6 +1253,10 @@ impl Lowerer {
             weights_size: weights.size,
             pool_size,
             halves: HashMap::new(),
+            images: images
+                .into_iter()
+                .map(|(id, image)| (id, (image, None)))
+                .collect(),
             host,
             refused: refused_ids,
         };
@@ -990,14 +1305,21 @@ impl Lowerer {
             let each = units.div_ceil(CORES);
             let gemm = gemm(tokens, ty.dtype);
             let column_parts = match gemm {
-                true => column_parts(columns / shape.step),
+                true => steps_of(graph, arch, linear),
                 false => vec![(0, 0)],
             };
-            let (tokens, each, split) = if tokens == 1 {
-                (1, each, 1)
+            let even = |most: usize| {
+                let groups = parts(tokens, tokens.div_ceil(most));
+                groups
+                    .map(|(_, first, count)| (first, count))
+                    .collect::<Vec<_>>()
+            };
+            let (tokens, each, split, groups) = if tokens == 1 {
+                (1, each, 1, even(1))
             } else if gemm {
                 // In even groups of at most a GEMM's tokens, which a core
-                // and its partner take half of each, or of fewer, halving.
+                // and its partner take half of each, or of fewer, halving;
+                // or of whole lines, or pieces of them.
                 // An operation takes a group on all cores, or two on half
                 // of them, which then take twice the units. As many units as
                 // fit. Of these, groups that a core and its partner take,
@@ -1011,9 +1333,12 @@ impl Lowerer {
                     _ => 1,
                 };
                 let choice = |most: usize, split: usize| {
-                    let groups = tokens.div_ceil(most);
-                    let least = tokens / groups;
-                    let tokens = tokens.div_ceil(groups);
+                    let groups = match linear.lines {
+                        Some(lines) => line_groups(lines, most),
+                        None => even(most),
+                    };
+                    let least = groups.iter().map(|g| g.1).min().unwrap();
+                    let tokens = groups.iter().map(|g| g.1).max().unwrap();
                     let each_half = half(tokens);
                     let fits = |units: usize| {
                         let bytes = 2 * each_half * units * core::BLOCK * 4;
@@ -1026,26 +1351,24 @@ impl Lowerer {
                         .find(|&u| fits(u))
                         .unwrap();
                     let passes = units.div_ceil(pairs * each);
-                    let operations = groups.div_ceil(split) * passes;
+                    let operations = groups.len().div_ceil(split) * passes;
                     let unit_bytes = units.div_ceil(pairs * passes) * per_unit * block_bytes;
                     let streamed = operations * (tokens * columns * 4 + unit_bytes);
                     // Steps of 4-bit rows take too much of the ring for a
                     // core and its partner: groups go to cores alone.
                     let alone = shape.paired_tokens() < core::GEMM_GROUP;
-                    let paired = paired(least) || groups == 1 || alone;
+                    let paired = paired(least) || groups.len() == 1 || alone;
                     let runs = split * results <= WRITTEN_RUNS;
                     let cost = (!paired, streamed);
-                    (groups >= split && runs).then_some((cost, tokens, each, split))
+                    (groups.len() >= split && runs).then_some((cost, tokens, each, split, groups))
                 };
-                let most = match shape.paired_tokens() < core::GEMM_GROUP {
-                    true => shape.tokens(),
-                    false => 2 * shape.paired_tokens().min(shape.tokens()),
-                };
+                let most = most_tokens(shape);
                 let sizes = std::iter::successors(Some(most), |&m| Some(m / 2).filter(|&m| m > 0));
                 let choices = sizes.map_while(|most| choice(most, 1).map(|c| (most, c)));
                 let choices = choices.flat_map(|(most, c)| [Some(c), choice(most, 2)]);
-                let (_, tokens, each, split) = choices.flatten().min_by_key(|c| c.0).unwrap();
-                (tokens, each, split)
+                let (_, tokens, each, split, groups) =
+                    choices.flatten().min_by_key(|c| c.0).unwrap();
+                (tokens, each, split, groups)
             } else {
                 let most = (1..=tokens.min(core::MAX_TOKENS))
                     .rev()
@@ -1053,10 +1376,11 @@ impl Lowerer {
                     .unwrap();
                 let tokens = tokens.div_ceil(tokens.div_ceil(most));
                 let each = (1..=each).rev().find(|&u| fits(tokens, u)).unwrap();
-                (tokens, each, 1)
+                (tokens, each, 1, even(tokens))
             };
             linear.tokens = tokens;
             linear.split = split;
+            linear.groups = groups;
             let passes = units.div_ceil(CORES / split * each);
             let mut layout: Vec<Vec<(usize, usize, usize)>> = (parts(units, passes))
                 .map(|(_, start, count)| {
@@ -1250,6 +1574,7 @@ impl Lowerer {
             absorbed.extend(linear.norm);
             absorbed.extend(linear.bias.map(|(add, _)| add));
             absorbed.extend(linear.relu);
+            absorbed.extend(linear.windows.map(|w| w.im2col));
             match linear.end {
                 End::Plain => {}
                 End::Residual { add, .. } => {
@@ -1427,8 +1752,47 @@ impl Lowerer {
             !graph.outputs().contains(&id)
                 && users[id as usize].iter().all(|u| products.contains(u))
         };
-        // Those of norms that GEMMs take stream as they are.
-        let normed = gemms.iter().filter(|l| l.norm.is_none());
+        // Images of windows: copies that the host makes, or GEMMs write, and
+        // room past them for the rows that windows read past their last.
+        let made: HashSet<NodeId> = (self.linears.values())
+            .filter_map(|l| l.image.map(|image| image.value))
+            .collect();
+        let step = |l: &Linear| {
+            let dtype = graph.node(graph.node(l.products[0]).inputs[1]).ty.dtype;
+            GemmShape::new(self.arch, dtype).step
+        };
+        let mut values: Vec<NodeId> = self.images.keys().copied().collect();
+        values.sort_unstable();
+        for value in values {
+            let host = host(value);
+            if !host && !made.contains(&value) {
+                continue;
+            }
+            let image = self.images[&value].0;
+            let mut end = image.shape[0] * image.plane();
+            for linear in self.linears.values() {
+                let Some(windows) = linear.windows.filter(|w| w.image.value == value) else {
+                    continue;
+                };
+                let lines = linear.lines.unwrap();
+                for &(first, count) in &linear.groups {
+                    let tokens = (first, count, 2 * group_tokens(count).0);
+                    for steps in linear.passes.iter().map(|p| p[0].steps) {
+                        let input =
+                            windows_input(&windows, &image, lines, 0, step(linear), tokens, steps);
+                        let (offset, bytes) = input.span();
+                        end = end.max(offset + bytes);
+                    }
+                }
+            }
+            let offset = self.pool_size;
+            self.pool_size += end.next_multiple_of(64);
+            self.images.get_mut(&value).unwrap().1 = Some(Half { offset, host });
+        }
+        // Those of norms that GEMMs take stream as they are; not windows.
+        let normed = gemms
+            .iter()
+            .filter(|l| l.norm.is_none() && l.windows.is_none());
         let inputs: Vec<NodeId> = normed.map(|&l| input(l)).collect();
         for x in inputs {
             if graph.node(x).ty.dtype == DType::BF16 || self.halves.contains_key(&x) {
@@ -1508,7 +1872,21 @@ impl Lowerer {
     /// The copy in `bf16` that the host makes of what a node's operations
     /// take, of the value at `offsets`.
     pub fn rounded(&self, graph: &Graph, offsets: &[usize], id: NodeId) -> Option<Rounded> {
-        let x = graph.node(self.linears.get(&id)?.products[0]).inputs[0];
+        let linear = self.linears.get(&id)?;
+        if let Some(windows) = linear.windows {
+            let (image, half) = self.images[&windows.image.value];
+            let half = half.filter(|half| half.host)?;
+            let [n, h, w, c] = image.shape;
+            return Some(Rounded {
+                from: offsets[image.value as usize],
+                to: half.offset + image.at(0, image.padding),
+                rows: n * h * w,
+                columns: c,
+                stride: c,
+                lines: Some([w, image.line() / 2, h, image.plane() / 2]),
+            });
+        }
+        let x = graph.node(linear.products[0]).inputs[0];
         let half = self.halves.get(&x).filter(|half| half.host)?;
         let columns = *graph.node(x).ty.shape.last().unwrap();
         Some(Rounded {
@@ -1517,15 +1895,24 @@ impl Lowerer {
             rows: graph.node(x).ty.num_elements() / columns,
             columns,
             stride: padded(columns),
+            lines: None,
         })
     }
 
     /// What the CPU should run for products of padded columns to take a
     /// copy of `x` that the host makes: a norm that gives `x`, which is
-    /// cheap, or else the products.
+    /// cheap, or else the products. And windows of images that neither the
+    /// host nor a GEMM makes a copy of: the CPU makes them.
     pub fn unpadded(&self, graph: &Graph) -> HashMap<NodeId, String> {
         let mut refused = HashMap::new();
         for linear in self.linears.values() {
+            if let Some(windows) = linear.windows {
+                if self.images[&windows.image.value].1.is_none() {
+                    let why = "windows of an image made on the NPU, not by a GEMM";
+                    refused.insert(windows.im2col, why.to_string());
+                }
+                continue;
+            }
             let x = graph.node(linear.products[0]).inputs[0];
             let columns = *graph.node(x).ty.shape.last().unwrap();
             if padded(columns) == columns || self.halves.get(&x).is_some_and(|half| half.host) {
@@ -1765,6 +2152,7 @@ impl Context<'_> {
                     local: address,
                     apart: None,
                     partner: None,
+                    lines: None,
                     outputs,
                     rows: count,
                 }
@@ -1787,11 +2175,19 @@ impl Context<'_> {
         // A core and its partner take `padded` tokens each, the partner
         // those past the core's, if it gets some. `x` and the residual
         // stream for both, or twice for a core alone.
+        // Steps of the columns of all parts.
+        let all_steps = (linear.passes.iter())
+            .map(|p| p[0].steps.0 + p[0].steps.1)
+            .max()
+            .unwrap_or(0);
+        // Where the copy of an image is, if placed: not yet when the
+        // lowering only finds what the host makes, see
+        // [`Lowerer::place_halves`].
+        let copy = |value: NodeId| self.lowerer.images[&value].1.map_or(0, |half| half.offset);
+        // An image that windows take, which the output goes to in `bf16`.
+        let image = linear.image.map(|image| (image, copy(image.value)));
         let steps = |first_token: usize, count: usize, pass: &[Share], base: usize| {
-            let (padded, halves) = match paired(count) {
-                true => (half(count), 2),
-                false => (count.next_multiple_of(core::GEMM_GROUP), 1),
-            };
+            let (padded, halves) = group_tokens(count);
             let quads = padded / 4;
             let shape = GemmShape::new(self.lowerer.arch, dtype);
             // Parts of the columns past the first add to what it wrote.
@@ -1800,14 +2196,14 @@ impl Context<'_> {
                 0 => (routine, residual.map(|r| self.offset(r))),
                 _ => (Routine::Add, Some(self.destination(results[0].2))),
             };
-            let last = (first_step + steps) * shape.step >= columns;
+            let last = first_step + steps == all_steps;
             let routine = if last { relu(routine) } else { routine };
             let kind = core::weight_kind(dtype);
             // Native `bf16` tensors or shadow copies in `bf16` that `x` comes
             // from or the output goes to, and the bytes of their values.
             let half = |id: NodeId| self.lowerer.halves.get(&id).map(|h| h.offset);
-            let x_bf16 = graph.node(source).ty.dtype == DType::BF16;
-            let out_bf16 = graph.node(results[0].2).ty.dtype == DType::BF16;
+            let x_bf16 = linear.windows.is_some() || graph.node(source).ty.dtype == DType::BF16;
+            let out_bf16 = image.is_some() || graph.node(results[0].2).ty.dtype == DType::BF16;
             let x_half = (!x_bf16)
                 .then(|| half(x))
                 .flatten()
@@ -1871,14 +2267,22 @@ impl Context<'_> {
                         ..input(ARG_WEIGHTS, share.weights.0, step)
                     }
                 };
-                inputs.extend([
-                    Input {
+                let x_input = match linear.windows {
+                    Some(windows) => {
+                        let image = self.lowerer.images[&windows.image.value].0;
+                        let at = copy(windows.image.value);
+                        let lines = linear.lines.unwrap();
+                        let tokens = (first_token, count, 2 * padded);
+                        let steps = (first_step, steps);
+                        windows_input(&windows, &image, lines, at, shape.step, tokens, steps)
+                    }
+                    None => Input {
                         rows: Some((x_row, columns * x_size, count)),
                         repeat: Some((x_row, steps)),
                         ..input(ARG_POOL, x, 2 * padded * x_row)
                     },
-                    weights_input,
-                ]);
+                };
+                inputs.extend([x_input, weights_input]);
                 let mut command = vec![
                     command::GEMM,
                     steps as u32,
@@ -1896,11 +2300,22 @@ impl Context<'_> {
                 command.extend(norm.map_or([0; 3], |(_, words)| words));
                 command.push(flags | (bias_chunks as u32) << core::gemm::BIAS_SHIFT);
                 let end = start + units * core::BLOCK;
+                // Rows of an image go to its pixels, past the zeros.
+                let row_at = |at: usize, rows: usize| match image {
+                    Some((image, half)) => {
+                        let [_, h, w, _] = image.shape;
+                        let (n, y, x) =
+                            (first_token / (h * w), first_token / w % h, first_token % w);
+                        let [py, px] = image.padding;
+                        half + image.at(n, [y + py, x + px])
+                    }
+                    None => at + first_token * rows * out_size,
+                };
                 let outputs = (results.iter())
                     .filter_map(|&(row, rows, node)| {
                         let (a, b) = (start.max(row), end.min(row + rows));
-                        let at = out_half.unwrap_or(self.destination(node));
-                        let offset = at + (first_token * rows + a - row) * out_size;
+                        let at = row_at(out_half.unwrap_or(self.destination(node)), rows);
+                        let offset = at + (a - row) * out_size;
                         (a < b).then(|| (offset, (b - a) * out_size / 4, rows * out_size))
                     })
                     .collect();
@@ -1911,6 +2326,7 @@ impl Context<'_> {
                     local: address,
                     apart,
                     partner: (halves == 2).then_some(padded),
+                    lines: image.map(|(image, _)| (image.shape[2], image.line())),
                     outputs,
                     rows: count,
                 }
@@ -1920,8 +2336,7 @@ impl Context<'_> {
         // Groups of tokens a pass at a time, each on its half of the cores
         // if they split; parts of the columns in turn, so that what one adds
         // to is long written.
-        let groups = parts(tokens, tokens.div_ceil(linear.tokens));
-        let groups: Vec<_> = groups.map(|(_, first, count)| (first, count)).collect();
+        let groups = &linear.groups;
         let parts = linear.passes.chunk_by(|a, b| a[0].steps == b[0].steps);
         let operation = |groups: &[(usize, usize)], pass: &[Share]| match gemm(tokens, dtype) {
             true => Operation {
@@ -1984,6 +2399,7 @@ impl Context<'_> {
                             local: memory::Y,
                             apart: None,
                             partner: None,
+                            lines: None,
                             outputs: vec![(y + piece + start, vectors * 16, 0)],
                             rows: 1,
                         }
@@ -2021,6 +2437,7 @@ impl Context<'_> {
                         local: memory::Y,
                         apart: None,
                         partner: None,
+                        lines: None,
                         outputs: vec![(y + row * bytes, length, 0)],
                         rows: 1,
                     }
@@ -2056,6 +2473,7 @@ impl Context<'_> {
                         local: memory::Y,
                         apart: None,
                         partner: None,
+                        lines: None,
                         outputs: vec![(y + row * bytes, length, 0)],
                         rows: 1,
                     }
@@ -2114,6 +2532,7 @@ impl Context<'_> {
                 local: memory::Y,
                 apart: None,
                 partner: None,
+                lines: None,
                 outputs: vec![(y + first * head, heads * dim, 0)],
                 rows: 1,
             }));
@@ -2152,6 +2571,7 @@ impl Context<'_> {
                 bytes: block * row,
                 rows: Some((row, hkv * row, block)),
                 repeat: Some((block * hkv * row, blocks)),
+                lines: None,
             };
             let mut command = command.clone();
             let (tiles, mine) = (count / 4, count / 8 * self.lowerer.paired as usize);
@@ -2166,6 +2586,7 @@ impl Context<'_> {
                         bytes: count * row,
                         rows: Some((row, hq * row, count)),
                         repeat: None,
+                        lines: None,
                     },
                     keys(k),
                     keys(v),
@@ -2173,6 +2594,7 @@ impl Context<'_> {
                 local: core::full::QUERIES,
                 apart: None,
                 partner: Some(4 * mine),
+                lines: None,
                 outputs: vec![(at(id), d, hq * row)],
                 rows: count,
             }
@@ -2219,6 +2641,7 @@ impl Context<'_> {
                 bytes: rows * row,
                 rows: Some((row, hkv * row, rows)),
                 repeat: None,
+                lines: None,
             };
             Task {
                 core,
@@ -2241,6 +2664,7 @@ impl Context<'_> {
                 local: memory::Y,
                 apart: None,
                 partner: Some(0),
+                lines: None,
                 outputs: vec![(self.offset(id) + head * group * row, group * d, 0)],
                 rows: 1,
             }

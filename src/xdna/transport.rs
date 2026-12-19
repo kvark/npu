@@ -120,7 +120,7 @@ pub(super) struct Planned {
 
 /// A part of an output: its offset in the pool, words and first word in the
 /// output.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Part {
     offset: usize,
     words: usize,
@@ -128,18 +128,26 @@ struct Part {
     /// Bytes from one row to the next in the pool, and rows.
     stride: usize,
     rows: usize,
+    /// See [`Task::lines`](lower::Task::lines).
+    lines: Option<(usize, usize)>,
 }
 
 impl Part {
     /// The bytes of the pool that it takes.
     fn span(&self) -> Range {
-        (self.offset, (self.rows - 1) * self.stride + self.words * 4)
+        let last = match self.lines {
+            Some(lines) => lower::lined(self.rows - 1, self.stride, lines),
+            None => (self.rows - 1) * self.stride,
+        };
+        (self.offset, last + self.words * 4)
     }
 
-    /// Whether it takes bytes that `other` takes: of rows of one stride, only
-    /// where their columns overlap too.
+    /// Whether it takes bytes that `other` takes: of rows of one stride, not
+    /// in lines, only where their columns overlap too.
     fn crosses(&self, other: &Part) -> bool {
-        let rows = |p: &Part| p.rows > 1 && p.offset % p.stride + p.words * 4 <= p.stride;
+        let rows = |p: &Part| {
+            p.rows > 1 && p.lines.is_none() && p.offset % p.stride + p.words * 4 <= p.stride
+        };
         let columns = |p: &Part| (p.offset % p.stride, p.words * 4);
         overlap(self.span(), other.span())
             && (self.stride != other.stride
@@ -163,6 +171,7 @@ fn parts(operation: &Operation) -> (Vec<Part>, [usize; 2], [u8; 2]) {
                 position,
                 stride,
                 rows: task.rows,
+                lines: task.lines,
             });
             position += count;
             words[half] += count;
@@ -621,8 +630,8 @@ fn encode(
             .map(|input| {
                 let (offset, bytes) = input.span();
                 // Rows again from their second word, past the last.
-                let past =
-                    (input.rows).map_or(0, |(row, _, rows)| (input.bytes > row * rows) as usize);
+                let again = |(row, _, rows)| (input.bytes > row * rows) as usize;
+                let past = (input.lines.is_none() as usize) * input.rows.map_or(0, again);
                 assert!(
                     offset + bytes + 4 * past <= sizes[input.arg as usize],
                     "Past the buffer: {task:?}"
@@ -634,7 +643,11 @@ fn encode(
                 if let Some((step, runs)) = input.repeat.filter(|r| r.1 > 1) {
                     bd.iteration = Some(((step / 4) as u32, runs as u32));
                 }
-                if let Some((row, stride, rows)) = input.rows {
+                if let (Some((row, stride, _)), Some((rows, line))) = (input.rows, input.lines) {
+                    assert!(rows <= MAX_WRAP, "Rows in lines: {task:?}");
+                    let dimensions = [(1, row / 4), (stride / 4, rows), (line / 4, 0)];
+                    bd.dimensions = dimensions.map(|(s, w)| (s as u32, w as u32)).to_vec();
+                } else if let Some((row, stride, rows)) = input.rows {
                     let [row, stride] = [row / 4, stride / 4].map(|v| v as u32);
                     bd.dimensions = if rows <= MAX_WRAP {
                         vec![(1, row), (stride, rows as u32), (1, 0)]
@@ -733,7 +746,8 @@ fn encode(
                         if *h == half
                             && run.position + run.words == position[half]
                             && run.offset + run.words * 4 == offset
-                            && (run.stride, run.rows) == (stride, task.rows) =>
+                            && (run.stride, run.rows, run.lines)
+                                == (stride, task.rows, task.lines) =>
                     {
                         run.words += count
                     }
@@ -745,6 +759,7 @@ fn encode(
                             position: position[half],
                             stride,
                             rows: task.rows,
+                            lines: task.lines,
                         },
                     )),
                 }
@@ -813,9 +828,22 @@ fn encode(
             (bd.acquire, bd.release) = (None, None);
         }
         reads.push(bd);
+        let dimensions = match run.lines {
+            Some((rows, line)) => {
+                assert!(
+                    run.words <= MAX_WRAP && rows <= MAX_WRAP,
+                    "Rows in lines: {run:?}"
+                );
+                let [words, stride, rows, line] = [run.words, run.stride / 4, rows, line / 4];
+                [(1, words), (stride, rows), (line, 0)]
+                    .map(|(s, w)| (s as u32, w as u32))
+                    .to_vec()
+            }
+            None => rows_of(run.words, run.stride / 4, run.rows, true),
+        };
         let bd = BufferDescriptor {
             length: (run.words * run.rows) as u32,
-            dimensions: rows_of(run.words, run.stride / 4, run.rows, true),
+            dimensions,
             ..Default::default()
         };
         writes.push((address(ARG_POOL, run.offset), bd));
@@ -841,6 +869,7 @@ mod tests {
             position: 0,
             stride,
             rows,
+            lines: None,
         };
         let left = part(4096, 64, 2048, 100);
         assert!(!left.crosses(&part(4096 + 256, 64, 2048, 100)));
