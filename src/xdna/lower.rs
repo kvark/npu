@@ -2,8 +2,8 @@
 //! together, and what each core does for them.
 //!
 //! Matrix products of one input become one operation, along with an RMS
-//! norm of the input and, after them, a residual addition or `silu(gate) *
-//! up`: those nodes are absorbed. So are writes to states that only
+//! norm of the input and, after them, a bias, a residual addition or
+//! `silu(gate) * up`, and a ReLU: those nodes are absorbed. So are writes to states that only
 //! attention on the NPU reads: values go straight to their rows. Lowering
 //! those, and attention, takes the position of the run, so they are lowered
 //! again for every run.
@@ -197,6 +197,9 @@ struct Linear {
     /// For a GEMM of one product and no norm, see [`Bias`].
     bias: Option<Bias>,
     end: End,
+    /// A ReLU of the result, of a single one, which the last part of the
+    /// columns takes.
+    relu: Option<NodeId>,
     /// Tokens of a group at most.
     tokens: usize,
     /// Groups of tokens of an operation: one on all cores, or two on half
@@ -710,8 +713,9 @@ fn linears(
             }
             // Products of GEMMs on AIE2 with a bias, and no norm, go alone:
             // a task streams three inputs at most, so with no residual
-            // either.
-            let takes_bias = gemm && !wide && norm.is_none() && arch == Arch::Aie2;
+            // either. Of parts of the columns, the first takes the bias,
+            // and the others what it wrote.
+            let takes_bias = gemm && norm.is_none() && arch == Arch::Aie2;
             let biased = |p: NodeId| takes_bias.then(|| bias(p)).flatten();
             if gemm && arch == Arch::Aie2p {
                 for (add, _) in products.iter().filter_map(|&p| bias(p)) {
@@ -732,11 +736,22 @@ fn linears(
             };
             ends.into_iter().map(move |(products, bias, end)| {
                 let first = *products.iter().min().unwrap();
+                // What a ReLU would take: the only result.
+                let result = match (&end, bias) {
+                    (End::Plain, Some((add, _))) => Some(add),
+                    (End::Plain, None) => (products.len() == 1).then(|| products[0]),
+                    (&End::Residual { add, .. }, _) => Some(add),
+                    (End::Glu(..), _) => None,
+                };
+                let relu = result
+                    .and_then(only_user)
+                    .filter(|&r| graph.node(r).op == Op::Unary(Unary::Relu));
                 let linear = Linear {
                     products,
                     norm,
                     bias,
                     end,
+                    relu,
                     tokens: 1,
                     passes: Vec::new(),
                     split: 1,
@@ -1234,6 +1249,7 @@ impl Lowerer {
             absorbed.extend(linear.products.iter().filter(|&p| p != first));
             absorbed.extend(linear.norm);
             absorbed.extend(linear.bias.map(|(add, _)| add));
+            absorbed.extend(linear.relu);
             match linear.end {
                 End::Plain => {}
                 End::Residual { add, .. } => {
@@ -1247,9 +1263,10 @@ impl Lowerer {
         }
         let plain: HashSet<NodeId> = (linears.values())
             .filter(|l| matches!(l.end, End::Plain))
-            .flat_map(|l| match l.bias {
-                Some((add, _)) => vec![add],
-                None => l.products.clone(),
+            .flat_map(|l| match (l.relu, l.bias) {
+                (Some(relu), _) => vec![relu],
+                (None, Some((add, _))) => vec![add],
+                (None, None) => l.products.clone(),
             })
             .collect();
 
@@ -1563,7 +1580,7 @@ impl Lowerer {
             Op::RmsNorm { .. } => takes_norm_alone(graph, id),
             Op::LayerNorm { .. } => takes_layer_norm(self.arch, graph, id),
             Op::Rope { .. } => takes_rope(graph, id),
-            Op::Add | Op::Mul | Op::Unary(Unary::Silu) => takes_map(graph, id),
+            Op::Add | Op::Mul | Op::Unary(Unary::Silu | Unary::Relu) => takes_map(graph, id),
             Op::Unary(Unary::GeluTanh) => takes_gelu(self.arch, graph, id),
             _ => Ok(()),
         };
@@ -1640,6 +1657,7 @@ impl Context<'_> {
         // part.
         let roped = |p: NodeId| linear.ropes.iter().find(|r| r.0 == p).map_or(p, |r| r.1);
         let results: Vec<(usize, usize, NodeId)> = match linear.end {
+            _ if let Some(relu) = linear.relu => vec![(0, rows(0), relu)],
             End::Plain if let Some((add, _)) = linear.bias => vec![(0, rows(0), add)],
             End::Plain => (linear.products.iter().enumerate())
                 .scan(0, |row, (i, &p)| {
@@ -1654,6 +1672,13 @@ impl Context<'_> {
             End::Plain => (Routine::Identity, None),
             End::Residual { residual, .. } => (Routine::Add, Some(residual)),
             End::Glu(_, routine) => (routine, None),
+        };
+        // The ReLU goes with the last routine, of the last part.
+        let relu = |routine: Routine| match (linear.relu, routine) {
+            (None, routine) => routine,
+            (Some(_), Routine::Identity) => Routine::Relu,
+            (Some(_), Routine::Add) => Routine::AddRelu,
+            (Some(_), routine) => unreachable!("A ReLU after {routine:?}"),
         };
         let total: usize = results.iter().map(|p| p.1).sum();
         let blocks = if matches!(linear.end, End::Glu(..)) {
@@ -1690,7 +1715,7 @@ impl Context<'_> {
                     }
                     None => command.extend([0; 4]),
                 }
-                command.push(self.lowerer.routines[routine as usize]);
+                command.push(self.lowerer.routines[relu(routine) as usize]);
                 let start = share.first * core::BLOCK;
                 let end = start + share.units * core::BLOCK;
                 command.push(match (residual, blocks, streamed) {
@@ -1775,6 +1800,8 @@ impl Context<'_> {
                 0 => (routine, residual.map(|r| self.offset(r))),
                 _ => (Routine::Add, Some(self.destination(results[0].2))),
             };
+            let last = (first_step + steps) * shape.step >= columns;
+            let routine = if last { relu(routine) } else { routine };
             let kind = core::weight_kind(dtype);
             // Native `bf16` tensors or shadow copies in `bf16` that `x` comes
             // from or the output goes to, and the bytes of their values.
@@ -1919,7 +1946,11 @@ impl Context<'_> {
         let offset = |i: usize| self.offset(node.inputs[i]);
         let routines = &self.lowerer.routines;
         match node.op {
-            Op::Add | Op::Mul | Op::Unary(Unary::Silu) | Op::Unary(Unary::GeluTanh)
+            Op::Add
+            | Op::Mul
+            | Op::Unary(Unary::Silu)
+            | Op::Unary(Unary::Relu)
+            | Op::Unary(Unary::GeluTanh)
                 if match node.op {
                     Op::Unary(Unary::GeluTanh) => takes_gelu(self.lowerer.arch, graph, id),
                     _ => takes_map(graph, id),
@@ -1931,6 +1962,7 @@ impl Context<'_> {
                     Op::Add => Routine::Add,
                     Op::Mul => Routine::Mul,
                     Op::Unary(Unary::Silu) => Routine::Silu,
+                    Op::Unary(Unary::Relu) => Routine::Relu,
                     _ => Routine::Gelu,
                 };
                 // `f(b)` takes the only input. Pieces of what input buffers
