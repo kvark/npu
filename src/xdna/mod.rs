@@ -527,11 +527,14 @@ fn lowering(
         lowerer
     };
     // Products whose `x` the NPU makes take no padded copy of it: the CPU
-    // runs them, and so may make more of the copies, never fewer.
+    // runs them, and so may make more of the copies, never fewer. So for
+    // windows of images that the NPU makes, but not a GEMM.
     let pads = graph.nodes().iter().any(|node| {
         let columns = |id: NodeId| *graph.node(id).ty.shape.last().unwrap();
-        matches!(node.op, Op::MatMul { .. })
-            && lower::padded(columns(node.inputs[1])) != columns(node.inputs[1])
+        let windows = matches!(node.op, Op::Im2col { .. });
+        windows
+            || matches!(node.op, Op::MatMul { .. })
+                && lower::padded(columns(node.inputs[1])) != columns(node.inputs[1])
     });
     let refused = match pads {
         true => lower(&mut lower::WeightPool::default(), Default::default()).unpadded(graph),
@@ -1499,17 +1502,18 @@ impl Backend {
                 let to = pool.add(copy.to) as *mut Bf16;
                 (
                     std::slice::from_raw_parts(from, copy.rows * copy.columns),
-                    std::slice::from_raw_parts_mut(to, copy.rows * copy.stride),
+                    std::slice::from_raw_parts_mut(to, copy.span()),
                 )
             };
-            // Columns past those of `x` stay zeros, from the start.
-            let rows = from.chunks(copy.columns).zip(to.chunks_mut(copy.stride));
-            for (from, to) in rows {
+            // Columns past those of `x` stay zeros, from the start, as do
+            // pixels around images.
+            for (row, from) in from.chunks(copy.columns).enumerate() {
+                let to = &mut to[copy.at(row)..][..copy.columns];
                 for (to, &from) in to.iter_mut().zip(from) {
                     *to = Bf16::from_f32(from);
                 }
             }
-            sync(&(copy.to, copy.rows * copy.stride * 2));
+            sync(&(copy.to, copy.span() * 2));
         }
         let (setup_index, setup_id, instructions, words, most) = (
             e.setup_index,
