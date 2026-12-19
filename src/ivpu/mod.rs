@@ -394,13 +394,12 @@ impl Backend {
     pub(crate) fn prepare(
         graphs: &[Graph],
         _desc: &crate::SessionDesc,
-    ) -> (Vec<Vec<NodeId>>, Result<Prepared, String>) {
+    ) -> (Vec<Vec<NodeId>>, Option<Prepared>) {
         let npu = match Npu::open() {
             Ok(npu) => npu,
             Err(e) => {
-                let why = format!("no Intel NPU: {e}");
-                log::info!("{why}");
-                return (vec![Vec::new(); graphs.len()], Err(why));
+                log::info!("No Intel NPU: {e}");
+                return (vec![Vec::new(); graphs.len()], None);
             }
         };
         let mut plans = Vec::with_capacity(graphs.len());
@@ -442,7 +441,7 @@ impl Backend {
         }
         (
             all_unstored,
-            Ok(Prepared {
+            Some(Prepared {
                 npu,
                 plans,
                 runs,
@@ -453,19 +452,24 @@ impl Backend {
 
     pub(crate) fn new(
         graphs: &[Graph],
-        prepared: Result<Prepared, String>,
+        prepared: Option<Prepared>,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Result<(Self, Vec<Vec<Step>>), String> {
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
         let Prepared {
             npu,
             plans,
             runs,
             refusals,
         } = prepared?;
-        let buffer =
-            |size| (npu.buffer(size)).map_err(|e| format!("no NPU buffer of {size} bytes: {e}"));
+        let buffer = |size| match npu.buffer(size) {
+            Ok(bo) => Some(bo),
+            Err(e) => {
+                log::warn!("No NPU buffer of {size} bytes: {e}");
+                None
+            }
+        };
 
         // Places, from the start of their buffer until that is there, shared
         // across entries by parameter name / state pool offset.
@@ -541,8 +545,13 @@ impl Backend {
             let graph = &graphs[entry];
             run.iter().filter_map(move |&id| plan::kernel(graph, id))
         }));
-        let shave = (npu.shave_buffer(kernels.code.len()))
-            .map_err(|e| format!("no buffer of SHAVE code: {e}"))?;
+        let shave = match npu.shave_buffer(kernels.code.len()) {
+            Ok(bo) => bo,
+            Err(e) => {
+                log::warn!("No buffer of SHAVE code: {e}");
+                return None;
+            }
+        };
         shave.bytes()[..kernels.code.len()].copy_from_slice(&kernels.code);
 
         // Per-entry readers and local lookup views into the shared buffers.
@@ -605,7 +614,8 @@ impl Backend {
             let readers = &all_readers[entry];
             let parameters = plan::Parameters::new(graph, run, &kernels);
             if !parameters.fit() {
-                return Err("too many positions for the NPU".into());
+                log::warn!("Too many positions for the NPU");
+                return None;
             }
             let parameters_bo = buffer(parameters.size)?;
             parameters.write(&kernels, parameters_bo.bytes());
@@ -628,8 +638,13 @@ impl Backend {
                 read.any(|output| output == id)
                     || readers.any(|reader| run.binary_search(reader).is_err())
             };
-            let schedule = plan::plan(&places, npu.tiles, run, &escapes)
-                .map_err(|e| format!("no schedule for the NPU: {e}"))?;
+            let schedule = match plan::plan(&places, npu.tiles, run, &escapes) {
+                Ok(schedule) => schedule,
+                Err(e) => {
+                    log::warn!("No schedule for the NPU: {e}");
+                    return None;
+                }
+            };
             let inference = buffer(schedule.size())?;
             let moved = schedule.encode(inference.address, inference.bytes());
             let palettes = schedule.palettes();
@@ -664,7 +679,7 @@ impl Backend {
                 mirror,
             })
             .collect();
-        Ok((
+        Some((
             Self {
                 npu,
                 pool,

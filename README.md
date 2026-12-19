@@ -57,8 +57,8 @@ let y: &[f32] = session.output(0);
   dependencies.
 - **CPU-verified.** Every backend is tested against the reference CPU
   implementation, and `Session::cpu_operations` reports why any op stayed on
-  the CPU: what the NPU does not take, or why there is none. `Session::try_run`
-  returns what an NPU failed at, where `run` panics.
+  the CPU. `Session::try_run` returns what an NPU failed at, where `run`
+  panics.
 
 ## Benchmarks at a glance
 
