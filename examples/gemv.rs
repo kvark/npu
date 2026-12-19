@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use npu::{Bf16, DType, Graph, Session, SessionDesc, TensorType};
+use npu::{Bf16, DType, Graph, Session, TensorType};
 
 const RUNS: u32 = 1000;
 
@@ -45,12 +45,7 @@ fn main() {
         .map(Bf16::from_f32)
         .collect();
     let x = noise(columns, 2);
-    // On the NPU, even where the CPU would be faster.
-    let desc = SessionDesc {
-        cpu_weight: f32::INFINITY,
-        ..SessionDesc::default()
-    };
-    let mut npu = Session::with_desc(g.clone(), &desc);
+    let mut npu = Session::new(g.clone());
     let mut cpu = Session::new_cpu(g);
     if let Some((_, why)) = npu.cpu_operations().first() {
         eprintln!("{} can't multiply {rows}x{columns}: {why}", device.name);

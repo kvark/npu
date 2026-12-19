@@ -111,60 +111,6 @@ pub(super) struct Operation {
     pub broadcasts: Vec<Range>,
 }
 
-impl Operation {
-    /// About how long the NPU takes for it, of `macs` multiply-adds: the
-    /// firmware's work, and the longest stream of a core, or its products.
-    pub fn seconds(&self, macs: f64, cost: &Cost) -> f64 {
-        let mut bytes = [0; CORES];
-        for task in &self.tasks {
-            bytes[task.core] += task.inputs.iter().map(Input::streamed).sum::<usize>();
-        }
-        let stream = *bytes.iter().max().unwrap_or(&0) as f64 / cost.channel;
-        cost.operation + stream.max(macs / cost.macs)
-    }
-}
-
-/// The NPU's cost model for placing nodes on it or on the CPU, calibrated to a
-/// Ryzen 7 7840HS (`Aie2`, 1028 MHz H Clock) and scaled by architecture and
-/// clock frequency.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Cost {
-    /// A segment's submission, and the wait for it.
-    pub segment: f64,
-    /// The firmware's work on an operation of all cores.
-    pub operation: f64,
-    /// Bytes a second that the channel of a core streams from the host.
-    pub channel: f64,
-    /// Multiply-adds a second of products and attention of many rows.
-    pub macs: f64,
-    /// Bytes a second that the host makes visible to the NPU, or the NPU's
-    /// to the host.
-    pub sync: f64,
-}
-
-impl Cost {
-    const BASE_CLOCK_MHZ: f64 = 1028.0;
-
-    /// Cost model for `arch` running at `clock_mhz` (or its architecture
-    /// default when the device is not opened).
-    pub fn for_device(arch: Arch, clock_mhz: Option<u32>) -> Self {
-        let (default_clock, macs_scale) = match arch {
-            Arch::Aie2 => (1028, 1.0),
-            // AIE2P cores execute 2x bf16 MACs per cycle (8x8x4 vs 8x4x4).
-            Arch::Aie2p => (1800, 2.0),
-        };
-        let clock = clock_mhz.filter(|&c| c > 0).unwrap_or(default_clock) as f64;
-        let clock_scale = (clock / Self::BASE_CLOCK_MHZ).clamp(0.5, 2.5);
-        Self {
-            segment: 150e-6,
-            operation: 15e-6,
-            channel: 4.1e9 * clock_scale.min(2.0),
-            macs: 3.5e11 * macs_scale * clock_scale,
-            sync: 2e10,
-        }
-    }
-}
-
 /// Where a block of 16 rows of a matrix goes in the weights, transposed: its
 /// index, its offset, and for `int8` weights that of its scales.
 #[derive(Clone, Copy)]
@@ -767,18 +713,17 @@ fn linears(
     graph: &Graph,
     users: &[Vec<NodeId>],
     arch: Arch,
-    host: &HashSet<NodeId>,
     refusals: &mut HashMap<NodeId, String>,
 ) -> BTreeMap<NodeId, Linear> {
     let refused: HashSet<NodeId> = refusals.keys().copied().collect();
     let outputs: HashSet<NodeId> = graph.outputs().iter().copied().collect();
     let only_user = |id: NodeId| match users[id as usize][..] {
-        [user] if !outputs.contains(&id) && !host.contains(&user) => Some(user),
+        [user] if !outputs.contains(&id) => Some(user),
         _ => None,
     };
     let mut groups = BTreeMap::<(NodeId, u8), Vec<NodeId>>::new();
     for id in 0..graph.nodes().len() as NodeId {
-        if takes_product(arch, graph, id).is_ok() && !host.contains(&id) && !refused.contains(&id) {
+        if takes_product(arch, graph, id).is_ok() && !refused.contains(&id) {
             let [x, w] = graph.node(id).inputs[..] else {
                 unreachable!()
             };
@@ -842,8 +787,7 @@ fn linears(
             && graph.node(input).ty.dtype == DType::F32
             && products.len() == 1
             && only_user(x) == Some(products[0])
-            && !refused.contains(&x)
-            && !host.contains(&x);
+            && !refused.contains(&x);
         let image = Image {
             value: source(graph, input),
             shape: [n, h, w, c],
@@ -873,7 +817,6 @@ fn linears(
             let unpadded = padded(w.ty.shape[1]) == w.ty.shape[1];
             let mut norm = (unpadded
                 && takes_norm(graph, x).is_ok()
-                && !host.contains(&x)
                 && !outputs.contains(&x)
                 && users[x as usize].iter().all(|u| products.contains(u)))
             .then_some(x);
@@ -1131,9 +1074,6 @@ pub(super) struct Lowerer {
     /// Images that windows take, with the most zeros of any, by value, and
     /// their copies in `bf16` once placed.
     images: HashMap<NodeId, (Image, Option<Half>)>,
-    /// Nodes that run on the CPU though the NPU would take them, see
-    /// [`place`](super::place).
-    host: HashSet<NodeId>,
 }
 
 /// A copy in `bf16` of a value: its offset in the pool, and whether the
@@ -1227,14 +1167,13 @@ impl Lowerer {
         weights: &mut WeightPool,
         routines: &[u32],
         arch: Arch,
-        host: HashSet<NodeId>,
         refused: HashMap<NodeId, String>,
     ) -> Self {
         let nodes = graph.nodes();
         let users = graph.users();
         let refused_ids = refused.keys().copied().collect();
         let mut refusals = refused;
-        let mut linears = linears(graph, &users, arch, &host, &mut refusals);
+        let mut linears = linears(graph, &users, arch, &mut refusals);
         let images = producers(graph, &users, arch, &mut linears);
         let mut lowerer = Self {
             routines: routines.to_vec(),
@@ -1258,7 +1197,6 @@ impl Lowerer {
                 .into_iter()
                 .map(|(id, image)| (id, (image, None)))
                 .collect(),
-            host,
             refused: refused_ids,
         };
 
@@ -1395,9 +1333,6 @@ impl Lowerer {
             // own, in one pass.
             if arch == Arch::Aie2 {
                 linear.ropes = ropes_of(graph, &users, linear);
-                if linear.ropes.iter().any(|r| lowerer.host.contains(&r.1)) {
-                    linear.ropes.clear();
-                }
             }
             let roped: usize = (linear.ropes.iter())
                 .map(|&(p, _)| graph.node(p).ty.num_elements() / core::BLOCK)
@@ -1611,18 +1546,12 @@ impl Lowerer {
             else {
                 continue;
             };
-            if lowerer.host.contains(&id) {
-                continue;
-            }
             let writes = node.inputs[1..3].iter().map(|&write| {
                 require(window == 0, || "attention in a window".into())?;
                 let w = graph.node(write);
                 let Op::Write = w.op else {
                     return Err("keys or values not written to a state".to_string());
                 };
-                if lowerer.host.contains(&write) {
-                    return Err("keys or values written on the CPU".to_string());
-                }
                 let (state, value) = (w.inputs[0], source(graph, w.inputs[1]));
                 let mut chain = value;
                 while chain != write {
@@ -1631,8 +1560,7 @@ impl Lowerer {
                     })?;
                     chain = only_user(chain).ok_or("keys or values with other users")?;
                 }
-                let on_npu = plain.contains(&value)
-                    || takes_rope(graph, value).is_ok() && !lowerer.host.contains(&value);
+                let on_npu = plain.contains(&value) || takes_rope(graph, value).is_ok();
                 require(on_npu, || "keys or values made on the CPU".into())?;
                 let only = matches!(graph.node(state).op, Op::State { .. })
                     && users[state as usize] == [write]
@@ -1678,7 +1606,7 @@ impl Lowerer {
             let Op::Rope { theta } = node.op else {
                 continue;
             };
-            if takes_rope(graph, id).is_err() || lowerer.host.contains(&id) {
+            if takes_rope(graph, id).is_err() {
                 continue;
             }
             let (dim, pos) = (node.ty.shape[2], node.inputs[1]);
@@ -1846,9 +1774,6 @@ impl Lowerer {
             else {
                 continue;
             };
-            if self.host.contains(&(id as NodeId)) {
-                continue;
-            }
             if window != 0 {
                 self.refusals
                     .insert(id as NodeId, "attention in a window".into());
@@ -1934,32 +1859,8 @@ impl Lowerer {
         refused
     }
 
-    /// Multiply-adds of the products or attention that a node's operations
-    /// take, spread over their operations.
-    pub fn macs(&self, graph: &Graph, id: NodeId) -> f64 {
-        let columns = |p: NodeId| *graph.node(graph.node(p).inputs[0]).ty.shape.last().unwrap();
-        let product = |p: NodeId| (graph.node(p).ty.num_elements() * columns(p)) as f64;
-        if let Some(linear) = self.linears.get(&id) {
-            return linear.products.iter().map(|&p| product(p)).sum();
-        }
-        let node = graph.node(id);
-        match node.op {
-            Op::Attention { causal, .. } => {
-                let rows = match causal {
-                    true => node.ty.shape[0].div_ceil(2),
-                    false => graph.node(node.inputs[1]).ty.shape[0],
-                };
-                2.0 * (node.ty.num_elements() * rows) as f64
-            }
-            _ => 0.0,
-        }
-    }
-
     /// Why the CPU runs a node.
     pub fn refusal(&self, graph: &Graph, id: NodeId) -> Fallback {
-        if self.host.contains(&id) {
-            return Fallback::Estimated;
-        }
         if let Some(why) = self.refusals.get(&id) {
             return Fallback::Refused(why.clone());
         }
@@ -1989,7 +1890,7 @@ impl Lowerer {
             offsets,
             pos,
         };
-        if self.host.contains(&id) || self.refused.contains(&id) {
+        if self.refused.contains(&id) {
             return Lowered::Cpu;
         }
         match self.linears.get(&id) {
@@ -2741,7 +2642,6 @@ mod tests {
             &mut WeightPool::default(),
             &[0; 5],
             Arch::Aie2,
-            HashSet::new(),
             HashMap::new(),
         );
         let mut kinds = String::new();
@@ -2818,7 +2718,6 @@ mod tests {
             &mut WeightPool::default(),
             &[0; 5],
             Arch::Aie2,
-            HashSet::new(),
             HashMap::new(),
         );
         assert!(lowerer2.writes.is_empty());
@@ -2861,7 +2760,6 @@ mod tests {
             &mut pool,
             &[0; 5],
             Arch::Aie2,
-            HashSet::new(),
             HashMap::new(),
         );
         let after_pre = pool.size;
@@ -2871,7 +2769,6 @@ mod tests {
             &mut pool,
             &[0; 5],
             Arch::Aie2,
-            HashSet::new(),
             HashMap::new(),
         );
         assert_eq!(after_pre, size);
@@ -2907,7 +2804,6 @@ mod tests {
             &mut q8_pool,
             &[0; 5],
             Arch::Aie2,
-            HashSet::new(),
             HashMap::new(),
         );
         let after_a = q8_pool.size;
@@ -2917,7 +2813,6 @@ mod tests {
             &mut q8_pool,
             &[0; 5],
             Arch::Aie2,
-            HashSet::new(),
             HashMap::new(),
         );
         assert_eq!(q8_pool.size, after_a);
