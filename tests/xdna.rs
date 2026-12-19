@@ -22,18 +22,14 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
 /// Sessions take the whole NPU, so tests take turns.
 static NPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A session of `g` on the NPU, all that it takes however small, or none
-/// on CI machines and those of another NPU.
+/// A session of `g` on the NPU, or none on CI machines and those of
+/// another NPU.
 fn on_npu(g: Graph, desc: &SessionDesc) -> Option<Session> {
     if npu::device().is_ok_and(|device| device.driver == "intel_vpu") {
         eprintln!("Skipping: an Intel NPU");
         return None;
     }
-    let desc = SessionDesc {
-        cpu_weight: f32::INFINITY,
-        ..desc.clone()
-    };
-    let session = Session::with_desc(g, &desc);
+    let session = Session::with_desc(g, desc);
     if !session.has_npu() && std::env::var_os("CI").is_some() {
         eprintln!("Skipping: no NPU");
         return None;
@@ -188,23 +184,21 @@ fn refusals() {
     assert_eq!(session.cpu_operations(), refusals);
 }
 
-/// A graph the CPU runs sooner, by the estimates, says so rather than that
-/// there is no NPU.
+/// A graph that the NPU has no kernel for any operation of: the CPU runs
+/// it, and each operation says what the NPU lacks, not that there is none.
 #[test]
-fn estimated_fallback() {
-    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
-    if !npu::device().is_ok_and(|device| device.driver.starts_with("amdxdna")) {
-        eprintln!("Skipping: no AMD NPU");
-        return;
-    }
+fn nothing_taken() {
     let mut g = Graph::new();
-    let x = g.input("x", TensorType::f32(&[1, 64]));
-    let w = g.parameter("w", TensorType::new(&[64, 64], DType::BF16));
-    let y = g.matmul_bt(x, w);
+    let x = g.input("x", TensorType::f32(&[4, 64]));
+    let y = g.permute(x, &[1, 0]);
     g.set_outputs(&[y]);
-    let session = Session::new(g);
-    assert_eq!(session.fallback(), Some(&Fallback::Estimated));
-    assert_eq!(session.cpu_operations(), [(y, Fallback::Estimated)]);
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(session) = on_npu(g, &SessionDesc::default()) else {
+        return;
+    };
+    assert_eq!(session.fallback(), None);
+    let refused = Fallback::Refused("no NPU kernel".into());
+    assert_eq!(session.cpu_operations(), [(y, refused)]);
 }
 
 #[test]
@@ -929,24 +923,18 @@ fn full_attention_alone() {
     compare_with(g, &desc, 0, 1e-2, &[0]);
 }
 
-/// By the estimates, the CPU takes a product of one token whole, and the
-/// NPU one of many.
+/// The NPU takes what it has kernels for, however small: a product of one
+/// token, which the CPU would run sooner, and one of many.
 #[test]
-fn placed_by_estimates() {
-    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
-    let graph = |tokens: usize| {
+fn takes_all_it_can() {
+    for tokens in [1, 512] {
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[tokens, 576]));
         let w = g.parameter("w", TensorType::new(&[1536, 576], DType::BF16));
         let y = g.matmul_bt(x, w);
         g.set_outputs(&[y]);
-        g
-    };
-    if on_npu(graph(1), &SessionDesc::default()).is_none() {
-        return;
+        compare(g, 0, 1e-2);
     }
-    assert!(!Session::new(graph(1)).has_npu());
-    assert!(Session::new(graph(512)).has_npu());
 }
 
 /// Values in the exported memory: written and read through a mapping of

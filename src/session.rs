@@ -46,9 +46,6 @@ pub enum Fallback {
     /// No NPU runs the session: none was asked for or found, it could not
     /// be opened, or it could not set up for the graphs. Says why.
     NoNpu(String),
-    /// The NPU takes the operation, but by the estimates of both, the CPU
-    /// runs it, or the whole graph, sooner.
-    Estimated,
     /// The NPU takes no such operation: why, as of its shapes, types or
     /// neighbors.
     Refused(String),
@@ -58,7 +55,6 @@ impl fmt::Display for Fallback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::NoNpu(ref why) => write!(f, "no NPU: {why}"),
-            Self::Estimated => f.write_str("faster on the CPU, as estimated"),
             Self::Refused(ref why) => f.write_str(why),
         }
     }
@@ -90,11 +86,6 @@ pub struct SessionDesc {
     /// Whether matrix products on the Hexagon DSP may take its matrix unit,
     /// HMX. Otherwise its vector units run them all.
     pub hmx: bool,
-    /// What a second of the CPU's counts for against one of the NPU's when
-    /// placing operations on one or the other, by estimates of both. Above
-    /// 1, the NPU takes them even a little slower: it leaves the CPU free,
-    /// and draws less power. Infinite, it takes all that it can.
-    pub cpu_weight: f32,
 }
 
 impl Default for SessionDesc {
@@ -108,7 +99,6 @@ impl Default for SessionDesc {
             programs,
             timing: false,
             hmx: true,
-            cpu_weight: 1.25,
         }
     }
 }

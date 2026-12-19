@@ -392,30 +392,28 @@ For SmolLM2 a value is 1 MB, so copies are not what it saves: it lets each
 device take the operations it is best at. Whether this GPU beats the CPU at
 attention of this size is not measured.
 
-## 7. Placement by estimates
+## 7. Placement
 
-Done: sessions place nodes on the NPU or the CPU by estimates of both
-(measured on this machine). For the NPU: 150 us a segment, 15 us an
-operation, and the longest stream of a core at 4.1 GB/s or its products at
-350 G multiply-adds a second. For the CPU: weights at 25 GB/s and products
-at 155 G multiply-adds a second, attention at 50 G, and 0.5 to 1 ns a
-value of other operations. Values that go between the two count at 20
-GB/s. A second of the CPU counts 1.25 of the NPU (`cpu_weight`): the NPU
-leaves the CPU free. Lowering takes a set of nodes to leave to the CPU,
-which every fusion respects; segments go to the CPU one at a time, each if
-the estimate of the run drops, or the CPU takes all.
+The NPU takes every operation it has a kernel for, and the CPU the rest,
+each with the reason `Session::cpu_operations` gives. Nothing goes to the
+CPU because it would be sooner there: choosing between devices is for a
+system above this library, which can make a session of the CPU where it
+wants one.
 
-| | NPU, estimated | measured | CPU, estimated | measured |
-|---|---|---|---|---|
-| SmolLM2 `int8`, a token | 6.8 ms | 6.8 | 7.0 | 6.4 |
-| SmolLM2 `int8`, 5 tokens of prompt | 26 | 32 | 16 | 19 |
-| SmolLM2 `int8`, 561 tokens of prompt | 293 | 250 | 558 | 546 |
-| Whisper base, encoder, 1500 frames, `bf16` | 226 | 260 | 527 | 462 |
-| Whisper base, decoder, a token | 8.9 | 9.9 | 5.6 | 5.3 |
+Removed: placement by estimates of both, which left segments to the CPU
+when the estimate of the run dropped, by `cpu_weight`. What it measured on
+a Ryzen 7 7840HS stays as what such a system would weigh:
 
-So the CPU takes SmolLM2's short prompts (19 ms rather than 32) and
-Whisper's decoder (5 ms a token rather than 9.9), and the NPU the rest.
-The search takes 1 ms for SmolLM2 and 20 to 40 for Whisper's encoder.
+| | NPU | CPU |
+|---|---|---|
+| SmolLM2 `int8`, a token | 6.8 ms | 6.4 |
+| SmolLM2 `int8`, 5 tokens of prompt | 32 | 19 |
+| SmolLM2 `int8`, 561 tokens of prompt | 250 | 546 |
+| Whisper base, encoder, 1500 frames, `bf16` | 260 | 462 |
+| Whisper base, decoder, a token | 9.9 | 5.3 |
+
+So short prompts and Whisper's decoder are sooner on the CPU, and the NPU
+takes them all the same.
 
 Done: biases of GEMMs on AIE2 in their products, which stream to the cores'
 memory once and add to the products of each token. A task streams three

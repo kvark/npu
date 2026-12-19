@@ -158,9 +158,8 @@ pub(crate) struct Backend {
     changed: Cell<(usize, usize)>,
     /// Where receipts go in the pool.
     receipt: usize,
-    /// Per-graph lowering and segments, or `None` when the CPU runs the whole
-    /// entry while another entry uses the NPU.
-    entries: Vec<Option<EntryBackend>>,
+    /// The lowering and segments of each graph.
+    entries: Vec<EntryBackend>,
     timing: Option<Timing>,
     /// The `(entry, segment)` running, when it is done, and the array until then.
     running: Option<(usize, usize, SyncPoint, Turn)>,
@@ -507,18 +506,16 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
 }
 
 /// The lowering of a graph whose values take `pool_size` bytes, allocating
-/// weights from `weights`, with the nodes of `host` on the CPU.
+/// weights from `weights`: the NPU takes every node that it can.
 fn lowering(
     graph: &Graph,
     pool_size: usize,
     weights: &mut lower::WeightPool,
     routines: &[u32],
     arch: Arch,
-    host: HashSet<NodeId>,
 ) -> Lowerer {
     let lower = |weights: &mut lower::WeightPool, refused| {
-        let host = host.clone();
-        let mut lowerer = Lowerer::new(graph, pool_size, weights, routines, arch, host, refused);
+        let mut lowerer = Lowerer::new(graph, pool_size, weights, routines, arch, refused);
         lowerer.take_full_attention(graph);
         let offsets = vec![0; graph.nodes().len()];
         let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
@@ -543,294 +540,38 @@ fn lowering(
     lower(weights, refused)
 }
 
-/// Whether a value's crossing status counts toward host<->NPU sync bytes.
-fn synced_value(graph: &Graph, id: NodeId) -> bool {
-    !matches!(
-        graph.node(id).op,
-        Op::Parameter { .. } | Op::Constant { .. } | Op::State { .. }
-    )
-}
-
-/// About how long a run takes as `lowerer` places its nodes, with the CPU's
-/// seconds by `weight`: segments of the NPU and steps of the CPU in turn,
-/// and the values that go between them.
-#[cfg_attr(not(test), allow(dead_code))]
-fn estimate(graph: &Graph, lowerer: &Lowerer, weight: f64, cost: &lower::Cost) -> f64 {
-    let count = graph.nodes().len();
-    let offsets = vec![0; count];
-    let (mut on_npu, mut seconds, mut open) = (vec![false; count], 0.0, false);
-    for id in 0..count as NodeId {
-        match lowerer.lower(graph, &offsets, id, &|_| 0) {
-            Lowered::Npu(operations) => {
-                if !open {
-                    seconds += cost.segment;
-                    open = true;
-                }
-                let macs = lowerer.macs(graph, id) / operations.len() as f64;
-                seconds += operations
-                    .iter()
-                    .map(|o| o.seconds(macs, cost))
-                    .sum::<f64>();
-                on_npu[id as usize] = true;
-            }
-            Lowered::Absorbed => on_npu[id as usize] = true,
-            Lowered::Cpu if graph.node(id).op.computes() => {
-                seconds += weight * crate::cpu::seconds(graph, id);
-                open = false;
-            }
-            Lowered::Cpu => {}
-        }
-    }
-    let mut crossing = vec![false; count];
-    let takers = (0..count as NodeId).filter(|&id| graph.node(id).op.computes());
-    for id in takers {
-        for &input in &graph.node(id).inputs {
-            let value = lower::source(graph, input);
-            if synced_value(graph, value) && on_npu[value as usize] != on_npu[id as usize] {
-                crossing[value as usize] = true;
-            }
-        }
-    }
-    for &output in graph.outputs() {
-        let value = lower::source(graph, output);
-        let state = matches!(graph.node(value).op, Op::Write);
-        crossing[value as usize] |= on_npu[value as usize] && !state;
-    }
-    let bytes: usize = (0..count)
-        .filter(|&id| crossing[id])
-        .map(|id| graph.node(id as NodeId).ty.size())
-        .sum();
-    seconds + bytes as f64 / cost.sync
-}
-
-/// The nodes that run on the CPU though the NPU takes them, by the
-/// estimates of both, plus the initial lowering (reused when `host` is empty),
-/// or `None` for the CPU to take all. Segments go to the CPU one at a time,
-/// in order, each if the estimate of the run drops.
-fn place(
-    graph: &Graph,
-    arch: Arch,
-    cost: &lower::Cost,
-    desc: &crate::SessionDesc,
-) -> Option<(HashSet<NodeId>, Lowerer)> {
-    let weight = desc.cpu_weight as f64;
-    let first = lowering(
-        graph,
-        0,
-        &mut lower::WeightPool::default(),
-        &[0; core::ROUTINES],
-        arch,
-        HashSet::new(),
-    );
-    if weight.is_infinite() {
-        return Some((HashSet::new(), first));
-    }
-    let count = graph.nodes().len();
-    let offsets = vec![0; count];
-    struct SegCost {
-        nodes: Vec<NodeId>,
-        npu_seconds: f64,
-        cpu_seconds: f64,
-    }
-    let mut on_npu = vec![false; count];
-    let mut segments: Vec<SegCost> = Vec::new();
-    let mut cur_nodes: Vec<NodeId> = Vec::new();
-    let mut cur_npu = 0.0;
-    let mut cur_cpu = 0.0;
-    let mut open = false;
-    let mut base_seconds = 0.0;
-    for id in 0..count as NodeId {
-        match first.lower(graph, &offsets, id, &|_| 0) {
-            Lowered::Npu(operations) => {
-                if !open {
-                    cur_npu += cost.segment;
-                    open = true;
-                }
-                let macs = first.macs(graph, id) / operations.len() as f64;
-                cur_npu += operations
-                    .iter()
-                    .map(|o| o.seconds(macs, cost))
-                    .sum::<f64>();
-                cur_cpu += weight * crate::cpu::seconds(graph, id);
-                on_npu[id as usize] = true;
-                cur_nodes.push(id);
-            }
-            Lowered::Absorbed => {
-                cur_cpu += weight * crate::cpu::seconds(graph, id);
-                on_npu[id as usize] = true;
-                cur_nodes.push(id);
-            }
-            Lowered::Cpu if graph.node(id).op.computes() => {
-                base_seconds += weight * crate::cpu::seconds(graph, id);
-                if open {
-                    segments.push(SegCost {
-                        nodes: std::mem::take(&mut cur_nodes),
-                        npu_seconds: std::mem::take(&mut cur_npu),
-                        cpu_seconds: std::mem::take(&mut cur_cpu),
-                    });
-                    open = false;
-                } else {
-                    cur_nodes.clear();
-                    cur_cpu = 0.0;
-                }
-            }
-            Lowered::Cpu => {}
-        }
-    }
-    if open {
-        segments.push(SegCost {
-            nodes: cur_nodes,
-            npu_seconds: cur_npu,
-            cpu_seconds: cur_cpu,
-        });
-    }
-
-    // Precompute consumers and output-read flags so each segment move
-    // evaluates its sync-byte delta in O(|segment|) without re-lowering.
-    let mut consumers: Vec<Vec<NodeId>> = vec![Vec::new(); count];
-    for id in (0..count as NodeId).filter(|&id| graph.node(id).op.computes()) {
-        for &input in &graph.node(id).inputs {
-            let value = lower::source(graph, input);
-            if synced_value(graph, value) {
-                consumers[value as usize].push(id);
-            }
-        }
-    }
-    let mut read_output = vec![false; count];
-    for &output in graph.outputs() {
-        let value = lower::source(graph, output);
-        if !matches!(graph.node(value).op, Op::Write) {
-            read_output[value as usize] = true;
-        }
-    }
-    let is_crossing = |v: NodeId, on_npu: &[bool]| -> bool {
-        let side = on_npu[v as usize];
-        (read_output[v as usize] && side)
-            || consumers[v as usize]
-                .iter()
-                .any(|&u| on_npu[u as usize] != side)
-    };
-    let initial_sync: usize = (0..count as NodeId)
-        .filter(|&v| is_crossing(v, &on_npu))
-        .map(|v| graph.node(v).ty.size())
-        .sum();
-    let npu_total: f64 = segments.iter().map(|s| s.npu_seconds).sum();
-    let mut best = base_seconds + npu_total + initial_sync as f64 / cost.sync;
-    let computing = (0..count as NodeId).filter(|&id| graph.node(id).op.computes());
-    let cpu = weight
-        * computing
-            .map(|id| crate::cpu::seconds(graph, id))
-            .sum::<f64>();
-    log::info!(
-        "Estimates: {:.2} ms with the NPU, {:.2} on the CPU",
-        best * 1e3,
-        cpu * 1e3
-    );
-    if cpu <= best {
-        return None;
-    }
-
-    let mut host = HashSet::new();
-    let mut touched = Vec::new();
-    let seg_count = segments.len();
-    let mut moved = 0usize;
-    for seg in segments {
-        touched.clear();
-        for &id in &seg.nodes {
-            touched.push(id);
-            for &input in &graph.node(id).inputs {
-                let value = lower::source(graph, input);
-                if synced_value(graph, value) {
-                    touched.push(value);
-                }
-            }
-        }
-        touched.sort_unstable();
-        touched.dedup();
-        let before: usize = touched
-            .iter()
-            .copied()
-            .filter(|&v| is_crossing(v, &on_npu))
-            .map(|v| graph.node(v).ty.size())
-            .sum();
-        for &id in &seg.nodes {
-            on_npu[id as usize] = false;
-        }
-        let after: usize = touched
-            .iter()
-            .copied()
-            .filter(|&v| is_crossing(v, &on_npu))
-            .map(|v| graph.node(v).ty.size())
-            .sum();
-        let candidate =
-            best - seg.npu_seconds + seg.cpu_seconds + (after as f64 - before as f64) / cost.sync;
-        if candidate < best {
-            best = candidate;
-            host.extend(seg.nodes);
-            moved += 1;
-        } else {
-            for &id in &seg.nodes {
-                on_npu[id as usize] = true;
-            }
-        }
-    }
-    if moved < seg_count {
-        Some((host, first))
-    } else {
-        None
-    }
-}
-
-/// What [`Backend::prepare`] finds that [`Backend::new`] takes: for each
-/// graph, the nodes that the CPU keeps, or `None` if it takes them all; or
+/// What [`Backend::prepare`] finds that [`Backend::new`] takes: nothing, or
 /// why the CPU takes all of every graph.
-pub(crate) type Prepared = Result<Vec<Option<HashSet<NodeId>>>, Fallback>;
+pub(crate) type Prepared = Result<(), Fallback>;
 
 impl Backend {
-    /// Places the nodes of each graph, and finds the parameters the device
-    /// keeps elsewhere, which need no space in the pool: matrices that only
-    /// the NPU reads, from its copies in the weights.
+    /// Finds the parameters the device keeps elsewhere, which need no space
+    /// in the pool: matrices that only the NPU reads, from its copies in the
+    /// weights. Or says why no NPU takes the graphs.
     pub(crate) fn prepare(
         graphs: &[Graph],
-        desc: &crate::SessionDesc,
+        _desc: &crate::SessionDesc,
     ) -> (Vec<Vec<NodeId>>, Prepared) {
-        let none = |fallback| (vec![Vec::new(); graphs.len()], Err(fallback));
+        let none = |why: &str| {
+            let fallback = Fallback::NoNpu(why.into());
+            (vec![Vec::new(); graphs.len()], Err(fallback))
+        };
         // The NPU that a context takes, unopened: if it goes unused after
         // all, so does this.
         let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
-            return none(Fallback::NoNpu("no AMD NPU this code is for".into()));
+            return none("no AMD NPU this code is for");
         };
-        let cost = lower::Cost::for_device(arch, None);
-        let placed: Vec<Option<(HashSet<NodeId>, Lowerer)>> =
-            graphs.iter().map(|g| place(g, arch, &cost, desc)).collect();
-        if placed.iter().all(Option::is_none) {
-            return none(Fallback::Estimated);
-        }
         let mut unstored = Vec::with_capacity(graphs.len());
-        let mut hosts = Vec::with_capacity(graphs.len());
-        for (graph, entry) in graphs.iter().zip(placed) {
-            let Some((host, first)) = entry else {
-                unstored.push(Vec::new());
-                hosts.push(None);
-                continue;
-            };
-            let lowerer = if host.is_empty() {
-                first
-            } else {
-                lowering(
-                    graph,
-                    0,
-                    &mut lower::WeightPool::default(),
-                    &[0; core::ROUTINES],
-                    arch,
-                    host.clone(),
-                )
-            };
+        for graph in graphs {
+            let weights = &mut lower::WeightPool::default();
+            let lowerer = lowering(graph, 0, weights, &[0; core::ROUTINES], arch);
             let offsets = vec![0; graph.nodes().len()];
+            let lowered: Vec<Lowered> = (0..graph.nodes().len() as NodeId)
+                .map(|id| lowerer.lower(graph, &offsets, id, &|_| 0))
+                .collect();
             let cpu = |&id: &NodeId| {
-                let lowered = lowerer.lower(graph, &offsets, id, &|_| 0);
-                graph.node(id).op.computes() && matches!(lowered, Lowered::Cpu)
+                graph.node(id).op.computes() && matches!(lowered[id as usize], Lowered::Cpu)
             };
             let read: HashSet<NodeId> = (0..graph.nodes().len() as NodeId)
                 .filter(cpu)
@@ -840,21 +581,20 @@ impl Backend {
                 .collect();
             let placed_params = lowerer.placements.keys().copied();
             unstored.push(placed_params.filter(|id| !read.contains(id)).collect());
-            hosts.push(Some(host));
         }
-        (unstored, Ok(hosts))
+        (unstored, Ok(()))
     }
 
     /// Sets up the NPU for `graphs` whose values are at `all_offsets` in a
     /// shared pool of `pool_size` bytes, or says why the CPU runs them.
     pub(crate) fn new(
         graphs: &[Graph],
-        hosts: Prepared,
+        prepared: Prepared,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
     ) -> Result<(Self, Vec<Vec<Step>>), Fallback> {
-        let hosts = hosts?;
+        prepared?;
         let context = Context::init(ContextDesc::default())
             .map_err(|e| Fallback::NoNpu(format!("the AMD NPU does not open: {e:?}")))?;
         let array = &context.capabilities().array;
@@ -877,7 +617,7 @@ impl Backend {
         let bit = |id: u32| 1 << id;
         let (load, times) = (bit(core::command::LOAD), bit(core::command::TIMES));
 
-        // First pass: lower each NPU entry, accumulating pool extensions
+        // First pass: lower each entry, accumulating pool extensions
         // (tables/halves) and sharing packed weights in one `WeightPool`.
         struct Staged {
             lowerer: Lowerer,
@@ -887,18 +627,9 @@ impl Backend {
         let mut next_pool = pool_size;
         let mut weight_pool = lower::WeightPool::default();
         let mut plans: Vec<Vec<Step>> = Vec::with_capacity(graphs.len());
-        let mut staged: Vec<Option<Staged>> = Vec::with_capacity(graphs.len());
-        for ((graph, offsets), host) in graphs.iter().zip(all_offsets).zip(hosts) {
-            let Some(host) = host else {
-                let plan = (0..graph.nodes().len() as NodeId)
-                    .filter(|&id| graph.node(id).op.computes())
-                    .map(Step::Cpu)
-                    .collect();
-                plans.push(plan);
-                staged.push(None);
-                continue;
-            };
-            let mut lowerer = lowering(graph, next_pool, &mut weight_pool, &routines, arch, host);
+        let mut staged: Vec<Staged> = Vec::with_capacity(graphs.len());
+        for (graph, offsets) in graphs.iter().zip(all_offsets) {
+            let mut lowerer = lowering(graph, next_pool, &mut weight_pool, &routines, arch);
             let kernels = lowerer.kernels(graph) | load | times;
             let paired = kernels & bit(core::command::FULL_ATTENTION) != 0;
             if paired && !core::fits(desc, arch, kernels) {
@@ -935,11 +666,11 @@ impl Backend {
                 }
             }
             plans.push(plan);
-            staged.push(Some(Staged {
+            staged.push(Staged {
                 lowerer,
                 segments,
                 rounded,
-            }));
+            });
         }
 
         // Vectors are read in whole chunks, past their end, then receipts,
@@ -951,7 +682,7 @@ impl Backend {
             cycles: vec![0; CORES * core::timing::WORDS],
         });
         let counts = timing.as_ref().map(|t| (t.offset, t.last.len() * 4));
-        for entry in staged.iter_mut().flatten() {
+        for entry in staged.iter_mut() {
             for segment in entry.segments.iter_mut() {
                 let times = counts.map(|(offset, _)| lower::times(offset));
                 segment.extend(times.map(|operation| (0, false, vec![operation])));
@@ -976,14 +707,10 @@ impl Backend {
             planned: Vec<Vec<Planned>>,
             kernels: u32,
         }
-        let mut planned_entries: Vec<Option<PlannedEntry>> = Vec::with_capacity(graphs.len());
+        let mut planned_entries: Vec<PlannedEntry> = Vec::with_capacity(graphs.len());
         for (((graph, offsets), plan), entry) in
             graphs.iter().zip(all_offsets).zip(&plans).zip(&staged)
         {
-            let Some(ref entry) = *entry else {
-                planned_entries.push(None);
-                continue;
-            };
             let range = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
             let cpu_steps = plan.iter().filter_map(|step| match *step {
                 Step::Cpu(id) => Some(id),
@@ -1010,20 +737,17 @@ impl Backend {
             let loads =
                 (planned.iter().flatten()).flat_map(|p| p.loads.iter().map(|(load, _)| load));
             let kernels = lower::kernels(operations.iter().flatten().copied().chain(loads));
-            planned_entries.push(Some(PlannedEntry {
+            planned_entries.push(PlannedEntry {
                 host_written,
                 run_read,
                 planned,
                 kernels,
-            }));
+            });
         }
 
         // Share one core program across all entries when their combined
         // kernels fit, avoiding reloads when switching between entries.
-        let union_kernels: u32 = planned_entries
-            .iter()
-            .flatten()
-            .fold(0, |acc, e| acc | e.kernels);
+        let union_kernels: u32 = planned_entries.iter().fold(0, |acc, e| acc | e.kernels);
         let shared_program = core::fits(desc, arch, union_kernels);
 
         let mut array = Turn::take();
@@ -1078,10 +802,6 @@ impl Backend {
         let mut entries = Vec::with_capacity(graphs.len());
         let mut total_segments = 0;
         for (entry, planned_entry) in staged.into_iter().zip(planned_entries) {
-            let (Some(entry), Some(planned_entry)) = (entry, planned_entry) else {
-                entries.push(None);
-                continue;
-            };
             let segments: Vec<Segment> = (entry
                 .segments
                 .iter()
@@ -1141,12 +861,12 @@ impl Backend {
                     (idx, SESSIONS.fetch_add(1, Ordering::Relaxed))
                 }
             };
-            entries.push(Some(EntryBackend {
+            entries.push(EntryBackend {
                 setup_index,
                 setup_id,
                 lowerer: entry.lowerer,
                 segments,
-            }));
+            });
         }
 
         let backend = Self {
@@ -1199,10 +919,7 @@ impl Backend {
 
     /// Why the CPU runs a node.
     pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> Fallback {
-        match self.entries[entry] {
-            Some(ref e) => e.lowerer.refusal(graph, id),
-            None => Fallback::Estimated,
-        }
+        self.entries[entry].lowerer.refusal(graph, id)
     }
 
     /// Updates the NPU's copies of a parameter: blocks of 16 rows, in
@@ -1211,9 +928,7 @@ impl Backend {
     /// scales. Those of GEMMs go a chunk a step, with the scales of `int8`
     /// rows in every step: on AIE2, `int8` ones in `bf16`.
     pub(crate) fn set_parameter(&self, entry: usize, graph: &Graph, id: NodeId, data: &[u8]) {
-        let Some(ref entry) = self.entries[entry] else {
-            return;
-        };
+        let entry = &self.entries[entry];
         let Some(placements) = entry.lowerer.placements.get(&id) else {
             return;
         };
@@ -1411,7 +1126,7 @@ impl Backend {
         offsets: &[usize],
         pos: &dyn Fn(NodeId) -> usize,
     ) -> Ahead {
-        let e = self.entries[entry].as_ref().unwrap();
+        let e = &self.entries[entry];
         let positions = RefCell::new(Vec::new());
         let read = |id: NodeId| {
             let value = pos(id);
@@ -1453,7 +1168,7 @@ impl Backend {
         assert!(self.running.is_none(), "A segment is running");
         let pool = self.pool.data();
         let pos = |id: NodeId| unsafe { *(pool.add(offsets[id as usize]) as *const u32) } as usize;
-        let e = self.entries[entry].as_ref().unwrap();
+        let e = &self.entries[entry];
         for table in &e.lowerer.tables {
             let half = table.dim / 2;
             let data = unsafe {
@@ -1467,13 +1182,11 @@ impl Backend {
             self.flush(table.offset, table.dim * 4);
         }
         // Lowered as the last run went, if at these positions.
-        let ahead = (self.entries[entry].as_mut().unwrap().segments[index]
-            .ahead
-            .take())
-        .filter(|a| a.positions.iter().all(|&(id, value)| pos(id) == value));
+        let ahead = (self.entries[entry].segments[index].ahead.take())
+            .filter(|a| a.positions.iter().all(|&(id, value)| pos(id) == value));
         let lowered =
             ahead.unwrap_or_else(|| self.lower_dynamic(entry, index, graph, offsets, &pos));
-        let e = self.entries[entry].as_ref().unwrap();
+        let e = &self.entries[entry];
         let segment = &e.segments[index];
         for (dynamic, new) in segment.dynamic.iter().zip(&lowered.words) {
             let words = &dynamic.words;
@@ -1526,7 +1239,7 @@ impl Backend {
         // The next run is likely at the next positions.
         if lowered.positions.iter().all(|&(_, value)| value + 1 < most) {
             let next = self.lower_dynamic(entry, index, graph, offsets, &|id| pos(id) + 1);
-            self.entries[entry].as_mut().unwrap().segments[index].ahead = Some(next);
+            self.entries[entry].segments[index].ahead = Some(next);
         }
         self.running = Some((entry, index, sync_point, array));
         Ok(())
@@ -1547,7 +1260,7 @@ impl Backend {
         }
         drop(array);
         let pool = self.pool.data();
-        let segment = &self.entries[entry].as_ref().unwrap().segments[index];
+        let segment = &self.entries[entry].segments[index];
         let sync = |&(offset, size): &Range| {
             let piece = self.pool.at(offset as u64);
             (self.context)
@@ -1594,7 +1307,7 @@ impl Drop for Backend {
     fn drop(&mut self) {
         self.context.destroy_command_encoder(&mut self.encoder);
         self.context.destroy_hw_context(self.hw);
-        for entry in self.entries.drain(..).flatten() {
+        for entry in self.entries.drain(..) {
             for segment in entry.segments {
                 self.context.destroy_buffer(segment.instructions);
             }
@@ -1625,7 +1338,6 @@ mod tests {
             &mut lower::WeightPool::default(),
             &[0; core::ROUTINES],
             arch,
-            HashSet::new(),
         );
         let range = |id: NodeId| (offsets[id as usize], graph.node(id).ty.size());
         let mut host: Vec<Range> = graph.outputs().iter().copied().map(range).collect();
@@ -1763,50 +1475,5 @@ mod tests {
         let (plan, loads) = encode(&g, Arch::Aie2, &[0]);
         assert_eq!(plan, "cncnnnnn");
         assert_eq!(loads[0], loads[1]);
-    }
-
-    #[test]
-    fn cost_scaling_and_fast_placement() {
-        let aie2 = lower::Cost::for_device(Arch::Aie2, None);
-        let aie2p = lower::Cost::for_device(Arch::Aie2p, None);
-        assert!((aie2.macs - 3.5e11).abs() < 1.0);
-        assert!(aie2p.macs > 3.0 * aie2.macs);
-        let half = lower::Cost::for_device(Arch::Aie2, Some(514));
-        assert!((half.macs - aie2.macs * 0.5).abs() < 1e6);
-
-        // Multi-segment graph with one tiny NPU segment (better on CPU) and
-        // one large GEMM segment (better on NPU): fast O(N) placement must
-        // match brute-force re-lowering with `estimate`.
-        let mut g = Graph::new();
-        let small_x = g.input("sx", TensorType::f32(&[1, 64]));
-        let small_w = g.parameter("sw", TensorType::new(&[64, 64], DType::BF16));
-        let s = g.matmul_bt(small_x, small_w);
-        let s = g.unary(Unary::Erf, s);
-        let big_x = g.input("bx", TensorType::f32(&[128, 576]));
-        let big_w = g.parameter("bw", TensorType::new(&[1536, 576], DType::BF16));
-        let b = g.matmul_bt(big_x, big_w);
-        g.set_outputs(&[s, b]);
-
-        let desc = crate::SessionDesc::default();
-        let (fast_host, _) = place(&g, Arch::Aie2, &aie2, &desc).unwrap();
-        // Verify fast_host moved the small matmul to CPU and kept the large GEMM on NPU.
-        assert!(fast_host.contains(&2), "small matmul should move to CPU");
-        assert!(!fast_host.contains(&6), "large GEMM should stay on NPU");
-
-        // Compare against brute-force `estimate` on every segment.
-        let lower_with = |h: HashSet<NodeId>| {
-            lowering(
-                &g,
-                0,
-                &mut lower::WeightPool::default(),
-                &[0; core::ROUTINES],
-                Arch::Aie2,
-                h,
-            )
-        };
-        let weight = desc.cpu_weight as f64;
-        let base = estimate(&g, &lower_with(HashSet::new()), weight, &aie2);
-        let moved_small = estimate(&g, &lower_with(fast_host.clone()), weight, &aie2);
-        assert!(moved_small < base);
     }
 }
