@@ -1,7 +1,7 @@
 //! Whisper, in the npu IR: an encoder of the spectrogram, and a decoder
 //! of text that attends to it, one token per run.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use npu::{DType, Graph, NodeId, Session, SessionDesc, TensorType};
 use serde_json::Value;
@@ -315,7 +315,8 @@ impl Whisper {
     /// Writes the model of `from` into `to`, its weights in the types its
     /// session takes; see [`crate::weights::convert`].
     pub fn save(&self, from: &Path, to: &Path) -> Result<(), String> {
-        crate::weights::convert(from, to, &[&self.model], &[POSITIONS])
+        let graphs = crate::weights::graphs(&self.model);
+        crate::weights::convert(from, to, &graphs, &[POSITIONS], &HashMap::new())
     }
 
     /// Seconds of audio it hears at most.

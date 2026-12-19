@@ -1,11 +1,14 @@
 //! Asks the assistant the question of a WAV file, or one typed.
 //!
 //! Usage: assistant [--cpu] [--int8] [--hear] [--live] [--frames N]
-//!        [--save DIR] <whisper-dir> <chat-dir> <question.wav | "typed question">...
+//!        [--save DIR] [--quantize TEXT] <whisper-dir> <chat-dir>
+//!        <question.wav | "typed question">...
 //!
 //! With `--save`, it writes the models into `DIR`, each weight in the type
 //! its session takes, as the app on a phone would rather load them: with
-//! `--int8`, the chat model's matrices take half the room.
+//! `--int8`, the chat model's matrices take half the room. With `--quantize`
+//! too, those matrices are rounded to 4 bits, by what the text of the file
+//! `TEXT` makes of their inputs, and the chat model it then asks is that one.
 //!
 //! With `--hear`, it only hears WAV files, printing each file's name, its
 //! language and its text, a line each.
@@ -32,7 +35,8 @@ fn main() {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |name: &str| (args.iter().position(|a| a == name)).map(|i| &args[i + 1]);
     let frames = value("--frames").map_or(1500, |f| f.parse().expect("--frames"));
-    let valued = |i: usize| i > 0 && ["--frames", "--save"].contains(&args[i - 1].as_str());
+    let valued =
+        |i: usize| i > 0 && ["--frames", "--save", "--quantize"].contains(&args[i - 1].as_str());
     // Arguments, each with whether --live came before it.
     let rest: Vec<(&String, bool)> = (args.iter().enumerate())
         .filter(|&(i, a)| !a.starts_with("--") && !valued(i))
@@ -41,33 +45,49 @@ fn main() {
     let [(whisper, _), (chat, _), questions @ ..] = &rest[..] else {
         eprintln!(
             "Usage: assistant [--cpu] [--int8] [--hear] [--live] [--frames N] [--save DIR] \
-             <whisper-dir> <chat-dir> <question.wav | \"typed question\">..."
+             [--quantize TEXT] <whisper-dir> <chat-dir> <question.wav | \"typed question\">..."
         );
         std::process::exit(2);
     };
+    let failed = |e: String| -> ! {
+        eprintln!("{e}");
+        std::process::exit(1)
+    };
+    // The chat model rounded to 4 bits, where --save has it.
+    let rounded = value("--quantize").map(|text| {
+        let Some(dir) = value("--save") else {
+            failed("--quantize writes the model where --save says".into())
+        };
+        let to = Path::new(dir).join(Path::new(chat).file_name().unwrap_or_default());
+        let (start, cpu) = (Instant::now(), flag("--cpu"));
+        let progress =
+            |layer: usize, layers: usize| eprint!("\rRounding layer {layer} of {layers}");
+        let done = assistant::qwen::quantize(Path::new(chat), Path::new(text), &to, cpu, progress);
+        done.unwrap_or_else(|e| failed(e));
+        eprintln!("\rRounded {chat} to 4 bits in {:.0?}", start.elapsed());
+        to
+    });
     let start = Instant::now();
     let loaded = Assistant::load(
         Path::new(whisper),
-        Path::new(chat),
+        rounded.as_deref().unwrap_or(Path::new(chat)),
         frames,
         flag("--int8"),
         flag("--cpu"),
     );
-    let mut assistant = loaded.unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1)
-    });
+    let mut assistant = loaded.unwrap_or_else(|e| failed(e));
     eprintln!(
         "Loaded in {:.1?}, on the NPU: {}",
         start.elapsed(),
         assistant.on_npu()
     );
     if let Some(dir) = value("--save") {
-        let saved = assistant.save(Path::new(whisper), Path::new(chat), Path::new(dir));
-        saved.unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1)
-        });
+        let (whisper, dir) = (Path::new(whisper), Path::new(dir));
+        let saved = match rounded {
+            Some(_) => assistant.save_whisper(whisper, dir),
+            None => assistant.save(whisper, Path::new(chat), dir),
+        };
+        saved.unwrap_or_else(|e| failed(e));
     }
     let print = |text: &str| {
         print!("{text}");
