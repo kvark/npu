@@ -637,8 +637,9 @@ fn relus() {
 /// the host writes, of 3 x 3 and 1 x 1 windows, strided or not, with zeros
 /// or not, of lines longer than a group of tokens, of rows of windows
 /// longer than the steps of a part, of columns not a multiple of 64, and of
-/// an image that a GEMM writes for them alone. The CPU makes those of an
-/// image that the NPU makes otherwise.
+/// an image that a GEMM writes for them alone, and of lines past what a
+/// buffer descriptor wraps. The CPU makes those of an image that the NPU
+/// makes otherwise.
 #[test]
 fn windows() {
     let mut g = Graph::new();
@@ -691,12 +692,23 @@ fn windows() {
     let after = conv(&mut g, made, "after", [3, 3], [1, 1], [1, 1]);
     let after = g.add(r, after);
     let after = g.unary(Unary::Relu, after);
+    // A line past 1023 tokens, which no group of tokens crosses: of the
+    // host, and one that a GEMM writes.
+    let wide = g.input("wide", TensorType::f32(&[1100, 64]));
+    let ww = weights(&mut g, "ww", 3 * 64);
+    let wide = g.im2col(wide, 3, 1);
+    let wide = g.matmul_bt(wide, ww);
+    let x4 = g.input("x4", TensorType::f32(&[1100, 64]));
+    let w4 = weights(&mut g, "w4", 64);
+    let made = g.matmul_bt(x4, w4);
+    let made = g.reshape(made, &[1, 1, 1100, rows]);
+    let wider = conv(&mut g, made, "wider", [1, 3], [1, 1], [0, 1]);
     // An image that the NPU makes, not by a GEMM: the CPU makes windows.
     let small = g.input("small", TensorType::f32(&[1, 4, 4, 32]));
     let small = g.unary(Unary::Relu, small);
     let small = conv(&mut g, small, "wsmall", [3, 3], [1, 1], [1, 1]);
     let outputs = [
-        same, strided, unpadded, down, plain, long, deep, line, after, small,
+        same, strided, unpadded, down, plain, long, deep, line, after, wide, wider, small,
     ];
     g.set_outputs(&outputs);
     compare(g, 1, 2e-2);

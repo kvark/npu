@@ -334,7 +334,8 @@ fn windows_input(
     Input {
         rows: Some((x_row, windows.stride[1] * image.pixel(), count)),
         repeat: Some((x_row, steps)),
-        lines: Some((width, windows.stride[0] * image.line())),
+        // A piece of a line goes as rows of any count do.
+        lines: (j + count > width).then_some((width, windows.stride[0] * image.line())),
         ..input(
             ARG_POOL,
             at + image.at(n, pixel) + x * x_row,
@@ -2300,7 +2301,12 @@ impl Context<'_> {
                 command.extend(norm.map_or([0; 3], |(_, words)| words));
                 command.push(flags | (bias_chunks as u32) << core::gemm::BIAS_SHIFT);
                 let end = start + units * core::BLOCK;
-                // Rows of an image go to its pixels, past the zeros.
+                // Rows of an image go to its pixels, past the zeros: in
+                // lines, unless they are a piece of one.
+                let lines = image.and_then(|(image, _)| {
+                    let w = image.shape[2];
+                    (first_token % w + count > w).then_some((w, image.line()))
+                });
                 let row_at = |at: usize, rows: usize| match image {
                     Some((image, half)) => {
                         let [_, h, w, _] = image.shape;
@@ -2326,7 +2332,7 @@ impl Context<'_> {
                     local: address,
                     apart,
                     partner: (halves == 2).then_some(padded),
-                    lines: image.map(|(image, _)| (image.shape[2], image.line())),
+                    lines,
                     outputs,
                     rows: count,
                 }
