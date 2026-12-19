@@ -397,13 +397,16 @@ pub enum Op {
     LayerNorm {
         eps: f32,
     },
-    /// Windows of `x [L, C]` for a convolution along `L`: row `t` of the
-    /// result `[L', kernel C]` holds rows `stride t - kernel / 2 ..` of `x`,
-    /// zeros past its ends, one after another. A convolution is then a
-    /// matrix product, by weights `[C', kernel, C]`.
+    /// Windows of `x [N, H, W, C]`, channels last, for a convolution over
+    /// `H` and `W`: row `(n, i, j)` of the result `[N OH OW, KH KW C]`
+    /// holds the pixels of `x` from `(stride[0] i, stride[1] j) - padding`,
+    /// a row of the window after another, zeros past the edges. `OH` and
+    /// `OW` are as [`Op::Conv`] gives them. A convolution is then a matrix
+    /// product, by weights `[O, KH, KW, C]`.
     Im2col {
-        kernel: usize,
-        stride: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
     },
     /// Rotary position embedding of `x [T, H, D]` in the "rotate half" form,
     /// for positions `pos[0] + t`.
@@ -784,16 +787,21 @@ impl Graph {
                         ));
                     }
                 }
-                Op::Im2col { kernel, stride } => {
+                Op::Im2col {
+                    kernel,
+                    stride,
+                    padding,
+                } => {
                     expect(1)?;
                     let x = self.ty(node.inputs[0]);
-                    let &[l, c] = &x.shape[..] else {
-                        return err(format!("im2col input must be [L, C], got {x}"));
+                    let &[n, h, w, c] = &x.shape[..] else {
+                        return err(format!("im2col input must be [N, H, W, C], got {x}"));
                     };
-                    let rows = check_window(l, kernel, stride, kernel / 2)?;
+                    let oh = check_window(h, kernel[0], stride[0], padding[0])?;
+                    let ow = check_window(w, kernel[1], stride[1], padding[1])?;
                     if !x.dtype.is_float()
                         || node.ty.dtype != x.dtype
-                        || shape != [rows, kernel * c]
+                        || shape != [n * oh * ow, kernel[0] * kernel[1] * c]
                     {
                         return err(format!("invalid im2col output {}", node.ty));
                     }
@@ -1097,17 +1105,43 @@ impl Graph {
         self.unary(Unary::Gelu, x)
     }
 
-    /// See [`Op::Im2col`].
+    /// Windows of `x [L, C]` for a convolution along `L`, padded by
+    /// `kernel / 2`: row `t` of the result `[L', kernel C]` holds rows
+    /// `stride t - kernel / 2 ..` of `x`, zeros past its ends, one after
+    /// another. A convolution is then a matrix product, by weights
+    /// `[C', kernel, C]`. See [`Op::Im2col`].
     #[track_caller]
     pub fn im2col(&mut self, x: NodeId, kernel: usize, stride: usize) -> NodeId {
         let &[l, c] = self.shape(x) else {
             panic!("im2col input must be [L, C]")
         };
+        let x = self.reshape(x, &[1, 1, l, c]);
+        self.im2col_2d(x, [1, kernel], [1, stride], [0, kernel / 2])
+    }
+
+    /// See [`Op::Im2col`].
+    #[track_caller]
+    pub fn im2col_2d(
+        &mut self,
+        x: NodeId,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> NodeId {
+        let &[n, h, w, c] = self.shape(x) else {
+            panic!("im2col input must be [N, H, W, C], got {:?}", self.shape(x))
+        };
         let dtype = self.ty(x).dtype;
         assert!(dtype.is_float(), "im2col of float only, got {dtype:?}");
-        let rows = (l + 2 * (kernel / 2) - kernel) / stride + 1;
-        let ty = TensorType::new(&[rows, kernel * c], dtype);
-        self.add_node(Op::Im2col { kernel, stride }, &[x], ty)
+        let oh = Self::windows(h, kernel[0], stride[0], padding[0]);
+        let ow = Self::windows(w, kernel[1], stride[1], padding[1]);
+        let ty = TensorType::new(&[n * oh * ow, kernel[0] * kernel[1] * c], dtype);
+        let op = Op::Im2col {
+            kernel,
+            stride,
+            padding,
+        };
+        self.add_node(op, &[x], ty)
     }
 
     pub fn add(&mut self, a: NodeId, b: NodeId) -> NodeId {

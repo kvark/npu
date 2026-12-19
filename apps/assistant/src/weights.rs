@@ -2,7 +2,9 @@
 //! to the types of a graph's parameters.
 //!
 //! A matrix of `int8` is its integers, `I8` under its name, and the scales
-//! of its rows, `F32` under its name with `.scales`.
+//! of its rows, `F32` under its name with `.scales`. A matrix of 4 bits is
+//! its indices, `U8` under its name with half the columns, the scales
+//! likewise, and its palette, `BF16` under its name with `.palette`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -11,7 +13,7 @@ use std::{
     path::Path,
 };
 
-use npu::{Bf16, DType, F16, Op, Session, TensorType};
+use npu::{Bf16, DType, F16, Graph, Op, P4_PALETTE, Session, TensorType};
 use serde_json::Value;
 
 struct Tensor {
@@ -37,7 +39,7 @@ impl Tensor {
         let size = match dtype {
             "F32" => 4,
             "BF16" | "F16" => 2,
-            "I8" => 1,
+            "I8" | "U8" => 1,
             _ => 0,
         };
         let bytes = (shape.iter()).try_fold(size, |n: u64, &d| n.checked_mul(d as u64))?;
@@ -96,6 +98,11 @@ impl Weights {
             weights.files.push(file);
         }
         Ok(weights)
+    }
+
+    /// Whether tensor `name` is the indices of a matrix rounded to 4 bits.
+    pub fn rounded(&self, name: &str) -> bool {
+        self.tensors.get(name).is_some_and(|t| t.dtype == "U8")
     }
 
     /// The values of tensor `name` as `f32`, and its shape.
@@ -205,7 +212,12 @@ impl Weights {
             };
             let shape = (self.tensors.get(&tensor).map(|t| t.shape.clone()))
                 .ok_or_else(|| format!("no tensor '{tensor}'"))?;
-            if shape.iter().product::<usize>() != ty.num_elements() {
+            // Indices of 4 bits come two to a byte.
+            let stored = match ty.dtype {
+                DType::P4 => ty.num_elements() / 2,
+                _ => ty.num_elements(),
+            };
+            if shape.iter().product::<usize>() != stored {
                 return Err(format!("{name}: {shape:?} for {ty}"));
             }
             if shape.len() != 3 {
@@ -253,7 +265,20 @@ impl Weights {
                         })?;
                         session.set_bytes(&name, &bytes);
                     }
-                    DType::Q4 | DType::P4 => return Err(format!("{name}: 4-bit weights")),
+                    // The palette, the scales of all rows, then their indices.
+                    DType::P4 => {
+                        if self.tensors[&tensor].dtype != "U8" {
+                            return Err(format!("{name}: not rounded to 4 bits yet"));
+                        }
+                        let mut bytes = vec![0; ty.size()];
+                        let (palette, rest) = bytes.split_at_mut(2 * P4_PALETTE);
+                        let (scales, indices) = rest.split_at_mut(rest.len() - stored);
+                        self.raw(&format!("{tensor}.palette"), palette)?;
+                        self.raw(&format!("{tensor}.scales"), scales)?;
+                        self.raw(&tensor, indices)?;
+                        session.set_bytes(&name, &bytes);
+                    }
+                    DType::Q4 => return Err(format!("{name}: 4-bit weights")),
                     DType::U32 => return Err(format!("{name}: integer weights")),
                 }
                 continue;
@@ -295,15 +320,20 @@ impl Weights {
         Ok(())
     }
 
-    /// Writes the tensors that parameters of `sessions` take into the
+    /// Writes the tensors that parameters of `graphs` take into the
     /// safetensors file `path`, each in the type of its parameter, so that
     /// loading converts nothing, and the tensors of `read` as they are.
-    fn save(&mut self, sessions: &[&Session], read: &[&str], path: &Path) -> Result<(), String> {
+    /// Those of 4 bits are the ones of `rounded`, by name, or stay as they
+    /// are.
+    fn save(
+        &mut self,
+        graphs: &[&Graph],
+        read: &[&str],
+        rounded: &HashMap<String, Vec<u8>>,
+        path: &Path,
+    ) -> Result<(), String> {
         let mut types = HashMap::new();
-        for node in sessions
-            .iter()
-            .flat_map(|s| (0..s.entry_count()).flat_map(|e| s.graph_of(e).nodes()))
-        {
+        for node in graphs.iter().flat_map(|graph| graph.nodes()) {
             if let Op::Parameter { ref name } = node.op
                 && types
                     .insert(name.clone(), node.ty.dtype)
@@ -320,7 +350,7 @@ impl Weights {
         // Per tensor of the file: its name, type, shape and bytes, and the
         // tensor it comes from, with the type it is taken in.
         let mut entries = Vec::new();
-        let (mut written, mut scales_of) = (HashSet::new(), HashSet::new());
+        let (mut written, mut with_integers) = (HashSet::new(), HashSet::new());
         for name in names {
             if written.contains(&name) {
                 continue;
@@ -328,15 +358,44 @@ impl Weights {
             let tensor = &self.tensors[&name];
             let (shape, count) = (tensor.shape.clone(), tensor.shape.iter().product::<usize>());
             let rows = count / shape.last().copied().unwrap_or(1).max(1);
-            match types.get(&name).copied() {
+            let ty = types.get(&name).copied();
+            match ty {
                 Some(DType::Q8) if shape.len() == 2 => {
                     entries.push((name.clone(), "I8".into(), shape, count, Some(DType::Q8)));
                     let scales = format!("{name}.scales");
                     entries.push((scales.clone(), "F32".into(), vec![rows], rows * 4, None));
                     written.insert(scales.clone());
-                    scales_of.insert(scales);
+                    with_integers.insert(scales);
                 }
                 Some(DType::Q8) => return Err(format!("{name}: int8 of {shape:?}")),
+                Some(DType::P4) if shape.len() == 2 => {
+                    let parts = [format!("{name}.scales"), format!("{name}.palette")];
+                    let raw = |name: &String| {
+                        let tensor =
+                            (self.tensors.get(name)).ok_or(format!("no tensor '{name}'"))?;
+                        let bytes = (tensor.end - tensor.start) as usize;
+                        let (dtype, shape) = (tensor.dtype.clone(), tensor.shape.clone());
+                        Ok::<_, String>((name.clone(), dtype, shape, bytes, None))
+                    };
+                    match rounded.contains_key(&name) {
+                        true => {
+                            let indices = vec![rows, count / rows / 2];
+                            let [scales, palette] = parts.clone();
+                            let palette_shape = vec![P4_PALETTE];
+                            entries.push((name.clone(), "U8".into(), indices, count / 2, ty));
+                            entries.push((scales, "F32".into(), vec![rows], rows * 4, None));
+                            entries.push((palette, "BF16".into(), palette_shape, 32, None));
+                            with_integers.extend(parts.clone());
+                        }
+                        false if tensor.dtype == "U8" => {
+                            entries.push(raw(&name)?);
+                            entries.push(raw(&parts[0])?);
+                            entries.push(raw(&parts[1])?);
+                        }
+                        false => return Err(format!("{name}: not rounded to 4 bits yet")),
+                    }
+                    written.extend(parts);
+                }
                 Some(DType::Q4 | DType::P4) => return Err(format!("{name}: 4-bit weights")),
                 Some(DType::BF16) => entries.push((
                     name.clone(),
@@ -384,7 +443,7 @@ impl Weights {
             .map_err(error)?;
         file.write_all(&header).map_err(error)?;
         for (name, _, shape, bytes, ty) in entries {
-            if scales_of.contains(&name) {
+            if with_integers.contains(&name) {
                 // Written with their integers.
                 continue;
             }
@@ -396,7 +455,16 @@ impl Weights {
                 }
             };
             match ty {
-                Some(DType::Q4 | DType::P4) => return Err(format!("{name}: 4-bit weights")),
+                Some(DType::Q4) => return Err(format!("{name}: 4-bit weights")),
+                // As the tensor has them: the palette, the scales, then the
+                // indices, which go first.
+                Some(DType::P4) => {
+                    let (palette, rest) = rounded[&name].split_at(2 * P4_PALETTE);
+                    let (scales, indices) = rest.split_at(rest.len() - bytes);
+                    write(indices);
+                    write(scales);
+                    write(palette);
+                }
                 Some(DType::Q8) => {
                     let mut scales = Vec::new();
                     self.read_rows(&name, |values| {
@@ -444,11 +512,25 @@ impl Weights {
     }
 }
 
+/// The graphs of the entries of `session`.
+pub fn graphs(session: &Session) -> Vec<&Graph> {
+    (0..session.entry_count())
+        .map(|entry| session.graph_of(entry))
+        .collect()
+}
+
 /// Writes the model of `from` into `to`: the weights that parameters of
-/// `sessions` take, each in the type of its parameter, so that loading
-/// converts nothing; those of `read` as they are; and its other files. Not
-/// onto itself, whose files it reads as it writes.
-pub fn convert(from: &Path, to: &Path, sessions: &[&Session], read: &[&str]) -> Result<(), String> {
+/// `graphs` take, each in the type of its parameter, so that loading
+/// converts nothing; those of `read` as they are; and its other files.
+/// Weights of 4 bits are the ones of `rounded`, by name. Not onto itself,
+/// whose files it reads as it writes.
+pub fn convert(
+    from: &Path,
+    to: &Path,
+    graphs: &[&Graph],
+    read: &[&str],
+    rounded: &HashMap<String, Vec<u8>>,
+) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("{to:?}: {e}"))?;
     let real = |path: &Path| path.canonicalize().map_err(|e| format!("{path:?}: {e}"));
     if real(from)? == real(to)? {
@@ -461,5 +543,5 @@ pub fn convert(from: &Path, to: &Path, sessions: &[&Session], read: &[&str]) -> 
             std::fs::copy(&path, &target).map_err(|e| format!("{target:?}: {e}"))?;
         }
     }
-    Weights::open(from)?.save(sessions, read, &to.join("model.safetensors"))
+    Weights::open(from)?.save(graphs, read, rounded, &to.join("model.safetensors"))
 }

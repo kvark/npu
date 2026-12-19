@@ -787,7 +787,7 @@ impl Backend {
                 _ => {}
             }
             let mut scales = vec![1f32; n];
-            let value: Box<dyn Fn(usize) -> Bf16> = match ty.dtype {
+            let value: Box<dyn Fn(usize) -> Bf16 + Sync> = match ty.dtype {
                 DType::F32 => Box::new(|i| Bf16::from_f32(float(i))),
                 DType::BF16 => Box::new(|i| Bf16(pair(i))),
                 DType::F16 => Box::new(|i| Bf16::from_f32(F16(pair(i)).to_f32())),

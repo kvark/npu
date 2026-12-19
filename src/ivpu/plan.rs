@@ -17,7 +17,7 @@
 //! [`DType::P4`] are 4 bits as they come, for one product. What the 4 bits
 //! stand for is a palette of each task, set with the weights.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Mutex};
 
 use super::{
     dma::{Shape, Transfer, cmx, linear},
@@ -26,7 +26,10 @@ use super::{
     schedule::{Barrier, DATA, Idle, Moving, Schedule, Step},
     shave,
 };
-use crate::ir::{Bf16, DType, Graph, NodeId, Op};
+use crate::{
+    cpu,
+    ir::{Bf16, DType, Graph, NodeId, Op},
+};
 
 /// Bytes of CMX that weights take turns in, and most of them in a chunk.
 const RING: u32 = 0xA_8000;
@@ -131,7 +134,7 @@ impl Matrix {
         address: u64,
         scales: &[f32],
         out: &mut [u8],
-        value: impl Fn(usize, usize) -> Bf16,
+        value: impl Fn(usize, usize) -> Bf16 + Sync,
     ) {
         self.write_chunks(address, scales, out, 2 * self.k, |first, weights| {
             let rows = weights.chunks_exact_mut(2 * self.k as usize);
@@ -149,7 +152,7 @@ impl Matrix {
         address: u64,
         scales: &[f32],
         out: &mut [u8],
-        value: impl Fn(usize, usize) -> i8,
+        value: impl Fn(usize, usize) -> i8 + Sync,
     ) {
         let row = self.k as usize / 2;
         self.write_chunks(address, scales, out, self.k / 2, |first, weights| {
@@ -164,23 +167,34 @@ impl Matrix {
     }
 
     /// Writes the weights table of each chunk, of `row` bytes a channel of a
-    /// plane, and its weights by the first of its channels.
+    /// plane, and its weights by the first of its channels: chunks that each
+    /// follow a table of their own, a thread taking the next.
     pub(crate) fn write_chunks(
         &self,
         address: u64,
         scales: &[f32],
         out: &mut [u8],
         row: u32,
-        write: impl Fn(usize, &mut [u8]),
+        write: impl Fn(usize, &mut [u8]) + Sync,
     ) {
-        for index in 0..self.chunks() {
-            let chunk = self.chunk(index);
-            let (first, n) = (chunk.first as usize, chunk.n as usize);
-            let tables = &mut out[(chunk.table - address) as usize..];
-            table(row, &scales[first..][..n], tables);
-            let weights = &mut out[(chunk.weights - address) as usize..];
-            write(first, &mut weights[..n * self.row() as usize]);
-        }
+        debug_assert!(self.weights.is_none());
+        let channel = (self.row() + dpu::TABLE_ROW) as usize;
+        let own = &mut out[(self.table - address) as usize..][..self.size()];
+        let chunks = own.chunks_mut(self.channels as usize * channel);
+        let chunks = Mutex::new((0..).step_by(self.channels as usize).zip(chunks));
+        let threads = cpu::threads_for(self.chunks() as usize, self.size());
+        cpu::on_threads(threads, &|_| {
+            loop {
+                let next = chunks.lock().unwrap().next();
+                let Some((first, chunk)) = next else {
+                    break;
+                };
+                let n = chunk.len() / channel;
+                let (tables, weights) = chunk.split_at_mut(n * dpu::TABLE_ROW as usize);
+                table(row, &scales[first..][..n], tables);
+                write(first, weights);
+            }
+        });
     }
 
     fn chunks(&self) -> u32 {
@@ -792,7 +806,7 @@ impl Parameters {
             *word = position.to_le_bytes();
         }
         for &(turns, place) in &self.turns {
-            let table = crate::cpu::rotations(
+            let table = cpu::rotations(
                 positions[turns.position],
                 turns.rows as usize,
                 turns.theta,
