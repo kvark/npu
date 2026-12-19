@@ -39,23 +39,9 @@ impl Line {
     pub(crate) const ZERO: Self = Self([0; ALIGNMENT]);
 }
 
-/// Where the pool starts: memory that the session owns, or its backend,
-/// which any one thread reaches.
-struct Base(*mut u8);
-
-unsafe impl Send for Base {}
-
-/// Sessions move between threads, between calls.
-const _: fn() = || {
-    fn sends<T: Send>() {}
-    sends::<Session>();
-};
-
 enum Pool {
     Host {
         _memory: Box<[Line]>,
-        /// Why no NPU takes any of it.
-        why: String,
     },
     #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
     Npu(Box<crate::device::Backend>),
@@ -161,6 +147,18 @@ pub struct Entry<'a> {
     session: &'a mut Session,
     index: usize,
 }
+
+/// Where the pool starts: memory that the session owns, or its backend,
+/// which any one thread reaches.
+struct Base(*mut u8);
+
+unsafe impl Send for Base {}
+
+/// Sessions move between threads, between calls.
+const _: fn() = || {
+    fn sends<T: Send>() {}
+    sends::<Session>();
+};
 
 /// Bytes of the pool: offset and size.
 type Range = (usize, usize);
@@ -654,25 +652,12 @@ impl Session {
         desc: &SessionDesc,
     ) -> (Self, usize) {
         let count = graphs.len();
-        let why = match desc.npu {
-            true => "no NPU of this platform is supported",
-            false => "the session asks for no NPU",
-        };
-        #[cfg_attr(
-            not(any(target_os = "linux", target_vendor = "apple", target_os = "android")),
-            expect(unused_mut)
-        )]
-        let mut why = why.to_string();
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         if desc.npu {
             let (unstored, prepared) = crate::device::Backend::prepare(&graphs, desc);
             let (all_offsets, size, persistent, shared) = layout_all(&graphs, &unstored);
             let backend = crate::device::Backend::new(&graphs, prepared, &all_offsets, size, desc);
-            if let Err(ref e) = backend {
-                log::info!("The CPU runs it all: {e}");
-                why.clone_from(e);
-            }
-            if let Ok((backend, plans)) = backend {
+            if let Some((backend, plans)) = backend {
                 let base = backend.pool();
                 unsafe { base.write_bytes(0, size) };
                 backend.flush(0, size);
@@ -736,7 +721,7 @@ impl Session {
             Self {
                 entries,
                 shared,
-                pool: Pool::Host { _memory: host, why },
+                pool: Pool::Host { _memory: host },
                 base: Base(base),
                 exported: false,
                 dirty_states: HashSet::new(),
@@ -815,7 +800,7 @@ impl Session {
         });
         ids.map(|id| {
             let why = match self.pool {
-                Pool::Host { ref why, .. } => why.clone(),
+                Pool::Host { .. } => "no NPU".to_string(),
                 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
                 Pool::Npu(ref backend) => backend.refusal(index, &entry.graph, id),
             };
@@ -1337,9 +1322,6 @@ mod tests {
         };
         let mut multi = Session::with_graphs(vec![g0.clone(), g1.clone()], &desc);
         let mut ref_single = Session::new_cpu(g1);
-        let reasons = multi.cpu_operations();
-        assert!(!reasons.is_empty());
-        assert!((reasons.iter()).all(|reason| reason.1 == "the session asks for no NPU"));
         let named = multi.try_set_bytes("y", &[]);
         assert_eq!(named.unwrap_err(), "no input, parameter or state named 'y'");
         let sized = multi.try_set_bytes("w", &[0; 4]);

@@ -17,7 +17,7 @@ pub(crate) enum Backend {
 /// What [`Backend::prepare`] finds that [`Backend::new`] takes, of the NPU
 /// it finds.
 pub(crate) enum Prepared {
-    Ivpu(Result<ivpu::Prepared, String>),
+    Ivpu(Option<ivpu::Prepared>),
     Xdna(xdna::Prepared),
 }
 
@@ -49,7 +49,7 @@ impl Backend {
         offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &SessionDesc,
-    ) -> Result<(Self, Vec<Vec<Step>>), String> {
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
         match prepared {
             Prepared::Ivpu(prepared) => {
                 ivpu::Backend::new(graphs, prepared, offsets, pool_size, desc)

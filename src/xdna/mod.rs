@@ -776,18 +776,18 @@ impl Backend {
         graphs: &[Graph],
         desc: &crate::SessionDesc,
     ) -> (Vec<Vec<NodeId>>, Prepared) {
-        let unstored = || vec![Vec::new(); graphs.len()];
+        let empty = || (vec![Vec::new(); graphs.len()], Vec::new());
         // The NPU that a context takes, unopened: if it goes unused after
         // all, so does this.
         let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
-            return (unstored(), Vec::new());
+            return empty();
         };
         let cost = lower::Cost::for_device(arch, None);
         let placed: Vec<Option<(HashSet<NodeId>, Lowerer)>> =
             graphs.iter().map(|g| place(g, arch, &cost, desc)).collect();
         if placed.iter().all(Option::is_none) {
-            return (unstored(), graphs.iter().map(|_| None).collect());
+            return empty();
         }
         let mut unstored = Vec::with_capacity(graphs.len());
         let mut hosts = Vec::with_capacity(graphs.len());
@@ -828,25 +828,29 @@ impl Backend {
     }
 
     /// Sets up the NPU for `graphs` whose values are at `all_offsets` in a
-    /// shared pool of `pool_size` bytes, or says why no NPU takes them.
+    /// shared pool of `pool_size` bytes, or `None` if there is no NPU.
     pub(crate) fn new(
         graphs: &[Graph],
         hosts: Prepared,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Result<(Self, Vec<Vec<Step>>), String> {
-        if hosts.is_empty() {
-            return Err("no NPU that this code is for".into());
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
+        if hosts.is_empty() || hosts.iter().all(Option::is_none) {
+            log::info!("The CPU takes it all, by the estimates");
+            return None;
         }
-        if hosts.iter().all(Option::is_none) {
-            return Err("the CPU takes it all, by the estimates".into());
-        }
-        let context =
-            Context::init(ContextDesc::default()).map_err(|e| format!("no NPU: {e:?}"))?;
+        let context = match Context::init(ContextDesc::default()) {
+            Ok(context) => context,
+            Err(e) => {
+                log::info!("No NPU: {e:?}");
+                return None;
+            }
+        };
         let array = &context.capabilities().array;
         let Some(arch) = arch(&context).filter(|_| supports(array)) else {
-            return Err(format!("no NPU this code is for: {array:?}"));
+            log::info!("No NPU this code is for: {array:?}");
+            return None;
         };
         let buffer = |name, size: usize, memory| {
             context
@@ -1155,7 +1159,7 @@ impl Backend {
             "NPU runs {total_segments} segments, with {} MB of weights",
             next_weights >> 20
         );
-        Ok((backend, plans))
+        Some((backend, plans))
     }
 
     /// A DMA-BUF of the pool, for other devices to import.

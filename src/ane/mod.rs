@@ -507,12 +507,10 @@ impl Backend {
     pub(crate) fn prepare(
         graphs: &[Graph],
         _desc: &crate::SessionDesc,
-    ) -> (Vec<Vec<NodeId>>, Result<Prepared, String>) {
+    ) -> (Vec<Vec<NodeId>>, Option<Prepared>) {
         if !sys::available() {
-            return (
-                vec![Vec::new(); graphs.len()],
-                Err("no Neural Engine".into()),
-            );
+            log::info!("No Neural Engine");
+            return (vec![Vec::new(); graphs.len()], None);
         }
         let mut plans = Vec::with_capacity(graphs.len());
         let mut all_segments = Vec::with_capacity(graphs.len());
@@ -538,13 +536,12 @@ impl Backend {
             all_segments.push(segments);
         }
         if all_segments.iter().all(Vec::is_empty) {
-            let why = "the Neural Engine takes none of it".into();
-            return (vec![Vec::new(); graphs.len()], Err(why));
+            return (vec![Vec::new(); graphs.len()], None);
         }
         let held = all_constants.difference(&in_pool).cloned().collect();
         (
             all_unstored,
-            Ok(Prepared {
+            Some(Prepared {
                 plans,
                 segments: all_segments,
                 constants: all_constants,
@@ -554,15 +551,15 @@ impl Backend {
     }
 
     /// Plans `graphs` whose values are at `all_offsets` in a pool of
-    /// `pool_size` bytes, or says why there is none, as
-    /// [`Self::prepare`] found.
+    /// `pool_size` bytes, or `None` if there is no Neural Engine or nothing
+    /// for it.
     pub(crate) fn new(
         graphs: &[Graph],
-        prepared: Result<Prepared, String>,
+        prepared: Option<Prepared>,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Result<(Self, Vec<Vec<Step>>), String> {
+    ) -> Option<(Self, Vec<Vec<Step>>)> {
         let Prepared {
             plans,
             segments,
@@ -610,7 +607,7 @@ impl Backend {
             compiled,
             programs: desc.programs.clone(),
         };
-        Ok((backend, plans))
+        Some((backend, plans))
     }
 
     /// Host memory of all values.
