@@ -26,7 +26,7 @@ use std::{
     collections::HashSet,
     ops::Range as Words,
     sync::{
-        Mutex, MutexGuard,
+        Condvar, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -96,11 +96,43 @@ use lower::{Lowered, Lowerer, Operation};
 use transport::{Cursor, Host, Planned};
 
 /// Sessions of this process, each told apart by its number, and the one
-/// whose state the array holds. Who runs a segment keeps the lock until it
-/// is done, or another session would take the array from it. A context
-/// made takes the array too, from whoever held it.
+/// whose state the array holds, unless a [`Turn`] has it. A context made
+/// takes the array too, from whoever held it.
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
-static LAST: Mutex<usize> = Mutex::new(usize::MAX);
+static LAST: Mutex<Option<usize>> = Mutex::new(Some(usize::MAX));
+static LEFT: Condvar = Condvar::new();
+
+/// The array, taken from other sessions until this goes: who runs a segment
+/// keeps it until the segment is done. A lock's guard would stay on its
+/// thread, and sessions move.
+struct Turn {
+    /// The session whose state the array holds, if any is known to.
+    last: usize,
+}
+
+impl Turn {
+    fn take() -> Self {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match last.take() {
+                Some(last) => return Self { last },
+                None => last = LEFT.wait(last).unwrap_or_else(PoisonError::into_inner),
+            }
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // Work that failed leaves a state unknown.
+        let last = match std::thread::panicking() {
+            true => usize::MAX,
+            false => self.last,
+        };
+        *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(last);
+        LEFT.notify_one();
+    }
+}
 
 /// Per-entry NPU state inside a multi-graph [`Backend`].
 struct EntryBackend {
@@ -132,7 +164,7 @@ pub(crate) struct Backend {
     entries: Vec<Option<EntryBackend>>,
     timing: Option<Timing>,
     /// The `(entry, segment)` running, when it is done, and the array until then.
-    running: Option<(usize, usize, SyncPoint, MutexGuard<'static, usize>)>,
+    running: Option<(usize, usize, SyncPoint, Turn)>,
 }
 
 /// Cycles the cores counted, see [`core::timing`].
@@ -744,18 +776,18 @@ impl Backend {
         graphs: &[Graph],
         desc: &crate::SessionDesc,
     ) -> (Vec<Vec<NodeId>>, Prepared) {
-        let empty = || (vec![Vec::new(); graphs.len()], Vec::new());
+        let unstored = || vec![Vec::new(); graphs.len()];
         // The NPU that a context takes, unopened: if it goes unused after
         // all, so does this.
         let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
-            return empty();
+            return (unstored(), Vec::new());
         };
         let cost = lower::Cost::for_device(arch, None);
         let placed: Vec<Option<(HashSet<NodeId>, Lowerer)>> =
             graphs.iter().map(|g| place(g, arch, &cost, desc)).collect();
         if placed.iter().all(Option::is_none) {
-            return empty();
+            return (unstored(), graphs.iter().map(|_| None).collect());
         }
         let mut unstored = Vec::with_capacity(graphs.len());
         let mut hosts = Vec::with_capacity(graphs.len());
@@ -796,29 +828,25 @@ impl Backend {
     }
 
     /// Sets up the NPU for `graphs` whose values are at `all_offsets` in a
-    /// shared pool of `pool_size` bytes, or `None` if there is no NPU.
+    /// shared pool of `pool_size` bytes, or says why no NPU takes them.
     pub(crate) fn new(
         graphs: &[Graph],
         hosts: Prepared,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
-        if hosts.is_empty() || hosts.iter().all(Option::is_none) {
-            log::info!("The CPU takes it all, by the estimates");
-            return None;
+    ) -> Result<(Self, Vec<Vec<Step>>), String> {
+        if hosts.is_empty() {
+            return Err("no NPU that this code is for".into());
         }
-        let context = match Context::init(ContextDesc::default()) {
-            Ok(context) => context,
-            Err(e) => {
-                log::info!("No NPU: {e:?}");
-                return None;
-            }
-        };
+        if hosts.iter().all(Option::is_none) {
+            return Err("the CPU takes it all, by the estimates".into());
+        }
+        let context =
+            Context::init(ContextDesc::default()).map_err(|e| format!("no NPU: {e:?}"))?;
         let array = &context.capabilities().array;
         let Some(arch) = arch(&context).filter(|_| supports(array)) else {
-            log::info!("No NPU this code is for: {array:?}");
-            return None;
+            return Err(format!("no NPU this code is for: {array:?}"));
         };
         let buffer = |name, size: usize, memory| {
             context
@@ -985,8 +1013,8 @@ impl Backend {
             .fold(0, |acc, e| acc | e.kernels);
         let shared_program = core::fits(desc, arch, union_kernels);
 
-        let mut array = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *array = usize::MAX;
+        let mut array = Turn::take();
+        array.last = usize::MAX;
         let hw = context
             .create_hw_context(HwContextDesc {
                 name: "session",
@@ -1127,7 +1155,7 @@ impl Backend {
             "NPU runs {total_segments} segments, with {} MB of weights",
             next_weights >> 20
         );
-        Some((backend, plans))
+        Ok((backend, plans))
     }
 
     /// A DMA-BUF of the pool, for other devices to import.
@@ -1297,22 +1325,16 @@ impl Backend {
         setup_id: usize,
         instructions: Buffer,
         words: u32,
-    ) -> (SyncPoint, MutexGuard<'static, usize>) {
-        let mut last = LAST.lock().unwrap_or_else(|poisoned| {
-            // A segment failed: whose state the array holds is unknown.
-            LAST.clear_poison();
-            let mut last = poisoned.into_inner();
-            *last = usize::MAX;
-            last
-        });
-        if *last != setup_id {
-            *last = usize::MAX;
+    ) -> Result<(SyncPoint, Turn), String> {
+        let mut array = Turn::take();
+        if array.last != setup_id {
+            array.last = usize::MAX;
             let (setup, setup_words) = self.setups[setup_index];
             let sync_point = self.transact(setup, setup_words);
-            self.wait(&sync_point);
-            *last = setup_id;
+            self.wait(&sync_point)?;
+            array.last = setup_id;
         }
-        (self.transact(instructions, words), last)
+        Ok((self.transact(instructions, words), array))
     }
 
     fn transact(&mut self, instructions: Buffer, words: u32) -> SyncPoint {
@@ -1329,7 +1351,7 @@ impl Backend {
         self.context.submit(&mut self.encoder).unwrap()
     }
 
-    fn wait(&self, sync_point: &SyncPoint) {
+    fn wait(&self, sync_point: &SyncPoint) -> Result<(), String> {
         // Poll the command's state in memory, which the driver writes as it
         // ends, without system calls: a core that sleeps through the NPU's
         // work wakes late, and at a low clock for the host's work after,
@@ -1340,12 +1362,15 @@ impl Backend {
         let start = std::time::Instant::now();
         while !self.done(sync_point) {
             let elapsed = start.elapsed();
-            assert!(elapsed < TIMEOUT, "NPU timed out");
+            if elapsed >= TIMEOUT {
+                return Err(format!("the NPU did not end its work in {TIMEOUT:?}"));
+            }
             match elapsed < SPIN {
                 true => std::hint::spin_loop(),
                 false => std::thread::sleep(NAP),
             }
         }
+        Ok(())
     }
 
     /// Whether a submission is done, with a system call only once it ended.
@@ -1401,7 +1426,7 @@ impl Backend {
         index: usize,
         graph: &Graph,
         offsets: &[usize],
-    ) {
+    ) -> Result<(), String> {
         assert!(self.running.is_none(), "A segment is running");
         let pool = self.pool.data();
         let pos = |id: NodeId| unsafe { *(pool.add(offsets[id as usize]) as *const u32) } as usize;
@@ -1468,13 +1493,14 @@ impl Backend {
             segment.words,
             e.lowerer.positions,
         );
-        let (sync_point, array) = self.start(setup_index, setup_id, instructions, words);
+        let (sync_point, array) = self.start(setup_index, setup_id, instructions, words)?;
         // The next run is likely at the next positions.
         if lowered.positions.iter().all(|&(_, value)| value + 1 < most) {
             let next = self.lower_dynamic(entry, index, graph, offsets, &|id| pos(id) + 1);
             self.entries[entry].as_mut().unwrap().segments[index].ahead = Some(next);
         }
         self.running = Some((entry, index, sync_point, array));
+        Ok(())
     }
 
     /// Whether no segment is running, or the one running is done.
@@ -1483,9 +1509,13 @@ impl Backend {
     }
 
     /// Waits for the segment running, and makes what it wrote visible.
-    pub(crate) fn finish_segment(&mut self) {
-        let (entry, index, sync_point, array) = self.running.take().expect("No segment running");
-        self.wait(&sync_point);
+    pub(crate) fn finish_segment(&mut self) -> Result<(), String> {
+        let (entry, index, sync_point, mut array) =
+            self.running.take().expect("No segment running");
+        if let Err(e) = self.wait(&sync_point) {
+            array.last = usize::MAX;
+            return Err(e);
+        }
         drop(array);
         let pool = self.pool.data();
         let segment = &self.entries[entry].as_ref().unwrap().segments[index];
@@ -1506,6 +1536,7 @@ impl Backend {
                 *last = count;
             }
         }
+        Ok(())
     }
 
     /// Cycles the cores counted since the session started, if it asked: in

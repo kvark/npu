@@ -17,7 +17,7 @@ pub(crate) enum Backend {
 /// What [`Backend::prepare`] finds that [`Backend::new`] takes, of the NPU
 /// it finds.
 pub(crate) enum Prepared {
-    Ivpu(Option<ivpu::Prepared>),
+    Ivpu(Result<ivpu::Prepared, String>),
     Xdna(xdna::Prepared),
 }
 
@@ -31,13 +31,14 @@ pub(crate) fn device() -> Result<Device, NotSupportedError> {
 impl Backend {
     pub(crate) fn prepare(graphs: &[Graph], desc: &SessionDesc) -> (Vec<Vec<NodeId>>, Prepared) {
         match ivpu::device() {
-            Ok(_) => {
-                let (unstored, prepared) = ivpu::Backend::prepare(graphs, desc);
-                (unstored, Prepared::Ivpu(prepared))
-            }
-            Err(_) => {
+            Err(NotSupportedError::NoSupportedDeviceFound) => {
                 let (unstored, prepared) = xdna::Backend::prepare(graphs, desc);
                 (unstored, Prepared::Xdna(prepared))
+            }
+            // An Intel NPU, or one that says why it is not for us.
+            Ok(_) | Err(_) => {
+                let (unstored, prepared) = ivpu::Backend::prepare(graphs, desc);
+                (unstored, Prepared::Ivpu(prepared))
             }
         }
     }
@@ -48,7 +49,7 @@ impl Backend {
         offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
+    ) -> Result<(Self, Vec<Vec<Step>>), String> {
         match prepared {
             Prepared::Ivpu(prepared) => {
                 ivpu::Backend::new(graphs, prepared, offsets, pool_size, desc)
@@ -109,7 +110,7 @@ impl Backend {
         index: usize,
         graph: &Graph,
         offsets: &[usize],
-    ) {
+    ) -> Result<(), String> {
         match *self {
             Self::Ivpu(ref mut b) => b.start_segment(entry, index, graph, offsets),
             Self::Xdna(ref mut b) => b.start_segment(entry, index, graph, offsets),
@@ -123,7 +124,7 @@ impl Backend {
         }
     }
 
-    pub(crate) fn finish_segment(&mut self) {
+    pub(crate) fn finish_segment(&mut self) -> Result<(), String> {
         match *self {
             Self::Ivpu(ref mut b) => b.finish_segment(),
             Self::Xdna(ref mut b) => b.finish_segment(),

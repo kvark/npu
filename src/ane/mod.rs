@@ -78,6 +78,11 @@ struct Compiled {
     outputs: Vec<(NodeId, Range<usize>, Surface, Layout)>,
 }
 
+// The pool is its own, and what the Neural Engine gave it is for any one
+// thread at a time.
+#[cfg(target_vendor = "apple")]
+unsafe impl Send for Backend {}
+
 #[cfg(target_vendor = "apple")]
 pub(crate) struct Backend {
     /// Owned, written through pointers the session holds.
@@ -502,10 +507,12 @@ impl Backend {
     pub(crate) fn prepare(
         graphs: &[Graph],
         _desc: &crate::SessionDesc,
-    ) -> (Vec<Vec<NodeId>>, Option<Prepared>) {
+    ) -> (Vec<Vec<NodeId>>, Result<Prepared, String>) {
         if !sys::available() {
-            log::info!("No Neural Engine");
-            return (vec![Vec::new(); graphs.len()], None);
+            return (
+                vec![Vec::new(); graphs.len()],
+                Err("no Neural Engine".into()),
+            );
         }
         let mut plans = Vec::with_capacity(graphs.len());
         let mut all_segments = Vec::with_capacity(graphs.len());
@@ -531,12 +538,13 @@ impl Backend {
             all_segments.push(segments);
         }
         if all_segments.iter().all(Vec::is_empty) {
-            return (vec![Vec::new(); graphs.len()], None);
+            let why = "the Neural Engine takes none of it".into();
+            return (vec![Vec::new(); graphs.len()], Err(why));
         }
         let held = all_constants.difference(&in_pool).cloned().collect();
         (
             all_unstored,
-            Some(Prepared {
+            Ok(Prepared {
                 plans,
                 segments: all_segments,
                 constants: all_constants,
@@ -546,15 +554,15 @@ impl Backend {
     }
 
     /// Plans `graphs` whose values are at `all_offsets` in a pool of
-    /// `pool_size` bytes, or `None` if there is no Neural Engine or nothing
-    /// for it.
+    /// `pool_size` bytes, or says why there is none, as
+    /// [`Self::prepare`] found.
     pub(crate) fn new(
         graphs: &[Graph],
-        prepared: Option<Prepared>,
+        prepared: Result<Prepared, String>,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
+    ) -> Result<(Self, Vec<Vec<Step>>), String> {
         let Prepared {
             plans,
             segments,
@@ -602,7 +610,7 @@ impl Backend {
             compiled,
             programs: desc.programs.clone(),
         };
-        Some((backend, plans))
+        Ok((backend, plans))
     }
 
     /// Host memory of all values.
@@ -744,7 +752,7 @@ impl Backend {
         }
     }
 
-    fn compile(&mut self, entry: usize, graph: &Graph, offsets: &[usize]) {
+    fn compile(&mut self, entry: usize, graph: &Graph, offsets: &[usize]) -> Result<(), String> {
         let start = std::time::Instant::now();
         let mut compiled = Vec::with_capacity(self.segments[entry].len());
         for (index, segment) in self.segments[entry].iter().enumerate() {
@@ -767,9 +775,10 @@ impl Backend {
                 fresh = true;
                 write_weights(&dir, &program, &source)
             })
-            .unwrap_or_else(|e| panic!("Neural Engine program {}: {e}", dir.display()));
+            .map_err(|e| format!("Neural Engine program {}: {e}", dir.display()));
             _ = std::fs::remove_file(dir.join(mil::WEIGHTS));
             drop(lock);
+            let model = model?;
             // Inputs in the order of the model: states read their copies.
             let mut inputs = Vec::new();
             let mut states = Vec::new();
@@ -842,6 +851,7 @@ impl Backend {
             start.elapsed(),
             freed >> 20
         );
+        Ok(())
     }
 
     /// Runs a segment of the plan whole: the host waits for it.
@@ -851,12 +861,14 @@ impl Backend {
         index: usize,
         graph: &Graph,
         offsets: &[usize],
-    ) {
-        self.run_segment(entry, index, graph, offsets);
+    ) -> Result<(), String> {
+        self.run_segment(entry, index, graph, offsets)
     }
 
     /// Nothing runs past [`Self::start_segment`].
-    pub(crate) fn finish_segment(&mut self) {}
+    pub(crate) fn finish_segment(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 
     pub(crate) fn segment_done(&self) -> bool {
         true
@@ -869,9 +881,9 @@ impl Backend {
         index: usize,
         graph: &Graph,
         offsets: &[usize],
-    ) {
+    ) -> Result<(), String> {
         if self.compiled[entry].is_empty() {
-            self.compile(entry, graph, offsets);
+            self.compile(entry, graph, offsets)?;
         }
         let position = |id| self.position(offsets, id);
         let compiled = &self.compiled[entry][index];
@@ -937,9 +949,8 @@ impl Backend {
             }
         }
 
-        if let Err(e) = compiled.model.evaluate(&compiled.request) {
-            panic!("Neural Engine run failed: {e}");
-        }
+        (compiled.model.evaluate(&compiled.request))
+            .map_err(|e| format!("Neural Engine run failed: {e}"))?;
 
         let pool = self.pool();
         for (id, columns, surface, layout) in &compiled.outputs {
@@ -989,6 +1000,7 @@ impl Backend {
                 start * per_row,
             );
         }
+        Ok(())
     }
 }
 

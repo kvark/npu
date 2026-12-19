@@ -58,6 +58,9 @@ struct Bo {
     size: usize,
 }
 
+// The mapping is the buffer's own, wherever its owner goes.
+unsafe impl Send for Bo {}
+
 impl Bo {
     /// The host's view, which callers write apart from what the NPU uses.
     #[allow(clippy::mut_from_ref)]
@@ -231,7 +234,7 @@ impl Npu {
 
     /// The status of the job of `command`, once done, waiting up to `timeout`,
     /// or `None` if it is not done by then.
-    fn wait(&self, command: &Bo, timeout: std::time::Duration) -> Option<u32> {
+    fn wait(&self, command: &Bo, timeout: std::time::Duration) -> io::Result<Option<u32>> {
         let mut now = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -244,9 +247,9 @@ impl Npu {
             ..Default::default()
         };
         match sys::ioctl(self.file.as_raw_fd(), sys::BO_WAIT, &mut wait) {
-            Ok(()) => Some(wait.job_status),
-            Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => None,
-            Err(e) => panic!("Waiting for the NPU: {e}"),
+            Ok(()) => Ok(Some(wait.job_status)),
+            Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 }
@@ -391,12 +394,13 @@ impl Backend {
     pub(crate) fn prepare(
         graphs: &[Graph],
         _desc: &crate::SessionDesc,
-    ) -> (Vec<Vec<NodeId>>, Option<Prepared>) {
+    ) -> (Vec<Vec<NodeId>>, Result<Prepared, String>) {
         let npu = match Npu::open() {
             Ok(npu) => npu,
             Err(e) => {
-                log::info!("No Intel NPU: {e}");
-                return (vec![Vec::new(); graphs.len()], None);
+                let why = format!("no Intel NPU: {e}");
+                log::info!("{why}");
+                return (vec![Vec::new(); graphs.len()], Err(why));
             }
         };
         let mut plans = Vec::with_capacity(graphs.len());
@@ -438,7 +442,7 @@ impl Backend {
         }
         (
             all_unstored,
-            Some(Prepared {
+            Ok(Prepared {
                 npu,
                 plans,
                 runs,
@@ -449,24 +453,19 @@ impl Backend {
 
     pub(crate) fn new(
         graphs: &[Graph],
-        prepared: Option<Prepared>,
+        prepared: Result<Prepared, String>,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
+    ) -> Result<(Self, Vec<Vec<Step>>), String> {
         let Prepared {
             npu,
             plans,
             runs,
             refusals,
         } = prepared?;
-        let buffer = |size| match npu.buffer(size) {
-            Ok(bo) => Some(bo),
-            Err(e) => {
-                log::warn!("No NPU buffer of {size} bytes: {e}");
-                None
-            }
-        };
+        let buffer =
+            |size| (npu.buffer(size)).map_err(|e| format!("no NPU buffer of {size} bytes: {e}"));
 
         // Places, from the start of their buffer until that is there, shared
         // across entries by parameter name / state pool offset.
@@ -542,13 +541,8 @@ impl Backend {
             let graph = &graphs[entry];
             run.iter().filter_map(move |&id| plan::kernel(graph, id))
         }));
-        let shave = match npu.shave_buffer(kernels.code.len()) {
-            Ok(bo) => bo,
-            Err(e) => {
-                log::warn!("No buffer of SHAVE code: {e}");
-                return None;
-            }
-        };
+        let shave = (npu.shave_buffer(kernels.code.len()))
+            .map_err(|e| format!("no buffer of SHAVE code: {e}"))?;
         shave.bytes()[..kernels.code.len()].copy_from_slice(&kernels.code);
 
         // Per-entry readers and local lookup views into the shared buffers.
@@ -611,8 +605,7 @@ impl Backend {
             let readers = &all_readers[entry];
             let parameters = plan::Parameters::new(graph, run, &kernels);
             if !parameters.fit() {
-                log::warn!("Too many positions for the NPU");
-                return None;
+                return Err("too many positions for the NPU".into());
             }
             let parameters_bo = buffer(parameters.size)?;
             parameters.write(&kernels, parameters_bo.bytes());
@@ -635,13 +628,8 @@ impl Backend {
                 read.any(|output| output == id)
                     || readers.any(|reader| run.binary_search(reader).is_err())
             };
-            let schedule = match plan::plan(&places, npu.tiles, run, &escapes) {
-                Ok(schedule) => schedule,
-                Err(e) => {
-                    log::warn!("No schedule for the NPU: {e}");
-                    return None;
-                }
-            };
+            let schedule = plan::plan(&places, npu.tiles, run, &escapes)
+                .map_err(|e| format!("no schedule for the NPU: {e}"))?;
             let inference = buffer(schedule.size())?;
             let moved = schedule.encode(inference.address, inference.bytes());
             let palettes = schedule.palettes();
@@ -676,7 +664,7 @@ impl Backend {
                 mirror,
             })
             .collect();
-        Some((
+        Ok((
             Self {
                 npu,
                 pool,
@@ -847,8 +835,12 @@ impl Backend {
         index: usize,
         graph: &Graph,
         offsets: &[usize],
-    ) {
-        assert!(self.running.is_none(), "A segment is running");
+    ) -> Result<(), String> {
+        if !self.segment_done() {
+            return Err("the NPU still runs a segment it did not end in time".into());
+        }
+        // One that ended since its time ran out failed all the same.
+        self.running = None;
         if self.exported.get() {
             self.flush(0, self.pool.size);
         }
@@ -862,7 +854,9 @@ impl Backend {
             .collect();
         for &(index, most) in &segment.most {
             let position = positions[index];
-            assert!(position <= most, "Position {position} is past {most}");
+            if position > most {
+                return Err(format!("position {position} is past {most}"));
+            }
         }
         (segment.parameters).set(&positions, segment.parameters_bo.bytes());
         for moved in &segment.moved {
@@ -879,37 +873,42 @@ impl Backend {
             &self.shave,
         ];
         let handles = buffers.map(|bo| bo.handle);
-        self.npu.submit(&handles).expect("Submitting to the NPU");
+        (self.npu.submit(&handles)).map_err(|e| format!("the NPU does not take a segment: {e}"))?;
         self.running = Some(index);
+        Ok(())
     }
 
-    /// Whether no segment is running, or the one running is done.
+    /// Whether no segment is running, or the one running is over, as
+    /// [`Self::finish_segment`] then finds it.
     pub(crate) fn segment_done(&self) -> bool {
         let Some(index) = self.running else {
             return true;
         };
-        let Some(status) = self
-            .npu
-            .wait(&self.segments[index].command, std::time::Duration::ZERO)
-        else {
-            return false;
-        };
-        assert_eq!(status, 0, "The NPU failed a segment, status {status:#x}");
-        true
+        let waited = (self.npu).wait(&self.segments[index].command, std::time::Duration::ZERO);
+        !matches!(waited, Ok(None))
     }
 
-    /// Waits for the segment running.
-    pub(crate) fn finish_segment(&mut self) {
-        let index = self.running.take().expect("No segment running");
+    /// Waits for the segment running, and says how it failed, if it did.
+    pub(crate) fn finish_segment(&mut self) -> Result<(), String> {
+        let index = self.running.expect("No segment running");
         let command = &self.segments[index].command;
-        let status = self.npu.wait(command, TIMEOUT).expect("The NPU timed out");
-        assert_eq!(status, 0, "The NPU failed a segment, status {status:#x}");
+        let status = match self.npu.wait(command, TIMEOUT) {
+            Ok(Some(status)) => status,
+            // It keeps its buffers: nothing starts until it is over.
+            Ok(None) => return Err(format!("the NPU did not end a segment in {TIMEOUT:?}")),
+            Err(e) => return Err(format!("waiting for the NPU: {e}")),
+        };
+        self.running = None;
+        if status != 0 {
+            return Err(format!("the NPU failed a segment, status {status:#x}"));
+        }
         if let Some(ref mut timing) = self.timing {
             let bytes = &command.bytes()[TIMESTAMPS..][..16];
             let [start, end] =
                 [0, 8].map(|o| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()));
             timing[index] += end.wrapping_sub(start);
         }
+        Ok(())
     }
 
     /// Cycles of the NPU's clock each segment took, over all runs, if the
@@ -960,7 +959,8 @@ fn encode_command(command: &Bo, inference: &Bo, id: u64, timed: bool) {
 impl Drop for Backend {
     fn drop(&mut self) {
         if self.running.is_some() {
-            self.finish_segment();
+            // Its buffers go only once it is over, however it ends.
+            _ = self.finish_segment();
         }
         let buffers = self
             .segments

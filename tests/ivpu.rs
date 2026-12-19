@@ -329,6 +329,32 @@ fn refusals() {
     assert_eq!(session.cpu_operations(), refusals);
 }
 
+/// A run that the NPU cannot take says so, and the session runs after it.
+#[test]
+fn failures() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 64]));
+    let pos = g.input("pos", TensorType::new(&[1], DType::U32));
+    let w = g.parameter("w", TensorType::new(&[64, 64], DType::BF16));
+    let y = g.matmul_bt(x, w);
+    let y = g.reshape(y, &[1, 1, 64]);
+    let cache = TensorType::f32(&[4, 1, 64]);
+    let (keys, values) = (g.state("k", cache.clone()), g.state("v", cache));
+    let (keys, values) = (g.write(keys, y, pos), g.write(values, y, pos));
+    let a = g.attention(y, keys, values, pos);
+    g.set_outputs(&[a]);
+    let Some(mut session) = on_npu(g) else {
+        return;
+    };
+    assert_eq!(session.cpu_operations(), []);
+    session.set("x", &noise(64, 1));
+    session.set("pos", &[4u32]);
+    assert_eq!(session.try_run(), Err("position 4 is past 3".to_string()));
+    session.set("pos", &[3u32]);
+    assert_eq!(session.try_run(), Ok(()));
+}
+
 /// Layers of a transformer with caches, in one inference: prompts of some
 /// tokens, then more at later positions, against the CPU.
 #[test]

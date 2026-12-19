@@ -39,9 +39,23 @@ impl Line {
     pub(crate) const ZERO: Self = Self([0; ALIGNMENT]);
 }
 
+/// Where the pool starts: memory that the session owns, or its backend,
+/// which any one thread reaches.
+struct Base(*mut u8);
+
+unsafe impl Send for Base {}
+
+/// Sessions move between threads, between calls.
+const _: fn() = || {
+    fn sends<T: Send>() {}
+    sends::<Session>();
+};
+
 enum Pool {
     Host {
         _memory: Box<[Line]>,
+        /// Why no NPU takes any of it.
+        why: String,
     },
     #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
     Npu(Box<crate::device::Backend>),
@@ -122,7 +136,7 @@ pub struct Session {
     /// Shared parameters and states by name.
     shared: HashMap<String, Shared>,
     pool: Pool,
-    base: *mut u8,
+    base: Base,
     /// Whether other devices reach the pool, so runs leave outputs in memory.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     exported: bool,
@@ -640,12 +654,25 @@ impl Session {
         desc: &SessionDesc,
     ) -> (Self, usize) {
         let count = graphs.len();
+        let why = match desc.npu {
+            true => "no NPU of this platform is supported",
+            false => "the session asks for no NPU",
+        };
+        #[cfg_attr(
+            not(any(target_os = "linux", target_vendor = "apple", target_os = "android")),
+            expect(unused_mut)
+        )]
+        let mut why = why.to_string();
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         if desc.npu {
             let (unstored, prepared) = crate::device::Backend::prepare(&graphs, desc);
             let (all_offsets, size, persistent, shared) = layout_all(&graphs, &unstored);
             let backend = crate::device::Backend::new(&graphs, prepared, &all_offsets, size, desc);
-            if let Some((backend, plans)) = backend {
+            if let Err(ref e) = backend {
+                log::info!("The CPU runs it all: {e}");
+                why.clone_from(e);
+            }
+            if let Ok((backend, plans)) = backend {
                 let base = backend.pool();
                 unsafe { base.write_bytes(0, size) };
                 backend.flush(0, size);
@@ -670,7 +697,7 @@ impl Session {
                         entries,
                         shared,
                         pool: Pool::Npu(Box::new(backend)),
-                        base,
+                        base: Base(base),
                         exported: false,
                         dirty_states: HashSet::new(),
                         dirty_temps: vec![false; count],
@@ -709,8 +736,8 @@ impl Session {
             Self {
                 entries,
                 shared,
-                pool: Pool::Host { _memory: host },
-                base,
+                pool: Pool::Host { _memory: host, why },
+                base: Base(base),
                 exported: false,
                 dirty_states: HashSet::new(),
                 dirty_temps: vec![false; count],
@@ -788,7 +815,7 @@ impl Session {
         });
         ids.map(|id| {
             let why = match self.pool {
-                Pool::Host { .. } => "no NPU".to_string(),
+                Pool::Host { ref why, .. } => why.clone(),
                 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
                 Pool::Npu(ref backend) => backend.refusal(index, &entry.graph, id),
             };
@@ -810,6 +837,28 @@ impl Session {
         self.set_bytes_in(0, name, data);
     }
 
+    /// Like [`Self::set_bytes`], returning an error if nothing has the name,
+    /// or what has it is of another size: as with values read from files.
+    pub fn try_set_bytes(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
+        self.try_set_bytes_in(0, name, data)
+    }
+
+    fn try_set_bytes_in(&mut self, entry: usize, name: &str, data: &[u8]) -> Result<(), String> {
+        let size = match self.shared.get(name) {
+            Some(shared) => shared.size,
+            None => {
+                let id = (self.entries[entry].names.get(name))
+                    .ok_or_else(|| format!("no input, parameter or state named '{name}'"))?;
+                self.entries[entry].graph.node(*id).ty.size()
+            }
+        };
+        if size != data.len() {
+            return Err(format!("'{name}' takes {size} bytes, not {}", data.len()));
+        }
+        self.set_bytes_in(entry, name, data);
+        Ok(())
+    }
+
     fn set_bytes_in(&mut self, entry: usize, name: &str, data: &[u8]) {
         if let Some(shared) = self.shared.get(name) {
             assert_eq!(shared.size, data.len(), "Size of '{name}' differs");
@@ -821,7 +870,7 @@ impl Session {
                     self.dirty_states.remove(&(offset, data.len()));
                 }
                 let bytes =
-                    unsafe { std::slice::from_raw_parts_mut(self.base.add(offset), data.len()) };
+                    unsafe { std::slice::from_raw_parts_mut(self.base.0.add(offset), data.len()) };
                 bytes.copy_from_slice(data);
                 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
                 if let Pool::Npu(ref backend) = self.pool {
@@ -846,7 +895,7 @@ impl Session {
     /// Writes the value of a non-shared node (input or constant) of `entry`.
     fn write_node(&mut self, entry: usize, id: NodeId, data: &[u8]) {
         let offset = self.entries[entry].offsets[id as usize];
-        let bytes = unsafe { std::slice::from_raw_parts_mut(self.base.add(offset), data.len()) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(self.base.0.add(offset), data.len()) };
         bytes.copy_from_slice(data);
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         if let Pool::Npu(ref backend) = self.pool
@@ -877,8 +926,9 @@ impl Session {
             {
                 backend.invalidate(base, full_size);
             }
-            let bytes =
-                unsafe { std::slice::from_raw_parts_mut(self.base.add(base + offset), data.len()) };
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(self.base.0.add(base + offset), data.len())
+            };
             bytes.copy_from_slice(data);
             #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
             if let Pool::Npu(ref backend) = self.pool {
@@ -896,7 +946,7 @@ impl Session {
         assert!(offset + data.len() <= size, "Past the end of '{name}'");
         let base = self.entries[entry].offsets[id as usize];
         let bytes =
-            unsafe { std::slice::from_raw_parts_mut(self.base.add(base + offset), data.len()) };
+            unsafe { std::slice::from_raw_parts_mut(self.base.0.add(base + offset), data.len()) };
         bytes.copy_from_slice(data);
     }
 
@@ -927,7 +977,7 @@ impl Session {
         for shared in self.shared.values().filter(|s| s.is_state) {
             let offset = shared.offset.unwrap();
             let bytes =
-                unsafe { std::slice::from_raw_parts_mut(self.base.add(offset), shared.size) };
+                unsafe { std::slice::from_raw_parts_mut(self.base.0.add(offset), shared.size) };
             bytes.fill(0);
             #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
             if let Pool::Npu(ref backend) = self.pool {
@@ -991,19 +1041,32 @@ impl Session {
         if let Pool::Npu(ref backend) = self.pool {
             backend.invalidate(entry.offsets[id as usize], ty.size());
         }
-        let data = unsafe { self.base.add(entry.offsets[id as usize]) } as *const T;
+        let data = unsafe { self.base.0.add(entry.offsets[id as usize]) } as *const T;
         unsafe { std::slice::from_raw_parts(data, ty.num_elements()) }
     }
 
     /// Runs entry 0: the CPU takes each of its steps once what it takes is
     /// done, the first in the plan first, while the NPU runs the first
-    /// segment that can.
+    /// segment that can. Panics if the NPU fails: see [`Self::try_run`].
     pub fn run(&mut self) {
         self.run_entry(0);
     }
 
     /// Runs entry point `entry`.
     pub fn run_entry(&mut self, entry: usize) {
+        self.try_run_entry(entry).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Like [`Self::run`], returning an error if the NPU fails a part of
+    /// it: it does not take the work, does not end it in time, or ends it
+    /// with an error. Outputs and states are then of no use, until states
+    /// are set again and a run succeeds.
+    pub fn try_run(&mut self) -> Result<(), String> {
+        self.try_run_entry(0)
+    }
+
+    /// Like [`Self::try_run`], of entry point `entry`.
+    pub fn try_run_entry(&mut self, entry: usize) -> Result<(), String> {
         // Flush any dirty CPU temporaries left by other entries in the
         // overlapping temporary region before this entry runs on the NPU, so
         // late cache evictions cannot clobber NPU-only buffers in DDR.
@@ -1034,8 +1097,9 @@ impl Session {
                 && let Pool::Npu(ref mut backend) = self.pool
                 && backend.segment_done()
             {
-                backend.finish_segment();
-                (done[i], running) = (true, None);
+                running = None;
+                backend.finish_segment()?;
+                done[i] = true;
             }
             let ready =
                 |i: usize| !done[i] && self.entries[entry].waits[i].iter().all(|&w| done[w]);
@@ -1053,7 +1117,7 @@ impl Session {
                     unreachable!()
                 };
                 let e = &self.entries[entry];
-                backend.start_segment(entry, segment, &e.graph, &e.offsets);
+                backend.start_segment(entry, segment, &e.graph, &e.offsets)?;
                 running = Some(i);
             }
             let _ = start;
@@ -1076,7 +1140,7 @@ impl Session {
                     }
                 }
                 let tensor = |id: NodeId| cpu::Tensor {
-                    data: unsafe { self.base.add(e.offsets[id as usize]) },
+                    data: unsafe { self.base.0.add(e.offsets[id as usize]) },
                     ty: &e.graph.node(id).ty,
                 };
                 inputs.clear();
@@ -1091,7 +1155,7 @@ impl Session {
                         unreachable!()
                     };
                     let pos = unsafe {
-                        *(self.base.add(e.offsets[pos_id as usize]) as *const u32) as usize
+                        *(self.base.0.add(e.offsets[pos_id as usize]) as *const u32) as usize
                     };
                     let value_ty = &e.graph.node(value).ty;
                     let row_bytes = value_ty.size() / value_ty.shape[0];
@@ -1106,7 +1170,7 @@ impl Session {
             };
             #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
             if let Pool::Npu(ref mut backend) = self.pool {
-                backend.finish_segment();
+                backend.finish_segment()?;
             }
             done[i] = true;
         }
@@ -1128,6 +1192,7 @@ impl Session {
                 backend.invalidate(e.offsets[id as usize], e.graph.node(id).ty.size());
             }
         }
+        Ok(())
     }
 }
 
@@ -1156,6 +1221,11 @@ impl Entry<'_> {
         self.session.set_bytes_in(self.index, name, data);
     }
 
+    /// See [`Session::try_set_bytes`].
+    pub fn try_set_bytes(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
+        self.session.try_set_bytes_in(self.index, name, data)
+    }
+
     pub fn set_bytes_at(&mut self, name: &str, offset: usize, data: &[u8]) {
         self.session.set_bytes_at_in(self.index, name, offset, data);
     }
@@ -1174,6 +1244,11 @@ impl Entry<'_> {
 
     pub fn run(&mut self) {
         self.session.run_entry(self.index);
+    }
+
+    /// See [`Session::try_run`].
+    pub fn try_run(&mut self) -> Result<(), String> {
+        self.session.try_run_entry(self.index)
     }
 }
 
@@ -1262,6 +1337,13 @@ mod tests {
         };
         let mut multi = Session::with_graphs(vec![g0.clone(), g1.clone()], &desc);
         let mut ref_single = Session::new_cpu(g1);
+        let reasons = multi.cpu_operations();
+        assert!(!reasons.is_empty());
+        assert!((reasons.iter()).all(|reason| reason.1 == "the session asks for no NPU"));
+        let named = multi.try_set_bytes("y", &[]);
+        assert_eq!(named.unwrap_err(), "no input, parameter or state named 'y'");
+        let sized = multi.try_set_bytes("w", &[0; 4]);
+        assert_eq!(sized.unwrap_err(), "'w' takes 64 bytes, not 4");
         // Identity weight matrix.
         let w = [
             1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
