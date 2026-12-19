@@ -593,6 +593,45 @@ fn biases() {
     }
 }
 
+/// ReLUs after products, of tokens alone and of GEMMs: plain, after a bias,
+/// after a residual, after parts of the columns with and without a bias,
+/// and on their own.
+#[test]
+fn relus() {
+    for tokens in [1, 40] {
+        let (columns, rows) = (512, 128);
+        let wide = if tokens == 1 { columns } else { 2304 };
+        let mut g = Graph::new();
+        let r = g.input("r", TensorType::f32(&[tokens, rows]));
+        let [x, xb, xr] =
+            ["x", "xb", "xr"].map(|name| g.input(name, TensorType::f32(&[tokens, columns])));
+        let xw = g.input("xw", TensorType::f32(&[tokens, wide]));
+        let [w, wb, wr] = ["w", "wb", "wr"]
+            .map(|name| g.parameter(name, TensorType::new(&[rows, columns], DType::BF16)));
+        let ww = g.parameter("ww", TensorType::new(&[rows, wide], DType::BF16));
+        let b = g.parameter("b", TensorType::f32(&[rows]));
+        let plain = g.matmul_bt(x, w);
+        let plain = g.unary(Unary::Relu, plain);
+        let biased = g.matmul_bt(xb, wb);
+        let biased = g.add_bias(biased, b);
+        let biased = g.unary(Unary::Relu, biased);
+        let residual = g.matmul_bt(xr, wr);
+        let residual = g.add(r, residual);
+        let residual = g.unary(Unary::Relu, residual);
+        let parts = g.matmul_bt(xw, ww);
+        let parts = g.unary(Unary::Relu, parts);
+        let xw2 = g.input("xw2", TensorType::f32(&[tokens, wide]));
+        let ww2 = g.parameter("ww2", TensorType::new(&[rows, wide], DType::BF16));
+        let b2 = g.parameter("b2", TensorType::f32(&[rows]));
+        let biased_parts = g.matmul_bt(xw2, ww2);
+        let biased_parts = g.add_bias(biased_parts, b2);
+        let biased_parts = g.unary(Unary::Relu, biased_parts);
+        let alone = g.unary(Unary::Relu, r);
+        g.set_outputs(&[plain, biased, residual, parts, biased_parts, alone]);
+        compare(g, 0, 2e-2);
+    }
+}
+
 /// Products of one input that go to host memory in four runs: their results
 /// are apart in the pool, and one of them splits between the halves of the
 /// output.
