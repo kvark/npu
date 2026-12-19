@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
-use npu::{Bf16, DType, Graph, Session, TensorType, Unary};
+use npu::{Bf16, DType, Fallback, Graph, Session, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -323,8 +323,11 @@ fn refusals() {
         return;
     };
     let refusals = [
-        (y, "40 columns, not a multiple of 16 up to 8192".to_string()),
-        (z, "not next to a matrix product".to_string()),
+        (
+            y,
+            Fallback::Refused("40 columns, not a multiple of 16 up to 8192".into()),
+        ),
+        (z, Fallback::Refused("not next to a matrix product".into())),
     ];
     assert_eq!(session.cpu_operations(), refusals);
 }

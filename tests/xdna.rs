@@ -5,7 +5,7 @@
 
 mod common;
 
-use npu::{Bf16, DType, Graph, Session, SessionDesc, TensorType, Unary};
+use npu::{Bf16, DType, Fallback, Graph, Session, SessionDesc, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -61,15 +61,16 @@ fn compare_with(g: Graph, desc: &SessionDesc, cpu_nodes: usize, tolerance: f32, 
         return;
     };
     // GEMMs on AIE2P take no norm or bias, yet, and AIE2 takes no 4-bit
-    // weights: theirs go to the CPU on top.
+    // weights or GELU: theirs go to the CPU on top.
     let operations = npu.cpu_operations();
     let by_arch = [
         "GEMMs on AIE2P take no norm",
         "GEMMs on AIE2P take no bias",
         "4-bit weights on AIE2",
+        "GELU on AIE2P alone",
     ];
     let refused = (operations.iter())
-        .filter(|(_, why)| by_arch.contains(&why.as_str()))
+        .filter(|(_, why)| matches!(why, Fallback::Refused(why) if by_arch.contains(&why.as_str())))
         .count();
     assert_eq!(
         npu.cpu_nodes() - refused,
@@ -178,10 +179,32 @@ fn refusals() {
         return;
     };
     let refusals = [
-        (y, "4096 columns, over 2048".to_string()),
-        (v, "a product by a matrix not transposed".to_string()),
+        (y, Fallback::Refused("4096 columns, over 2048".into())),
+        (
+            v,
+            Fallback::Refused("a product by a matrix not transposed".into()),
+        ),
     ];
     assert_eq!(session.cpu_operations(), refusals);
+}
+
+/// A graph the CPU runs sooner, by the estimates, says so rather than that
+/// there is no NPU.
+#[test]
+fn estimated_fallback() {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    if !npu::device().is_ok_and(|device| device.driver.starts_with("amdxdna")) {
+        eprintln!("Skipping: no AMD NPU");
+        return;
+    }
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 64]));
+    let w = g.parameter("w", TensorType::new(&[64, 64], DType::BF16));
+    let y = g.matmul_bt(x, w);
+    g.set_outputs(&[y]);
+    let session = Session::new(g);
+    assert_eq!(session.fallback(), Some(&Fallback::Estimated));
+    assert_eq!(session.cpu_operations(), [(y, Fallback::Estimated)]);
 }
 
 #[test]
@@ -399,6 +422,17 @@ fn layer_norm() {
     }
 }
 
+/// Whether the NPU is AIE2P, which takes GELU and 4-bit weights: AIE2
+/// leaves them to the CPU.
+fn aie2p() -> bool {
+    let _turn = NPU.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[1, 16]));
+    let y = g.unary(Unary::GeluTanh, x);
+    g.set_outputs(&[y]);
+    on_npu(g, &SessionDesc::default()).is_some_and(|npu| npu.cpu_nodes() == 0)
+}
+
 /// GELU in its `tanh` form, as `x sigmoid(2 u)`, which keeps tiny values.
 fn gelu_tanh(x: f64) -> f64 {
     let u = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x);
@@ -559,6 +593,127 @@ fn biases() {
     }
 }
 
+/// ReLUs after products, of tokens alone and of GEMMs: plain, after a bias,
+/// after a residual, after parts of the columns with and without a bias,
+/// and on their own.
+#[test]
+fn relus() {
+    for tokens in [1, 40] {
+        let (columns, rows) = (512, 128);
+        let wide = if tokens == 1 { columns } else { 2304 };
+        let mut g = Graph::new();
+        let r = g.input("r", TensorType::f32(&[tokens, rows]));
+        let [x, xb, xr] =
+            ["x", "xb", "xr"].map(|name| g.input(name, TensorType::f32(&[tokens, columns])));
+        let xw = g.input("xw", TensorType::f32(&[tokens, wide]));
+        let [w, wb, wr] = ["w", "wb", "wr"]
+            .map(|name| g.parameter(name, TensorType::new(&[rows, columns], DType::BF16)));
+        let ww = g.parameter("ww", TensorType::new(&[rows, wide], DType::BF16));
+        let b = g.parameter("b", TensorType::f32(&[rows]));
+        let plain = g.matmul_bt(x, w);
+        let plain = g.unary(Unary::Relu, plain);
+        let biased = g.matmul_bt(xb, wb);
+        let biased = g.add_bias(biased, b);
+        let biased = g.unary(Unary::Relu, biased);
+        let residual = g.matmul_bt(xr, wr);
+        let residual = g.add(r, residual);
+        let residual = g.unary(Unary::Relu, residual);
+        let parts = g.matmul_bt(xw, ww);
+        let parts = g.unary(Unary::Relu, parts);
+        let xw2 = g.input("xw2", TensorType::f32(&[tokens, wide]));
+        let ww2 = g.parameter("ww2", TensorType::new(&[rows, wide], DType::BF16));
+        let b2 = g.parameter("b2", TensorType::f32(&[rows]));
+        let biased_parts = g.matmul_bt(xw2, ww2);
+        let biased_parts = g.add_bias(biased_parts, b2);
+        let biased_parts = g.unary(Unary::Relu, biased_parts);
+        let alone = g.unary(Unary::Relu, r);
+        g.set_outputs(&[plain, biased, residual, parts, biased_parts, alone]);
+        compare(g, 0, 2e-2);
+    }
+}
+
+/// Convolutions as products of windows of images, which the NPU reads from
+/// copies of the images in `bf16` with zeros around them: of images that
+/// the host writes, of 3 x 3 and 1 x 1 windows, strided or not, with zeros
+/// or not, of lines longer than a group of tokens, of rows of windows
+/// longer than the steps of a part, of columns not a multiple of 64, and of
+/// an image that a GEMM writes for them alone, and of lines past what a
+/// buffer descriptor wraps. The CPU makes those of an image that the NPU
+/// makes otherwise.
+#[test]
+fn windows() {
+    let mut g = Graph::new();
+    let rows = 64;
+    let weights = |g: &mut Graph, name: &str, columns: usize| {
+        g.parameter(name, TensorType::new(&[rows, columns], DType::BF16))
+    };
+    let conv = |g: &mut Graph, x, name: &str, kernel: [usize; 2], stride, padding| {
+        let c = g.node(x).ty.shape[3];
+        let w = weights(g, name, kernel[0] * kernel[1] * c);
+        let windows = g.im2col_2d(x, kernel, stride, padding);
+        g.matmul_bt(windows, w)
+    };
+    let x = g.input("x", TensorType::f32(&[2, 9, 10, 64]));
+    let same = conv(&mut g, x, "same", [3, 3], [1, 1], [1, 1]);
+    let b = g.parameter("b", TensorType::f32(&[rows]));
+    let same = g.add_bias(same, b);
+    let same = g.unary(Unary::Relu, same);
+    let strided = conv(&mut g, x, "strided", [3, 3], [2, 2], [1, 1]);
+    // Of the same image, without zeros around it.
+    let unpadded = conv(&mut g, x, "unpadded", [1, 1], [2, 2], [0, 0]);
+    // An image of windows and of a plain product: copies of each.
+    let x2 = g.input("x2", TensorType::f32(&[2, 9, 10, 64]));
+    let down = conv(&mut g, x2, "down", [1, 1], [2, 2], [0, 0]);
+    let flat = g.reshape(x2, &[180, 64]);
+    let w1 = weights(&mut g, "w1", 64);
+    let plain = g.matmul_bt(flat, w1);
+    // Lines of 80, past a group, and 288 columns, past a multiple of 64.
+    let long = g.input("long", TensorType::f32(&[1, 3, 80, 32]));
+    let long = conv(&mut g, long, "wlong", [3, 3], [1, 1], [1, 1]);
+    let long = g.unary(Unary::Relu, long);
+    // Rows of windows of 96 steps, in two parts each.
+    let deep = g.input("deep", TensorType::f32(&[1, 4, 5, 1024]));
+    let deep = conv(&mut g, deep, "wdeep", [3, 3], [1, 1], [1, 1]);
+    // A line, as of a convolution along it.
+    let line = g.input("line", TensorType::f32(&[100, 64]));
+    let wl = weights(&mut g, "wl", 3 * 64);
+    let line = g.im2col(line, 3, 2);
+    let line = g.matmul_bt(line, wl);
+    // An image that a GEMM writes, of a bias and a ReLU, for windows that
+    // add a residual.
+    let x3 = g.input("x3", TensorType::f32(&[180, 64]));
+    let r = g.input("r", TensorType::f32(&[180, rows]));
+    let w3 = weights(&mut g, "w3", 64);
+    let b3 = g.parameter("b3", TensorType::f32(&[rows]));
+    let made = g.matmul_bt(x3, w3);
+    let made = g.add_bias(made, b3);
+    let made = g.unary(Unary::Relu, made);
+    let made = g.reshape(made, &[2, 9, 10, rows]);
+    let after = conv(&mut g, made, "after", [3, 3], [1, 1], [1, 1]);
+    let after = g.add(r, after);
+    let after = g.unary(Unary::Relu, after);
+    // A line past 1023 tokens, which no group of tokens crosses: of the
+    // host, and one that a GEMM writes.
+    let wide = g.input("wide", TensorType::f32(&[1100, 64]));
+    let ww = weights(&mut g, "ww", 3 * 64);
+    let wide = g.im2col(wide, 3, 1);
+    let wide = g.matmul_bt(wide, ww);
+    let x4 = g.input("x4", TensorType::f32(&[1100, 64]));
+    let w4 = weights(&mut g, "w4", 64);
+    let made = g.matmul_bt(x4, w4);
+    let made = g.reshape(made, &[1, 1, 1100, rows]);
+    let wider = conv(&mut g, made, "wider", [1, 3], [1, 1], [0, 1]);
+    // An image that the NPU makes, not by a GEMM: the CPU makes windows.
+    let small = g.input("small", TensorType::f32(&[1, 4, 4, 32]));
+    let small = g.unary(Unary::Relu, small);
+    let small = conv(&mut g, small, "wsmall", [3, 3], [1, 1], [1, 1]);
+    let outputs = [
+        same, strided, unpadded, down, plain, long, deep, line, after, wide, wider, small,
+    ];
+    g.set_outputs(&outputs);
+    compare(g, 1, 2e-2);
+}
+
 /// Products of one input that go to host memory in four runs: their results
 /// are apart in the pool, and one of them splits between the halves of the
 /// output.
@@ -641,6 +796,7 @@ fn fused() {
 /// these.
 #[test]
 fn glu() {
+    let aie2p = aie2p();
     for (tokens, dtype, f) in [
         (1, DType::BF16, Unary::GeluTanh),
         (3, DType::BF16, Unary::GeluTanh),
@@ -650,6 +806,11 @@ fn glu() {
         (70, DType::Q4, Unary::Silu),
         (70, DType::Q4, Unary::GeluTanh),
     ] {
+        // AIE2 runs neither on the NPU, nor so what they would fuse with.
+        if (f == Unary::GeluTanh || dtype == DType::Q4) && !aie2p {
+            eprintln!("Skipping {f:?} of {dtype:?} products: AIE2 has no GELU or 4-bit weights");
+            continue;
+        }
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[tokens, 768]));
         let [wg, wu] = ["gate", "up"].map(|n| g.parameter(n, TensorType::new(&[1536, 768], dtype)));
@@ -828,6 +989,56 @@ fn exported() {
     let (_, worst) = common::worst(y, cpu.output::<f32>(0));
     assert!(worst <= 1e-2, "Off by {worst}");
     unsafe { libc::munmap(map, size) };
+}
+
+/// GEMMs of columns not a multiple of 64, as SmolVLA's 720: the host's
+/// copy of `x` in `bf16` pads its rows with zeros, as the weights do theirs.
+#[test]
+fn padded_gemm() {
+    for tokens in [50, 7] {
+        let mut g = Graph::new();
+        let x = g.input("x", TensorType::f32(&[tokens, 720]));
+        let n = g.parameter("n", TensorType::new(&[720], DType::BF16));
+        let n2 = g.parameter("n2", TensorType::new(&[720], DType::BF16));
+        let wq = g.parameter("wq", TensorType::new(&[960, 720], DType::BF16));
+        let bq = g.parameter("bq", TensorType::f32(&[960]));
+        let wg = g.parameter("wg", TensorType::new(&[256, 720], DType::BF16));
+        let wu = g.parameter("wu", TensorType::new(&[256, 720], DType::BF16));
+        let wd = g.parameter("wd", TensorType::new(&[720, 256], DType::BF16));
+        let h = g.rms_norm(x, n, 1e-5);
+        let q = g.matmul_bt(h, wq);
+        let q = g.add_bias(q, bq);
+        let h2 = g.rms_norm(x, n2, 1e-5);
+        let gate = g.matmul_bt(h2, wg);
+        let up = g.matmul_bt(h2, wu);
+        let gate = g.unary(Unary::Silu, gate);
+        let m = g.mul(gate, up);
+        let d = g.matmul_bt(m, wd);
+        let y = g.add(x, d);
+        g.set_outputs(&[q, y]);
+        // The norms go to the CPU, which makes the copies of what they give.
+        compare(g, 2, 2e-2);
+    }
+}
+
+/// A padded product takes no `x` that the NPU makes, for the host's copy.
+#[test]
+fn padded_gemm_of_npu_values() {
+    let mut g = Graph::new();
+    let x = g.input("x", TensorType::f32(&[50, 64]));
+    let w0 = g.parameter("w0", TensorType::new(&[720, 64], DType::BF16));
+    let w1 = g.parameter("w1", TensorType::new(&[64, 720], DType::BF16));
+    let a = g.matmul_bt(x, w0);
+    let b = g.matmul_bt(a, w1);
+    g.set_outputs(&[b]);
+    let Some(session) = on_npu(g, &SessionDesc::default()) else {
+        return;
+    };
+    let why = "720 columns, not a multiple of 64, of a value made on the NPU";
+    assert_eq!(
+        session.cpu_operations(),
+        [(b, Fallback::Refused(why.into()))]
+    );
 }
 
 /// Native `DType::BF16` GEMMs on the NPU: `bf16` inputs and outputs directly

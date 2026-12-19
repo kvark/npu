@@ -307,6 +307,21 @@ pub(super) fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>
     a.bind(label(Routine::GeluMul));
     gelu_mul(&mut a);
     a.emit(ret());
+    // Floats that are not negative are the signed integers that are not,
+    // in order: `max(x, 0)` of their bits is that of `x`.
+    let positive = a.label();
+    a.bind(label(Routine::AddRelu));
+    a.emit(vadd(D, A, B, MODE));
+    a.emit(jump(positive));
+    a.bind(label(Routine::Relu));
+    a.emit(vmov_dm(D, B));
+    a.bind(positive);
+    for q in 0..2 {
+        a.emit(vmov_x(X(0), quarter(D, q)));
+        a.emit(vmax(X(0), X(0), ZEROS, true));
+        a.emit(vmov_x(quarter(D, q), X(0)));
+    }
+    a.emit(ret());
     a.bind(start);
     a.emit(mova(R(6), ROUND_TO_EVEN));
     a.emit(mov_rounding(R(6)));

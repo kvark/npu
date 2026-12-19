@@ -378,8 +378,12 @@ pub enum Routine {
     Gelu,
     /// `gelu(A) B`, on AIE2P alone.
     GeluMul,
+    /// `max(B, 0)`
+    Relu,
+    /// `max(A + B, 0)`
+    AddRelu,
 }
-pub(super) const ROUTINES: usize = 7;
+pub(super) const ROUTINES: usize = 9;
 
 /// Cycles the core counts when a session asks: in each phase of its work,
 /// and in each waiting for its stream, in that order in [`memory::TIMES`].
@@ -713,6 +717,24 @@ fn build(desc: &SessionDesc, partner: bool, kernels: u32) -> (Vec<u8>, [u32; ROU
     a.bind(label(Routine::GeluMul));
     a.bind(label(Routine::Mul));
     math::multiplies(&mut a, ENV, &[(D, A, B), (D2, A2, B2)]);
+    a.emit(ret());
+    // Floats that are not negative are the signed integers that are not,
+    // in order: `x - min(x, 0)` of their bits is `max(x, 0)`.
+    let positive = a.label();
+    a.bind(label(Routine::AddRelu));
+    a.emit(vadd(D, A, B, MODE_ACC));
+    a.emit(vadd(D2, A2, B2, MODE_ACC));
+    a.emit(jump(positive));
+    a.bind(label(Routine::Relu));
+    copy_acc(&mut a, D, B);
+    copy_acc(&mut a, D2, B2);
+    a.bind(positive);
+    for d in [D, D2] {
+        a.emit(vmov_x(X(8), d));
+        a.emit(vmin(X(9), R(17), X(8), ZEROS, true));
+        a.emit(vsub32(X(8), X(8), X(9)));
+        a.emit(vmov_x(d, X(8)));
+    }
     a.emit(ret());
     a.bind(start);
     a.emit(mova(R(6), ROUND_TO_EVEN));
