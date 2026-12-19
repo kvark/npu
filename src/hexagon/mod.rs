@@ -303,27 +303,22 @@ impl Backend {
     }
 
     /// The backend of `graphs`, whose values take `size` bytes at `offsets`,
-    /// and the steps of each run; `None` without a DSP, or if it would run
-    /// nothing.
+    /// and the steps of each run, or why there is none: without a DSP, or
+    /// if it would run nothing.
     pub(crate) fn new(
         graphs: &[Graph],
         _: Prepared,
         offsets: &[Vec<usize>],
         size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
-        found()?;
+    ) -> Result<(Self, Vec<Vec<Step>>), String> {
+        found().ok_or("no Hexagon DSP")?;
         let count = workers();
         let (plan, plans) =
-            Plan::new_all(graphs, offsets, size, count, desc.hmx.then(hmx).flatten())?;
-        let module = module()?;
-        let pool = match Shared::new(plan.size) {
-            Ok(pool) => pool,
-            Err(e) => {
-                log::warn!("Hexagon: {e}");
-                return None;
-            }
-        };
+            Plan::new_all(graphs, offsets, size, count, desc.hmx.then(hmx).flatten())
+                .ok_or("the DSP takes none of it")?;
+        let module = module().ok_or("the DSP does not load our module")?;
+        let pool = Shared::new(plan.size).map_err(|e| format!("Hexagon: {e}"))?;
         unsafe { pool.ptr.write_bytes(0, plan.size) };
         // A run of nothing, by one worker, tells whether the DSP takes the
         // pool, before workers wait for one another on it.
@@ -338,11 +333,8 @@ impl Backend {
             call(module, &probe)
         };
         if let Err(e) = probed {
-            log::warn!(
-                "Hexagon: a pool of {} bytes is not for the DSP: {e:#x}",
-                pool.size
-            );
-            return None;
+            let size = pool.size;
+            return Err(format!("a pool of {size} bytes is not for the DSP: {e:#x}"));
         }
         log::debug!("Hexagon: a pool of {} bytes", pool.size);
         let payloads: Vec<Payloads> = plan
@@ -382,7 +374,7 @@ impl Backend {
             workers,
             count,
         };
-        Some((backend, plans))
+        Ok((backend, plans))
     }
 
     pub(crate) fn pool(&self) -> *mut u8 {
@@ -476,12 +468,15 @@ impl Backend {
         index: usize,
         graph: &Graph,
         offsets: &[usize],
-    ) {
+    ) -> Result<(), String> {
         self.run_segment(index, graph, offsets);
+        Ok(())
     }
 
     /// Nothing runs past [`Self::start_segment`].
-    pub(crate) fn finish_segment(&mut self) {}
+    pub(crate) fn finish_segment(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 
     pub(crate) fn segment_done(&self) -> bool {
         true
