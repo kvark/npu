@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, path::Path};
 
-use npu::{DType, Graph, NodeId, Session, SessionDesc, TensorType};
+use npu::{DType, Graph, NodeId, Session, TensorType};
 use serde_json::Value;
 
 use crate::{mel::Mel, tokenizer::Tokenizer, weights::Weights};
@@ -289,11 +289,7 @@ impl Whisper {
                 positions: positions[..frames * config.width].to_vec(),
             });
         }
-        let desc = SessionDesc {
-            npu: !cpu,
-            ..SessionDesc::default()
-        };
-        let mut model = Session::try_with_graphs(graphs, &desc)?;
+        let mut model = crate::session(graphs, cpu)?;
         weights.bind(&mut model, |name| Some(name.to_string()))?;
         // A model of one language forces no language's token.
         let all: Vec<u32> = LANGUAGES.iter().filter_map(|l| tokenizer.id(l)).collect();

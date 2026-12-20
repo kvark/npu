@@ -6,7 +6,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
     path::PathBuf,
 };
 
@@ -40,32 +39,9 @@ impl Line {
     pub(crate) const ZERO: Self = Self([0; ALIGNMENT]);
 }
 
-/// Why an operation runs on the CPU.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Fallback {
-    /// No NPU runs the session: none was asked for or found, it could not
-    /// be opened, or it could not set up for the graphs. Says why.
-    NoNpu(String),
-    /// The NPU takes no such operation: why, as of its shapes, types or
-    /// neighbors.
-    Refused(String),
-}
-
-impl fmt::Display for Fallback {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::NoNpu(ref why) => write!(f, "no NPU: {why}"),
-            Self::Refused(ref why) => f.write_str(why),
-        }
-    }
-}
-
 enum Pool {
-    /// Memory of the host, for a session that the CPU runs all of, and why.
-    Host {
-        _memory: Box<[Line]>,
-        fallback: Fallback,
-    },
+    /// Memory of the host, for a session of the CPU.
+    Host { _memory: Box<[Line]> },
     #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
     Npu(Box<crate::device::Backend>),
 }
@@ -74,7 +50,9 @@ enum Pool {
 /// environment, which callers may read to fill this in.
 #[derive(Clone, Debug)]
 pub struct SessionDesc {
-    /// Whether to look for an NPU. The CPU runs what it does not.
+    /// Whether an NPU runs the session, with the CPU for the operations it
+    /// has no kernel for: there is no session if no NPU takes it. Otherwise
+    /// the CPU runs it all.
     pub npu: bool,
     /// Where programs of the Neural Engine are kept, for its daemon to
     /// compile and to find again: by default, in the user's temporary
@@ -564,7 +542,8 @@ pub(crate) fn layout(graph: &Graph, unstored: &[NodeId]) -> (Vec<usize>, usize) 
 }
 
 impl Session {
-    /// Runs on the NPU if there is one, on the CPU otherwise.
+    /// Runs on the NPU. Panics if no NPU takes the session, as
+    /// [`Self::with_desc`] does: the CPU runs one only by [`Self::new_cpu`].
     pub fn new(graph: Graph) -> Self {
         Self::with_desc(graph, &SessionDesc::default())
     }
@@ -578,11 +557,16 @@ impl Session {
         Self::with_desc(graph, &desc)
     }
 
+    /// Runs as `desc` says. Panics where [`Self::try_with_desc`] returns an
+    /// error.
     pub fn with_desc(graph: Graph, desc: &SessionDesc) -> Self {
         Self::try_with_desc(graph, desc).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// Like [`Self::with_desc`], returning an error if `graph` is invalid.
+    /// Like [`Self::with_desc`], returning an error if `graph` is invalid,
+    /// or if `desc` asks for an NPU and none takes the session: there is
+    /// none, it does not open, or it cannot set up for the graph. The error
+    /// then starts with "no NPU".
     pub fn try_with_desc(graph: Graph, desc: &SessionDesc) -> Result<Self, String> {
         Self::try_with_graphs(vec![graph], desc)
     }
@@ -595,7 +579,8 @@ impl Session {
     }
 
     /// Like [`Self::with_graphs`], returning an error if `graphs` is empty,
-    /// any graph is invalid, or shared parameter/state definitions conflict.
+    /// any graph is invalid, shared parameter/state definitions conflict, or
+    /// no NPU takes the session that `desc` asks one for.
     pub fn try_with_graphs(graphs: Vec<Graph>, desc: &SessionDesc) -> Result<Self, String> {
         validate_shared(&graphs)?;
         let mut all_names = Vec::with_capacity(graphs.len());
@@ -611,7 +596,7 @@ impl Session {
             }
             all_names.push(names);
         }
-        let (mut session, persistent) = Self::with_pool(graphs, all_names, desc);
+        let (mut session, persistent) = Self::with_pool(graphs, all_names, desc)?;
         for entry in &mut session.entries {
             entry.waits = waits(&entry.graph, &entry.offsets, &entry.plan);
             entry.has_npu = entry.plan.iter().any(|s| matches!(s, Step::Npu(_)));
@@ -667,59 +652,49 @@ impl Session {
         graphs: Vec<Graph>,
         all_names: Vec<HashMap<String, NodeId>>,
         desc: &SessionDesc,
-    ) -> (Self, usize) {
+    ) -> Result<(Self, usize), String> {
         let count = graphs.len();
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
-        let fallback = if desc.npu {
+        if desc.npu {
             let (unstored, prepared) = crate::device::Backend::prepare(&graphs, desc);
             let (all_offsets, size, persistent, shared) = layout_all(&graphs, &unstored);
-            match crate::device::Backend::new(&graphs, prepared, &all_offsets, size, desc) {
-                Ok((backend, plans)) => {
-                    let base = backend.pool();
-                    unsafe { base.write_bytes(0, size) };
-                    backend.flush(0, size);
-                    let entries = graphs
-                        .into_iter()
-                        .zip(all_offsets)
-                        .zip(plans)
-                        .zip(all_names)
-                        .map(|(((graph, offsets), plan), names)| EntryPlan {
-                            graph,
-                            offsets,
-                            plan,
-                            waits: Vec::new(),
-                            names,
-                            npu_written_states: Vec::new(),
-                            cpu_temp_range: None,
-                            has_npu: false,
-                        })
-                        .collect();
-                    return (
-                        Self {
-                            entries,
-                            shared,
-                            pool: Pool::Npu(Box::new(backend)),
-                            base: Base(base),
-                            exported: false,
-                            dirty_states: HashSet::new(),
-                            dirty_temps: vec![false; count],
-                        },
-                        persistent,
-                    );
-                }
-                Err(fallback) => fallback,
-            }
-        } else {
-            Fallback::NoNpu("none asked for".into())
-        };
+            let (backend, plans) =
+                crate::device::Backend::new(&graphs, prepared, &all_offsets, size, desc)
+                    .map_err(|why| format!("no NPU: {why}"))?;
+            let base = backend.pool();
+            unsafe { base.write_bytes(0, size) };
+            backend.flush(0, size);
+            let entries = graphs
+                .into_iter()
+                .zip(all_offsets)
+                .zip(plans)
+                .zip(all_names)
+                .map(|(((graph, offsets), plan), names)| EntryPlan {
+                    graph,
+                    offsets,
+                    plan,
+                    waits: Vec::new(),
+                    names,
+                    npu_written_states: Vec::new(),
+                    cpu_temp_range: None,
+                    has_npu: false,
+                })
+                .collect();
+            let session = Self {
+                entries,
+                shared,
+                pool: Pool::Npu(Box::new(backend)),
+                base: Base(base),
+                exported: false,
+                dirty_states: HashSet::new(),
+                dirty_temps: vec![false; count],
+            };
+            return Ok((session, persistent));
+        }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
-        let fallback = Fallback::NoNpu(match desc.npu {
-            true => "no NPU backend for this system".into(),
-            false => "none asked for".into(),
-        });
-        // Systems without NPU backends take no `log`, nor need it here.
-        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
-        log::info!("The CPU runs it all: {fallback}");
+        if desc.npu {
+            return Err("no NPU: no NPU backend for this system".into());
+        }
         let empty: Vec<Vec<NodeId>> = vec![Vec::new(); count];
         let (all_offsets, size, persistent, shared) = layout_all(&graphs, &empty);
         let mut host = vec![Line::ZERO; size / ALIGNMENT].into_boxed_slice();
@@ -745,21 +720,16 @@ impl Session {
                 }
             })
             .collect();
-        (
-            Self {
-                entries,
-                shared,
-                pool: Pool::Host {
-                    _memory: host,
-                    fallback,
-                },
-                base: Base(base),
-                exported: false,
-                dirty_states: HashSet::new(),
-                dirty_temps: vec![false; count],
-            },
-            persistent,
-        )
+        let session = Self {
+            entries,
+            shared,
+            pool: Pool::Host { _memory: host },
+            base: Base(base),
+            exported: false,
+            dirty_states: HashSet::new(),
+            dirty_temps: vec![false; count],
+        };
+        Ok((session, persistent))
     }
 
     /// Mutable handle to entry point `index` (for setting its inputs, running
@@ -786,18 +756,10 @@ impl Session {
         &self.entries[index].graph
     }
 
-    /// Whether operations run on an NPU.
+    /// Whether the session is of an NPU, which runs all that it has kernels
+    /// for, and not of the CPU alone.
     pub fn has_npu(&self) -> bool {
         !matches!(self.pool, Pool::Host { .. })
-    }
-
-    /// Why the CPU runs all of the session, if it does.
-    pub fn fallback(&self) -> Option<&Fallback> {
-        match self.pool {
-            Pool::Host { ref fallback, .. } => Some(fallback),
-            #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
-            Pool::Npu(_) => None,
-        }
     }
 
     /// Cycles the NPU's cores counted, if the descriptor asked: for each
@@ -825,12 +787,12 @@ impl Session {
     }
 
     /// Operations of entry 0 that run on the CPU, each with why.
-    pub fn cpu_operations(&self) -> Vec<(NodeId, Fallback)> {
+    pub fn cpu_operations(&self) -> Vec<(NodeId, String)> {
         self.cpu_operations_of(0)
     }
 
     /// Operations of entry `index` that run on the CPU, each with why.
-    pub fn cpu_operations_of(&self, index: usize) -> Vec<(NodeId, Fallback)> {
+    pub fn cpu_operations_of(&self, index: usize) -> Vec<(NodeId, String)> {
         let entry = &self.entries[index];
         let ids = entry.plan.iter().filter_map(|step| match *step {
             Step::Cpu(id) => Some(id),
@@ -838,7 +800,7 @@ impl Session {
         });
         ids.map(|id| {
             let why = match self.pool {
-                Pool::Host { ref fallback, .. } => fallback.clone(),
+                Pool::Host { .. } => "a session of the CPU".to_string(),
                 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
                 Pool::Npu(ref backend) => backend.refusal(index, &entry.graph, id),
             };
@@ -1232,7 +1194,7 @@ impl Entry<'_> {
         self.session.cpu_nodes_of(self.index)
     }
 
-    pub fn cpu_operations(&self) -> Vec<(NodeId, Fallback)> {
+    pub fn cpu_operations(&self) -> Vec<(NodeId, String)> {
         self.session.cpu_operations_of(self.index)
     }
 
@@ -1277,20 +1239,25 @@ impl Entry<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fallback, Session, SessionDesc, layout, layout_all, reduced};
+    use super::{Session, SessionDesc, layout, layout_all, reduced};
     use crate::ir::{DType, Graph, TensorType};
 
+    /// The CPU runs a session only if asked to: one of an NPU is of an
+    /// NPU, or is none, and says why.
     #[test]
-    fn cpu_sessions_say_why() {
+    fn no_npu_is_an_error() {
         let mut g = Graph::new();
         let x = g.input("x", TensorType::f32(&[2, 8]));
         let y = g.add(x, x);
         g.set_outputs(&[y]);
-        let session = Session::new_cpu(g);
-        let none = Fallback::NoNpu("none asked for".into());
-        assert_eq!(session.fallback(), Some(&none));
-        assert_eq!(session.cpu_operations(), [(y, none.clone())]);
-        assert_eq!(none.to_string(), "no NPU: none asked for");
+        let session = Session::new_cpu(g.clone());
+        assert!(!session.has_npu());
+        let why = "a session of the CPU".to_string();
+        assert_eq!(session.cpu_operations(), [(y, why)]);
+        match Session::try_with_desc(g, &SessionDesc::default()) {
+            Ok(session) => assert!(session.has_npu()),
+            Err(e) => assert!(e.starts_with("no NPU: "), "{e}"),
+        }
     }
 
     #[test]

@@ -60,8 +60,8 @@ jobs:
       - name: LLVM
         if: runner.os == 'Linux'
         run: rustup component add llvm-tools
-      # Runners have no NPU: sessions run on the CPU, and the tests that
-      # compare an NPU with the CPU pass vacuously. Examples build too.
+      # Runners have no NPU: there are no sessions of one, and the tests
+      # that compare an NPU with the CPU skip. Examples build too.
       - name: Tests
         run: cargo test
       # Without the app's window and microphone, which take system libraries.

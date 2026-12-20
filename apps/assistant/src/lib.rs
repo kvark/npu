@@ -22,6 +22,25 @@ pub mod ios;
 
 use std::{path::Path, time::Instant};
 
+use npu::{Graph, Session, SessionDesc};
+
+/// A session of `graphs` on the NPU, or on the CPU: if `cpu`, or if no NPU
+/// takes them, which npu gives no session for. The assistant answers either
+/// way, and says where.
+pub(crate) fn session(graphs: Vec<Graph>, cpu: bool) -> Result<Session, String> {
+    let on = |npu| SessionDesc {
+        npu,
+        ..SessionDesc::default()
+    };
+    if !cpu {
+        match Session::try_with_graphs(graphs.clone(), &on(true)) {
+            Ok(session) => return Ok(session),
+            Err(e) => log::warn!("On the CPU: {e}"),
+        }
+    }
+    Session::try_with_graphs(graphs, &on(false))
+}
+
 /// The loudness of the loudest 50 ms of speech, below which there is none.
 pub const QUIET: f32 = 0.01;
 

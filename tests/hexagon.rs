@@ -6,7 +6,7 @@
 
 mod common;
 
-use npu::{Bf16, DType, Graph, Session, TensorType};
+use npu::{Bf16, DType, Graph, Session, SessionDesc, TensorType};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -22,13 +22,14 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
 
 /// A session of `g` on the DSP, or none on CI machines.
 fn on_dsp(g: Graph) -> Option<Session> {
-    let session = Session::new(g);
-    if !session.has_npu() && std::env::var_os("CI").is_some() {
-        eprintln!("Skipping: no DSP");
-        return None;
+    match Session::try_with_desc(g, &SessionDesc::default()) {
+        Ok(session) => Some(session),
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("Skipping: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
     }
-    assert!(session.has_npu(), "No DSP");
-    Some(session)
 }
 
 /// Runs `g` on the DSP and the CPU, where `cpu_nodes` operations stay on the

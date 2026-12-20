@@ -42,7 +42,7 @@ pub use ir::{
     dequantize_q4, quantize_q4, quantize_q8,
 };
 pub use palette::{add_moments, dequantize_p4, quantize_p4};
-pub use session::{Entry, Fallback, Session, SessionDesc};
+pub use session::{Entry, Session, SessionDesc};
 
 /// An NPU that sessions run on.
 #[derive(Clone, Debug)]
@@ -55,7 +55,7 @@ pub struct Device {
     pub details: Vec<(String, String)>,
 }
 
-/// The NPU that [`Session::new`] runs on, or why sessions run on the CPU.
+/// The NPU that [`Session::new`] runs on, or why there is none for it.
 pub fn device() -> Result<Device, NotSupportedError> {
     #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
     return device::device();

@@ -31,7 +31,7 @@ use std::{
 };
 
 #[cfg(target_vendor = "apple")]
-use crate::{Bf16, Device, F16, Fallback, NotSupportedError, session::Line};
+use crate::{Bf16, Device, F16, NotSupportedError, session::Line};
 use crate::{
     ir::{DType, Graph, NodeId, Op, Unary},
     session::Step,
@@ -507,13 +507,8 @@ impl Backend {
     pub(crate) fn prepare(
         graphs: &[Graph],
         _desc: &crate::SessionDesc,
-    ) -> (Vec<Vec<NodeId>>, Result<Prepared, Fallback>) {
-        let none = |why: &str| {
-            (
-                vec![Vec::new(); graphs.len()],
-                Err(Fallback::NoNpu(why.into())),
-            )
-        };
+    ) -> (Vec<Vec<NodeId>>, Result<Prepared, String>) {
+        let none = |why: &str| (vec![Vec::new(); graphs.len()], Err(why.into()));
         if !sys::available() {
             return none("no Neural Engine");
         }
@@ -559,11 +554,11 @@ impl Backend {
     /// `pool_size` bytes, or says why the CPU runs them.
     pub(crate) fn new(
         graphs: &[Graph],
-        prepared: Result<Prepared, Fallback>,
+        prepared: Result<Prepared, String>,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Result<(Self, Vec<Vec<Step>>), Fallback> {
+    ) -> Result<(Self, Vec<Vec<Step>>), String> {
         let Prepared {
             plans,
             segments,
@@ -650,7 +645,7 @@ impl Backend {
     }
 
     /// Why the CPU runs a node.
-    pub(crate) fn refusal(&self, _entry: usize, graph: &Graph, id: NodeId) -> Fallback {
+    pub(crate) fn refusal(&self, _entry: usize, graph: &Graph, id: NodeId) -> String {
         let why = match graph.node(id).op {
             Op::Cast
             | Op::MatMul { .. }
@@ -664,7 +659,7 @@ impl Backend {
             Op::Write => "a write no attention on the Neural Engine takes in",
             _ => "no Neural Engine operation",
         };
-        Fallback::Refused(why.into())
+        why.into()
     }
 
     pub(crate) fn set_parameter(&mut self, _entry: usize, graph: &Graph, id: NodeId, data: &[u8]) {

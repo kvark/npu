@@ -398,7 +398,9 @@ The NPU takes every operation it has a kernel for, and the CPU the rest,
 each with the reason `Session::cpu_operations` gives. Nothing goes to the
 CPU because it would be sooner there: choosing between devices is for a
 system above this library, which can make a session of the CPU where it
-wants one.
+wants one. Nor does a session asked of an NPU go to the CPU when there is
+none, or it does not open or set up: there is then no session, and the
+error says why. The assistant makes one of the CPU then, by name.
 
 Removed: placement by estimates of both, which left segments to the CPU
 when the estimate of the run dropped, by `cpu_weight`. What it measured on

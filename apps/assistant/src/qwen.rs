@@ -197,10 +197,6 @@ pub fn quantize(
     if ids.len() < CALIBRATION {
         return Err(format!("{text:?}: fewer than {CALIBRATION} tokens"));
     }
-    let desc = SessionDesc {
-        npu: !cpu,
-        ..SessionDesc::default()
-    };
     let mut weights = Weights::open(from)?;
     let named = |name: &str| Some(name.to_string());
     let hidden = TensorType::f32(&[CALIBRATION, c.hidden]);
@@ -244,7 +240,7 @@ pub fn quantize(
             .map(|&input| vec![0.0; g.node(input).ty.shape[1].pow(2)])
             .collect();
         g.set_outputs(&[&[output][..], &inputs[..]].concat());
-        let mut session = Session::try_with_desc(g, &desc)?;
+        let mut session = crate::session(vec![g], cpu)?;
         weights.bind(&mut session, named)?;
         session.set("pos", &[0u32]);
         for text in &texts {
@@ -338,31 +334,24 @@ impl Chat {
             (false, true) => DType::Q8,
             (false, false) => DType::BF16,
         };
-        let desc = SessionDesc {
-            npu: !cpu,
-            ..SessionDesc::default()
+        // Prompts and tokens apart, sharing the weights and the caches.
+        let both = |cpu| {
+            let prompt = build(&config, PROMPT, matrices, false);
+            let token = build(&config, 1, matrices, true);
+            crate::session(vec![prompt, token], cpu)
         };
-        let mut model = if cfg!(target_os = "android") && !cpu {
-            let one = Session::try_with_desc(build(&config, PROMPT, matrices, true), &desc)?;
-            if one.has_npu() {
-                one
-            } else {
-                Session::try_with_graphs(
-                    vec![
-                        build(&config, PROMPT, matrices, false),
-                        build(&config, 1, matrices, true),
-                    ],
-                    &desc,
-                )?
+        // The DSP takes one graph, of prompts: without a DSP, the CPU takes
+        // both.
+        let one = (cfg!(target_os = "android") && !cpu)
+            .then(|| build(&config, PROMPT, matrices, true))
+            .map(|graph| Session::try_with_desc(graph, &SessionDesc::default()));
+        let mut model = match one {
+            Some(Ok(one)) => one,
+            Some(Err(e)) => {
+                log::warn!("On the CPU: {e}");
+                both(true)?
             }
-        } else {
-            Session::try_with_graphs(
-                vec![
-                    build(&config, PROMPT, matrices, false),
-                    build(&config, 1, matrices, true),
-                ],
-                &desc,
-            )?
+            None => both(cpu)?,
         };
         weights.bind(&mut model, |name| Some(name.to_string()))?;
         let stops = ["<|im_end|>", "<|endoftext|>"]
