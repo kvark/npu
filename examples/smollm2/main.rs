@@ -176,10 +176,13 @@ fn build(c: &Config, tokens: usize, chunks: usize, matrices: DType) -> Graph {
     g
 }
 
-/// A multi-entry session with the model's weights, on the CPU or wherever it
-/// runs best.
+/// A multi-entry session with the model's weights, on the NPU, or on the
+/// CPU if `desc` says so.
 fn session(graphs: Vec<Graph>, desc: &SessionDesc, parameters: &[(String, Cow<[u8]>)]) -> Session {
-    let mut session = Session::with_graphs(graphs, desc);
+    let mut session = Session::try_with_graphs(graphs, desc).unwrap_or_else(|e| {
+        eprintln!("{e}. With --cpu, the CPU runs the model.");
+        std::process::exit(1);
+    });
     for (name, bytes) in parameters {
         session.set_bytes(name, bytes);
     }

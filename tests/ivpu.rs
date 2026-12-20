@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
-use npu::{Bf16, DType, Fallback, Graph, Session, TensorType, Unary};
+use npu::{Bf16, DType, Graph, Session, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -26,9 +26,7 @@ fn on_npu(g: Graph) -> Option<Session> {
         eprintln!("Skipping: no Intel NPU");
         return None;
     }
-    let session = Session::new(g);
-    assert!(session.has_npu(), "No NPU");
-    Some(session)
+    Some(Session::new(g))
 }
 
 /// Runs `g` on the NPU and the CPU, where `cpu_nodes` operations stay on the
@@ -323,11 +321,8 @@ fn refusals() {
         return;
     };
     let refusals = [
-        (
-            y,
-            Fallback::Refused("40 columns, not a multiple of 16 up to 8192".into()),
-        ),
-        (z, Fallback::Refused("not next to a matrix product".into())),
+        (y, "40 columns, not a multiple of 16 up to 8192".into()),
+        (z, "not next to a matrix product".into()),
     ];
     assert_eq!(session.cpu_operations(), refusals);
 }

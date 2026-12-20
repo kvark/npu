@@ -19,13 +19,15 @@ the CPU for anything a device does not support.
 | **Intel NPU 4** (Lunar Lake) | Linux (≥ 6.3) | `intel_vpu` kernel driver | OpenVINO, Level Zero, NPU compiler |
 | **Apple Neural Engine** (M- & A-series) | macOS, iOS | `AppleNeuralEngine.framework` | Core ML |
 | **Qualcomm Hexagon DSP** (v68+, HVX & HMX) | Android | FastRPC (`libcdsprpc.so`) | Hexagon SDK, QNN, NNAPI |
-| **CPU** | Everywhere | Reference fallback | — |
+| **CPU** | Everywhere | Reference, and the operations an NPU has no kernel for | — |
 
 ## Example
 
-Build a graph, create a `Session`, and run it. `npu` discovers the device,
-generates the device code, and places any unsupported ops on the CPU
-automatically.
+Build a graph, create a `Session`, and run it. `npu` discovers the device
+and generates its code. The NPU runs every operation it has a kernel for,
+and the CPU only the rest. Without an NPU there is no session:
+`Session::new` panics and `Session::try_with_desc` returns why, and
+`Session::new_cpu` is the reference on the CPU, by name.
 
 ```rust
 use npu::{DType, Graph, Session, TensorType};
@@ -37,7 +39,7 @@ let y = g.matmul_bt(x, w);
 let y = g.silu(y);
 g.set_outputs(&[y]);
 
-let mut session = Session::new(g); // uses the NPU if one is available
+let mut session = Session::new(g); // on the NPU, or panics
 session.set("w", &weights);
 session.set("x", &input);
 session.run();

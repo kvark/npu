@@ -5,7 +5,7 @@
 
 mod common;
 
-use npu::{Bf16, DType, Fallback, Graph, Session, SessionDesc, TensorType, Unary};
+use npu::{Bf16, DType, Graph, Session, SessionDesc, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -29,13 +29,14 @@ fn on_npu(g: Graph, desc: &SessionDesc) -> Option<Session> {
         eprintln!("Skipping: an Intel NPU");
         return None;
     }
-    let session = Session::with_desc(g, desc);
-    if !session.has_npu() && std::env::var_os("CI").is_some() {
-        eprintln!("Skipping: no NPU");
-        return None;
+    match Session::try_with_desc(g, desc) {
+        Ok(session) => Some(session),
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("Skipping: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
     }
-    assert!(session.has_npu(), "No NPU");
-    Some(session)
 }
 
 /// Runs `g` on the NPU and the CPU, where `cpu_nodes` operations stay on the
@@ -66,7 +67,7 @@ fn compare_with(g: Graph, desc: &SessionDesc, cpu_nodes: usize, tolerance: f32, 
         "GELU on AIE2P alone",
     ];
     let refused = (operations.iter())
-        .filter(|(_, why)| matches!(why, Fallback::Refused(why) if by_arch.contains(&why.as_str())))
+        .filter(|(_, why)| by_arch.contains(&why.as_str()))
         .count();
     assert_eq!(
         npu.cpu_nodes() - refused,
@@ -175,11 +176,8 @@ fn refusals() {
         return;
     };
     let refusals = [
-        (y, Fallback::Refused("4096 columns, over 2048".into())),
-        (
-            v,
-            Fallback::Refused("a product by a matrix not transposed".into()),
-        ),
+        (y, "4096 columns, over 2048".into()),
+        (v, "a product by a matrix not transposed".into()),
     ];
     assert_eq!(session.cpu_operations(), refusals);
 }
@@ -196,9 +194,8 @@ fn nothing_taken() {
     let Some(session) = on_npu(g, &SessionDesc::default()) else {
         return;
     };
-    assert_eq!(session.fallback(), None);
-    let refused = Fallback::Refused("no NPU kernel".into());
-    assert_eq!(session.cpu_operations(), [(y, refused)]);
+    assert!(session.has_npu());
+    assert_eq!(session.cpu_operations(), [(y, "no NPU kernel".to_string())]);
 }
 
 #[test]
@@ -1023,10 +1020,7 @@ fn padded_gemm_of_npu_values() {
         return;
     };
     let why = "720 columns, not a multiple of 64, of a value made on the NPU";
-    assert_eq!(
-        session.cpu_operations(),
-        [(b, Fallback::Refused(why.into()))]
-    );
+    assert_eq!(session.cpu_operations(), [(b, why.into())]);
 }
 
 /// Native `DType::BF16` GEMMs on the NPU: `bf16` inputs and outputs directly
@@ -1146,10 +1140,10 @@ fn multi_entry_prefill_and_decode() {
     for prefill_tokens in [5usize, 16] {
         let g0 = build(prefill_tokens);
         let g1 = build(1);
-        let mut npu = Session::with_graphs(vec![g0.clone(), g1.clone()], &SessionDesc::default());
-        if !npu.has_npu() {
+        let graphs = vec![g0.clone(), g1.clone()];
+        let Ok(mut npu) = Session::try_with_graphs(graphs, &SessionDesc::default()) else {
             return;
-        }
+        };
         assert_eq!(npu.cpu_nodes_of(1), 0, "decode entry should run on NPU");
         let cpu_desc = SessionDesc {
             npu: false,

@@ -39,7 +39,7 @@ use crate::{
         Context, ContextDesc, HwContext, HwContextDesc, Memory, SyncDirection, SyncPoint,
     },
     ir::{Graph, NodeId, Op},
-    session::{Fallback, Step},
+    session::Step,
 };
 
 const COLUMNS: u8 = 4;
@@ -542,7 +542,7 @@ fn lowering(
 
 /// What [`Backend::prepare`] finds that [`Backend::new`] takes: nothing, or
 /// why the CPU takes all of every graph.
-pub(crate) type Prepared = Result<(), Fallback>;
+pub(crate) type Prepared = Result<(), String>;
 
 impl Backend {
     /// Finds the parameters the device keeps elsewhere, which need no space
@@ -552,15 +552,12 @@ impl Backend {
         graphs: &[Graph],
         _desc: &crate::SessionDesc,
     ) -> (Vec<Vec<NodeId>>, Prepared) {
-        let none = |why: &str| {
-            let fallback = Fallback::NoNpu(why.into());
-            (vec![Vec::new(); graphs.len()], Err(fallback))
-        };
         // The NPU that a context takes, unopened: if it goes unused after
         // all, so does this.
         let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
-            return none("no AMD NPU this code is for");
+            let why = "no AMD NPU this code is for".into();
+            return (vec![Vec::new(); graphs.len()], Err(why));
         };
         let mut unstored = Vec::with_capacity(graphs.len());
         for graph in graphs {
@@ -593,15 +590,13 @@ impl Backend {
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Result<(Self, Vec<Vec<Step>>), Fallback> {
+    ) -> Result<(Self, Vec<Vec<Step>>), String> {
         prepared?;
         let context = Context::init(ContextDesc::default())
-            .map_err(|e| Fallback::NoNpu(format!("the AMD NPU does not open: {e:?}")))?;
+            .map_err(|e| format!("the AMD NPU does not open: {e:?}"))?;
         let array = &context.capabilities().array;
         let Some(arch) = arch(&context).filter(|_| supports(array)) else {
-            return Err(Fallback::NoNpu(format!(
-                "no NPU this code is for: {array:?}"
-            )));
+            return Err(format!("no NPU this code is for: {array:?}"));
         };
         let buffer = |name, size: usize, memory| {
             context
@@ -918,7 +913,7 @@ impl Backend {
     }
 
     /// Why the CPU runs a node.
-    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> Fallback {
+    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> String {
         self.entries[entry].lowerer.refusal(graph, id)
     }
 

@@ -8,7 +8,7 @@
 
 mod common;
 
-use npu::{Bf16, DType, Graph, Session, TensorType, Unary};
+use npu::{Bf16, DType, Graph, Session, SessionDesc, TensorType, Unary};
 
 /// Pseudo-random numbers in [-1, 1).
 fn noise(count: usize, seed: u32) -> Vec<f32> {
@@ -24,13 +24,14 @@ fn noise(count: usize, seed: u32) -> Vec<f32> {
 
 /// A session of `g` on the Neural Engine, or none on CI machines.
 fn on_npu(g: Graph) -> Option<Session> {
-    let session = Session::new(g);
-    if !session.has_npu() && std::env::var_os("CI").is_some() {
-        eprintln!("Skipping: no Neural Engine");
-        return None;
+    match Session::try_with_desc(g, &SessionDesc::default()) {
+        Ok(session) => Some(session),
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("Skipping: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
     }
-    assert!(session.has_npu(), "No Neural Engine");
-    Some(session)
 }
 
 /// Runs `g` on the Neural Engine and the CPU, where `cpu_nodes` operations
