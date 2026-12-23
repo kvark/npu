@@ -176,6 +176,31 @@ struct Timing {
     cycles: Vec<u64>,
 }
 
+/// The bytes of `values` that `ranges` overlap, in order and merged. A
+/// segment flushes no more of what the host wrote than it reads or writes:
+/// it may read a little of a large value, such as a cache of keys past an
+/// input that it reads in whole chunks, and flushing all of the value took
+/// most of the host's time for each segment.
+fn overlaps(values: &[Range], ranges: &[Range]) -> Vec<Range> {
+    let mut found: Vec<Range> = (values.iter())
+        .flat_map(|v| {
+            ranges.iter().filter_map(|r| {
+                let (start, end) = (v.0.max(r.0), (v.0 + v.1).min(r.0 + r.1));
+                (start < end).then(|| (start, end - start))
+            })
+        })
+        .collect();
+    found.sort();
+    let mut merged: Vec<Range> = Vec::with_capacity(found.len());
+    for (start, size) in found {
+        match merged.last_mut() {
+            Some(last) if start <= last.0 + last.1 => last.1 = last.1.max(start + size - last.0),
+            _ => merged.push((start, size)),
+        }
+    }
+    merged
+}
+
 fn core_tile(index: usize) -> Tile {
     Tile::new(index as u8 / 2, CORE_ROWS[index % 2])
 }
@@ -1114,7 +1139,7 @@ impl Backend {
                 Segment {
                     instructions,
                     words,
-                    flushed: overlapping(&planned_entry.host_written, &touched_or_written),
+                    flushed: overlaps(&planned_entry.host_written, &touched_or_written),
                     invalidated: overlapping(&planned_entry.run_read, &written),
                     dynamic,
                     rounded,
@@ -1587,6 +1612,19 @@ impl Drop for Backend {
 mod tests {
     use super::*;
     use crate::{TensorType, Unary};
+
+    #[test]
+    fn overlaps_clipped() {
+        // A large value that a read past another just reaches, a value read
+        // in two overlapping pieces, one read whole, and one not read.
+        let values = [(1000, 1 << 20), (0, 100), (200, 100), (400, 50)];
+        let ranges = [(900, 200), (0, 60), (40, 30), (200, 100)];
+        assert_eq!(
+            overlaps(&values, &ranges),
+            [(0, 70), (200, 100), (1000, 100)]
+        );
+        assert!(overlaps(&values, &[]).is_empty());
+    }
 
     /// Lowers a graph, plans its segments and encodes them at `positions`,
     /// as sessions do but with no device. Returns the plan, as `n` for each
