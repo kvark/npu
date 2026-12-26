@@ -39,7 +39,7 @@ use crate::{
         Context, ContextDesc, HwContext, HwContextDesc, Memory, SyncDirection, SyncPoint,
     },
     ir::{Graph, NodeId, Op},
-    session::Step,
+    session::{Fallback, Step},
 };
 
 const COLUMNS: u8 = 4;
@@ -69,9 +69,8 @@ struct Segment {
     flushed: Vec<Range>,
     invalidated: Vec<Range>,
     dynamic: Vec<Dynamic>,
-    /// Values that the host rounds to `bf16` before, for GEMMs: offsets of
-    /// the value and of its copy, and values.
-    rounded: Vec<(usize, usize, usize)>,
+    /// Values that the host rounds to `bf16` before, for GEMMs.
+    rounded: Vec<lower::Rounded>,
     /// The dynamic nodes lowered for the next run, as the NPU ran the last.
     ahead: Option<Ahead>,
 }
@@ -542,13 +541,31 @@ fn lowering(
     arch: Arch,
     host: HashSet<NodeId>,
 ) -> Lowerer {
-    let mut lowerer = Lowerer::new(graph, pool_size, weights, routines, arch, host);
-    lowerer.take_full_attention(graph);
-    let offsets = vec![0; graph.nodes().len()];
-    let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
-    let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
-    lowerer.place_halves(graph, &|id| host[id as usize]);
-    lowerer
+    let lower = |weights: &mut lower::WeightPool, refused| {
+        let host = host.clone();
+        let mut lowerer = Lowerer::new(graph, pool_size, weights, routines, arch, host, refused);
+        lowerer.take_full_attention(graph);
+        let offsets = vec![0; graph.nodes().len()];
+        let host = |id| matches!(lowerer.lower(graph, &offsets, id, &|_| 0), Lowered::Cpu);
+        let host: Vec<bool> = (0..graph.nodes().len() as NodeId).map(host).collect();
+        lowerer.place_halves(graph, &|id| host[id as usize]);
+        lowerer
+    };
+    // Products whose `x` the NPU makes take no padded copy of it: the CPU
+    // runs them, and so may make more of the copies, never fewer. So for
+    // windows of images that the NPU makes, but not a GEMM.
+    let pads = graph.nodes().iter().any(|node| {
+        let columns = |id: NodeId| *graph.node(id).ty.shape.last().unwrap();
+        let windows = matches!(node.op, Op::Im2col { .. });
+        windows
+            || matches!(node.op, Op::MatMul { .. })
+                && lower::padded(columns(node.inputs[1])) != columns(node.inputs[1])
+    });
+    let refused = match pads {
+        true => lower(&mut lower::WeightPool::default(), Default::default()).unpadded(graph),
+        false => Default::default(),
+    };
+    lower(weights, refused)
 }
 
 /// Whether a value's crossing status counts toward host<->NPU sync bytes.
@@ -790,8 +807,9 @@ fn place(
 }
 
 /// What [`Backend::prepare`] finds that [`Backend::new`] takes: for each
-/// graph, the nodes that the CPU keeps, or `None` if it takes them all.
-pub(crate) type Prepared = Vec<Option<HashSet<NodeId>>>;
+/// graph, the nodes that the CPU keeps, or `None` if it takes them all; or
+/// why the CPU takes all of every graph.
+pub(crate) type Prepared = Result<Vec<Option<HashSet<NodeId>>>, Fallback>;
 
 impl Backend {
     /// Places the nodes of each graph, and finds the parameters the device
@@ -801,18 +819,18 @@ impl Backend {
         graphs: &[Graph],
         desc: &crate::SessionDesc,
     ) -> (Vec<Vec<NodeId>>, Prepared) {
-        let empty = || (vec![Vec::new(); graphs.len()], Vec::new());
+        let none = |fallback| (vec![Vec::new(); graphs.len()], Err(fallback));
         // The NPU that a context takes, unopened: if it goes unused after
         // all, so does this.
         let ids = crate::amdxdna::pci_ids(&ContextDesc::default());
         let Some(arch) = ids.into_iter().find_map(arch_of) else {
-            return empty();
+            return none(Fallback::NoNpu("no AMD NPU this code is for".into()));
         };
         let cost = lower::Cost::for_device(arch, None);
         let placed: Vec<Option<(HashSet<NodeId>, Lowerer)>> =
             graphs.iter().map(|g| place(g, arch, &cost, desc)).collect();
         if placed.iter().all(Option::is_none) {
-            return empty();
+            return none(Fallback::Estimated);
         }
         let mut unstored = Vec::with_capacity(graphs.len());
         let mut hosts = Vec::with_capacity(graphs.len());
@@ -849,33 +867,26 @@ impl Backend {
             unstored.push(placed_params.filter(|id| !read.contains(id)).collect());
             hosts.push(Some(host));
         }
-        (unstored, hosts)
+        (unstored, Ok(hosts))
     }
 
     /// Sets up the NPU for `graphs` whose values are at `all_offsets` in a
-    /// shared pool of `pool_size` bytes, or `None` if there is no NPU.
+    /// shared pool of `pool_size` bytes, or says why the CPU runs them.
     pub(crate) fn new(
         graphs: &[Graph],
         hosts: Prepared,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
-        if hosts.is_empty() || hosts.iter().all(Option::is_none) {
-            log::info!("The CPU takes it all, by the estimates");
-            return None;
-        }
-        let context = match Context::init(ContextDesc::default()) {
-            Ok(context) => context,
-            Err(e) => {
-                log::info!("No NPU: {e:?}");
-                return None;
-            }
-        };
+    ) -> Result<(Self, Vec<Vec<Step>>), Fallback> {
+        let hosts = hosts?;
+        let context = Context::init(ContextDesc::default())
+            .map_err(|e| Fallback::NoNpu(format!("the AMD NPU does not open: {e:?}")))?;
         let array = &context.capabilities().array;
         let Some(arch) = arch(&context).filter(|_| supports(array)) else {
-            log::info!("No NPU this code is for: {array:?}");
-            return None;
+            return Err(Fallback::NoNpu(format!(
+                "no NPU this code is for: {array:?}"
+            )));
         };
         let buffer = |name, size: usize, memory| {
             context
@@ -896,7 +907,7 @@ impl Backend {
         struct Staged {
             lowerer: Lowerer,
             segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>>,
-            rounded: Vec<Vec<(usize, usize, usize)>>,
+            rounded: Vec<Vec<lower::Rounded>>,
         }
         let mut next_pool = pool_size;
         let mut weight_pool = lower::WeightPool::default();
@@ -922,7 +933,7 @@ impl Backend {
             next_pool = lowerer.pool_size;
             let mut plan = Vec::new();
             let mut segments: Vec<Vec<(NodeId, bool, Vec<Operation>)>> = Vec::new();
-            let mut rounded: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+            let mut rounded: Vec<Vec<lower::Rounded>> = Vec::new();
             for id in 0..graph.nodes().len() as NodeId {
                 let dynamic = Cell::new(false);
                 let position = |_| {
@@ -937,9 +948,7 @@ impl Backend {
                             rounded.push(Vec::new());
                         }
                         segments.last_mut().unwrap().push((id, dynamic.get(), ops));
-                        if let Some((x, half)) = lowerer.rounded(graph, id) {
-                            let values = graph.node(x).ty.num_elements();
-                            let copy = (offsets[x as usize], half, values);
+                        if let Some(copy) = lowerer.rounded(graph, offsets, id) {
                             let rounded = rounded.last_mut().unwrap();
                             if !rounded.contains(&copy) {
                                 rounded.push(copy);
@@ -1184,7 +1193,7 @@ impl Backend {
             "NPU runs {total_segments} segments, with {} MB of weights",
             next_weights >> 20
         );
-        Some((backend, plans))
+        Ok((backend, plans))
     }
 
     /// A DMA-BUF of the pool, for other devices to import.
@@ -1213,11 +1222,11 @@ impl Backend {
             .unwrap();
     }
 
-    /// Why the NPU does not take a node.
-    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> String {
+    /// Why the CPU runs a node.
+    pub(crate) fn refusal(&self, entry: usize, graph: &Graph, id: NodeId) -> Fallback {
         match self.entries[entry] {
             Some(ref e) => e.lowerer.refusal(graph, id),
-            None => "faster on the CPU, as estimated".into(),
+            None => Fallback::Estimated,
         }
     }
 
@@ -1236,6 +1245,7 @@ impl Backend {
         let ty = &graph.node(id).ty;
         let (rows, columns) = (ty.shape[0], ty.shape[1]);
         let block = core::BLOCK * columns;
+        let stored = lower::padded(columns);
         let (weights, size) = (self.weights.data() as usize, self.weights.size() as usize);
         // The NPU sees them once it runs next, see `start`: `changed` covers
         // them.
@@ -1273,7 +1283,16 @@ impl Backend {
                 }
                 (DType::BF16, arch) => {
                     let block = &values.as_chunks::<2>().0[first * columns..][..block];
-                    tiles(arch, block, columns).into_flattened()
+                    if stored == columns {
+                        tiles(arch, block, columns).into_flattened()
+                    } else {
+                        // Zeros past the columns, for those of `x`'s copy.
+                        let mut rows = vec![[0; 2]; core::BLOCK * stored];
+                        for (to, from) in rows.chunks_mut(stored).zip(block.chunks(columns)) {
+                            to[..columns].copy_from_slice(from);
+                        }
+                        tiles(arch, &rows, stored).into_flattened()
+                    }
                 }
                 (_, Arch::Aie2p) => {
                     let mut bytes = vec![0; block];
@@ -1502,18 +1521,24 @@ impl Backend {
                 .unwrap();
         };
         segment.flushed.iter().for_each(sync);
-        for &(from, to, values) in &segment.rounded {
-            let (from, to) = unsafe { (pool.add(from) as *const f32, pool.add(to) as *mut Bf16) };
+        for copy in &segment.rounded {
             let (from, to) = unsafe {
+                let from = pool.add(copy.from) as *const f32;
+                let to = pool.add(copy.to) as *mut Bf16;
                 (
-                    std::slice::from_raw_parts(from, values),
-                    std::slice::from_raw_parts_mut(to, values),
+                    std::slice::from_raw_parts(from, copy.rows * copy.columns),
+                    std::slice::from_raw_parts_mut(to, copy.span()),
                 )
             };
-            for (to, &from) in to.iter_mut().zip(from) {
-                *to = Bf16::from_f32(from);
+            // Columns past those of `x` stay zeros, from the start, as do
+            // pixels around images.
+            for (row, from) in from.chunks(copy.columns).enumerate() {
+                let to = &mut to[copy.at(row)..][..copy.columns];
+                for (to, &from) in to.iter_mut().zip(from) {
+                    *to = Bf16::from_f32(from);
+                }
             }
-            sync(&(to.as_ptr() as usize - pool as usize, values * 2));
+            sync(&(copy.to, copy.span() * 2));
         }
         let (setup_index, setup_id, instructions, words, most) = (
             e.setup_index,

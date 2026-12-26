@@ -30,7 +30,7 @@ use std::{
 };
 
 use crate::{
-    Bf16, DType, Device, F16, NotSupportedError, PlatformError,
+    Bf16, DType, Device, F16, Fallback, NotSupportedError, PlatformError,
     ir::{Graph, NodeId, Op},
     palette,
     session::Step,
@@ -394,12 +394,12 @@ impl Backend {
     pub(crate) fn prepare(
         graphs: &[Graph],
         _desc: &crate::SessionDesc,
-    ) -> (Vec<Vec<NodeId>>, Option<Prepared>) {
+    ) -> (Vec<Vec<NodeId>>, Result<Prepared, Fallback>) {
         let npu = match Npu::open() {
             Ok(npu) => npu,
             Err(e) => {
-                log::info!("No Intel NPU: {e}");
-                return (vec![Vec::new(); graphs.len()], None);
+                let why = format!("the Intel NPU does not open: {e}");
+                return (vec![Vec::new(); graphs.len()], Err(Fallback::NoNpu(why)));
             }
         };
         let mut plans = Vec::with_capacity(graphs.len());
@@ -441,7 +441,7 @@ impl Backend {
         }
         (
             all_unstored,
-            Some(Prepared {
+            Ok(Prepared {
                 npu,
                 plans,
                 runs,
@@ -452,23 +452,20 @@ impl Backend {
 
     pub(crate) fn new(
         graphs: &[Graph],
-        prepared: Option<Prepared>,
+        prepared: Result<Prepared, Fallback>,
         all_offsets: &[Vec<usize>],
         pool_size: usize,
         desc: &crate::SessionDesc,
-    ) -> Option<(Self, Vec<Vec<Step>>)> {
+    ) -> Result<(Self, Vec<Vec<Step>>), Fallback> {
         let Prepared {
             npu,
             plans,
             runs,
             refusals,
         } = prepared?;
-        let buffer = |size| match npu.buffer(size) {
-            Ok(bo) => Some(bo),
-            Err(e) => {
-                log::warn!("No NPU buffer of {size} bytes: {e}");
-                None
-            }
+        let buffer = |size| {
+            (npu.buffer(size))
+                .map_err(|e| Fallback::NoNpu(format!("no NPU buffer of {size} bytes: {e}")))
         };
 
         // Places, from the start of their buffer until that is there, shared
@@ -545,13 +542,8 @@ impl Backend {
             let graph = &graphs[entry];
             run.iter().filter_map(move |&id| plan::kernel(graph, id))
         }));
-        let shave = match npu.shave_buffer(kernels.code.len()) {
-            Ok(bo) => bo,
-            Err(e) => {
-                log::warn!("No buffer of SHAVE code: {e}");
-                return None;
-            }
-        };
+        let shave = (npu.shave_buffer(kernels.code.len()))
+            .map_err(|e| Fallback::NoNpu(format!("no buffer of SHAVE code: {e}")))?;
         shave.bytes()[..kernels.code.len()].copy_from_slice(&kernels.code);
 
         // Per-entry readers and local lookup views into the shared buffers.
@@ -614,8 +606,7 @@ impl Backend {
             let readers = &all_readers[entry];
             let parameters = plan::Parameters::new(graph, run, &kernels);
             if !parameters.fit() {
-                log::warn!("Too many positions for the NPU");
-                return None;
+                return Err(Fallback::NoNpu("too many positions for the NPU".into()));
             }
             let parameters_bo = buffer(parameters.size)?;
             parameters.write(&kernels, parameters_bo.bytes());
@@ -638,13 +629,8 @@ impl Backend {
                 read.any(|output| output == id)
                     || readers.any(|reader| run.binary_search(reader).is_err())
             };
-            let schedule = match plan::plan(&places, npu.tiles, run, &escapes) {
-                Ok(schedule) => schedule,
-                Err(e) => {
-                    log::warn!("No schedule for the NPU: {e}");
-                    return None;
-                }
-            };
+            let schedule = plan::plan(&places, npu.tiles, run, &escapes)
+                .map_err(|e| Fallback::NoNpu(format!("no schedule for the NPU: {e}")))?;
             let inference = buffer(schedule.size())?;
             let moved = schedule.encode(inference.address, inference.bytes());
             let palettes = schedule.palettes();
@@ -679,7 +665,7 @@ impl Backend {
                 mirror,
             })
             .collect();
-        Some((
+        Ok((
             Self {
                 npu,
                 pool,
@@ -727,11 +713,13 @@ impl Backend {
 
     pub(crate) fn invalidate(&self, _offset: usize, _size: usize) {}
 
-    /// Why the NPU does not take a node.
-    pub(crate) fn refusal(&self, entry: usize, _graph: &Graph, id: NodeId) -> String {
-        self.refusals[entry][id as usize]
-            .clone()
-            .unwrap_or_default()
+    /// Why the CPU runs a node.
+    pub(crate) fn refusal(&self, entry: usize, _graph: &Graph, id: NodeId) -> Fallback {
+        Fallback::Refused(
+            self.refusals[entry][id as usize]
+                .clone()
+                .unwrap_or_default(),
+        )
     }
 
     /// Writes the NPU's copies of a parameter: as a matrix, rows of output
